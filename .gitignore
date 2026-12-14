@@ -12,10 +12,16 @@ release/
 build/douyin_live/
 *.spec.bak
 
-# Local secrets, cookies, runtime logs & recordings
+# Local secrets, cookies, runtime databases, logs & recordings
 .env
 .env.*
 config.json
+data/
+logs/
+DouyinLivePulse/
+*.db
+*.db-wal
+*.db-shm
 *.log
 *.mp4
 *.ts

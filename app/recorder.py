@@ -112,9 +112,17 @@ def check_ffmpeg_status(preferred_path: str = "") -> dict[str, Any]:
 class FFmpegRecorder:
     """Manages one FFmpeg recording subprocess for a single live room."""
 
-    def __init__(self, live_id: str, on_log: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        live_id: str,
+        on_log: Callable[[str], None] | None = None,
+        on_start: Callable[[dict[str, Any]], int | None] | None = None,
+        on_finish: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.live_id = str(live_id)
         self._on_log = on_log
+        self._on_start = on_start
+        self._on_finish = on_finish
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._monitor_thread: threading.Thread | None = None
@@ -122,6 +130,7 @@ class FFmpegRecorder:
 
         self._started_at: float | None = None
         self._output_path: Path | None = None
+        self._active_rec_id: int | None = None
         self._quality_used: str = ""
         self._format_used: str = "mp4"
         self._last_error: str = ""
@@ -171,6 +180,7 @@ class FFmpegRecorder:
                 "-y",
                 "-hide_banner",
                 "-loglevel", "warning",
+                "-fflags", "+genpts+discardcorrupt",
                 "-headers", headers,
                 "-rw_timeout", "15000000",
                 "-reconnect", "1",
@@ -178,6 +188,7 @@ class FFmpegRecorder:
                 "-reconnect_delay_max", "5",
                 "-i", url,
                 "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
             ]
             if ext == "mp4":
                 # Fragmented MP4: playable immediately and immune to corruption if stream drops!
@@ -214,7 +225,8 @@ class FFmpegRecorder:
 
             self._proc = proc
             self._stop_requested = False
-            self._started_at = time.time()
+            started_ts = time.time()
+            self._started_at = started_ts
             self._output_path = out_file
             self._quality_used = quality_label
             self._format_used = ext
@@ -222,9 +234,23 @@ class FFmpegRecorder:
             self._stderr_tail = []
             self._segments_count += 1
 
+            rec_id: int | None = None
+            if self._on_start:
+                try:
+                    rec_id = self._on_start({
+                        "live_id": self.live_id,
+                        "anchor_name": anchor_name or self.live_id,
+                        "file_path": str(out_file),
+                        "format": ext,
+                        "quality": quality_label or ext.upper(),
+                    })
+                except Exception as exc:
+                    logger.debug(f"[{self.live_id}] on_start callback err: {exc}")
+            self._active_rec_id = rec_id
+
             self._monitor_thread = threading.Thread(
                 target=self._watch_process,
-                args=(proc, out_file),
+                args=(proc, out_file, rec_id, started_ts, binary, ext),
                 name=f"FFmpegWatch-{self.live_id}",
                 daemon=True,
             )
@@ -234,9 +260,50 @@ class FFmpegRecorder:
         logger.info(f"[{self.live_id}] {msg}")
         if self._on_log:
             self._on_log(msg)
-        return {"ok": True, "file": str(out_file), "status": self.status()}
+        return {"ok": True, "file": str(out_file), "rec_id": rec_id, "status": self.status()}
 
-    def _watch_process(self, proc: subprocess.Popen, out_file: Path) -> None:
+    @staticmethod
+    def _remux_mp4_faststart(binary: str, mp4_path: Path) -> None:
+        """Fast zero-transcode (-c copy) remux from fragmented empty_moov MP4 to standard faststart MP4 for instant HTML5 playback & seeking."""
+        if not mp4_path.is_file() or mp4_path.stat().st_size <= 0:
+            return
+        tmp_out = mp4_path.with_suffix(".faststart.tmp.mp4")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.run(
+                [
+                    binary, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(mp4_path),
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    "-avoid_negative_ts", "make_zero",
+                    str(tmp_out),
+                ],
+                capture_output=True,
+                timeout=120,
+                creationflags=creation_flags,
+            )
+            if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                os.replace(str(tmp_out), str(mp4_path))
+            elif tmp_out.is_file():
+                tmp_out.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.debug(f"faststart remux skipped for {mp4_path.name}: {exc}")
+            try:
+                if tmp_out.is_file():
+                    tmp_out.unlink()
+            except Exception:
+                pass
+
+    def _watch_process(
+        self,
+        proc: subprocess.Popen,
+        out_file: Path,
+        rec_id: int | None = None,
+        started_ts: float = 0.0,
+        binary: str = "",
+        ext: str = "mp4",
+    ) -> None:
         try:
             if proc.stderr is not None:
                 for raw_line in iter(proc.stderr.readline, b""):
@@ -251,11 +318,17 @@ class FFmpegRecorder:
             rc = -1
             logger.debug(f"[{self.live_id}] FFmpeg watcher exception: {exc}")
 
+        # Convert fragmented MP4 to standard faststart MP4 (moov at front) so browsers play & seek immediately!
+        if ext == "mp4" and binary and out_file.is_file() and out_file.stat().st_size > 0:
+            self._remux_mp4_faststart(binary, out_file)
+
         with self._lock:
             was_manual = self._stop_requested
             if self._proc is proc:
                 self._proc = None
+                self._active_rec_id = None
             size = out_file.stat().st_size if out_file.is_file() else 0
+            dur_sec = max(1, int(time.time() - started_ts)) if started_ts else 0
             if size > 0:
                 self._last_saved_path = str(out_file)
             else:
@@ -268,6 +341,17 @@ class FFmpegRecorder:
             tail = " | ".join(self._stderr_tail[-2:]) if self._stderr_tail else ""
             if not was_manual and rc not in (0, 255):
                 self._last_error = tail or f"FFmpeg 退出 (code={rc})"
+
+        if self._on_finish and rec_id is not None:
+            try:
+                self._on_finish({
+                    "rec_id": rec_id,
+                    "size_bytes": size,
+                    "duration_sec": dur_sec,
+                    "file_path": str(out_file),
+                })
+            except Exception as exc:
+                logger.debug(f"[{self.live_id}] on_finish callback err: {exc}")
 
         if was_manual:
             msg = f"FFmpeg 录制已保存：{out_file.name}（{_format_bytes(size)}）"

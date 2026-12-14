@@ -97,10 +97,17 @@ class StatsAggregator:
             self._chat_times: deque[float] = deque(maxlen=20000)
             self._event_times: deque[float] = deque(maxlen=20000)
 
-            # Combo gift deduplication
-            self._gift_combos: dict[tuple[str, str, str], int] = {}
+            # Combo gift deduplication: (user_key, gift_id, group_id) -> (max_units, last_ts)
+            self._gift_combos: dict[tuple[str, str, str], tuple[int, float]] = {}
+            # Message-ID deduplication (prevents double counting on WS reconnect / persist replay)
+            self._seen_gift_msg_ids: set[str] = set()
+            self._seen_gift_msg_order: deque[str] = deque()
 
-            # Named real-time session gifters (ONLY real Douyin nicknames, never "热心观众")
+            # Distinct gift senders observed during this monitoring session
+            self._session_gifter_keys: set[str] = set()
+            self._session_paid_gifter_keys: set[str] = set()
+
+            # Named real-time session gifters (ONLY real Douyin nicknames for leaderboard display)
             self._named_gifters: dict[str, dict[str, Any]] = {}
 
             # Official live room audience contributor ranklist (up to 200 real Douyin users)
@@ -108,12 +115,15 @@ class StatsAggregator:
             self._ranklist_by_uid: dict[str, dict[str, Any]] = {}
             self._ranklist_music_wave: int = 0
             self._ranklist_total_count: int = 0
+            self._ranklist_paid_count: int = 0
             self._ranklist_score_hidden: bool = False
             self._ranklist_updated_at: str = ""
             self._ranklist_has_rest: bool = False
+            self._diamonds_at_last_rest: int = 0
 
-            # Official room_fan_ticket_count reported inside GiftMessage
+            # Official room_fan_ticket_count reported inside GiftMessage / UpdateFanTicketMessage / SSR
             self._room_fan_ticket_count: int = 0
+            self._diamonds_at_last_room_ft: int = 0
 
             # Viewer / danmu rate trend points
             self._trend: deque[dict[str, Any]] = deque(maxlen=self.MAX_TREND_POINTS)
@@ -162,13 +172,25 @@ class StatsAggregator:
             self._chat_times.append(now)
             self._record_event_tick(now)
 
-    def update_room_fan_ticket(self, fan_ticket_total: int) -> None:
+    def update_room_fan_ticket(self, fan_ticket_total: int, force_update: bool = False) -> None:
         val = max(0, int(fan_ticket_total or 0))
         if val <= 0:
             return
         with self._lock:
-            if val > self._room_fan_ticket_count:
+            if val > self._room_fan_ticket_count or (force_update and val >= self._room_fan_ticket_count):
                 self._room_fan_ticket_count = val
+                self._diamonds_at_last_room_ft = self.total_diamonds
+
+    def _prune_gift_combos(self, now: float) -> None:
+        if len(self._gift_combos) <= 1500:
+            return
+        cutoff = now - 180.0
+        stale = [k for k, (_, ts) in self._gift_combos.items() if ts < cutoff]
+        for k in stale:
+            self._gift_combos.pop(k, None)
+        if len(self._gift_combos) > 4000:
+            for old_k in list(self._gift_combos.keys())[:1000]:
+                self._gift_combos.pop(old_k, None)
 
     def record_gift(
         self,
@@ -182,46 +204,82 @@ class StatsAggregator:
         pay_level: int = 0,
         fans_level: int = 0,
         allow_leaderboard: bool = True,
-    ) -> dict[str, int]:
+        group_count: int = 1,
+        total_units: int = 0,
+        msg_id: str = "",
+        count_as_gifter: bool = True,
+    ) -> dict[str, int | bool]:
         now = time.time()
+        grp_cnt = max(1, int(group_count or 1))
         combo = max(1, int(combo_count or 1))
+        cumulative_units = max(int(total_units or 0), combo * grp_cnt)
         unit = max(0, int(diamond_unit or 0))
+        clean_uid = str(user_id or "").strip()
         clean_nick = str(nickname or "").strip()
+        clean_msg_id = str(msg_id or "").strip()
 
         with self._lock:
+            # 1. Exact msg_id deduplication (prevents double counting on WS reconnect / replay)
+            if clean_msg_id:
+                if clean_msg_id in self._seen_gift_msg_ids:
+                    return {
+                        "delta_units": 0,
+                        "delta_diamonds": 0,
+                        "combo_units": cumulative_units,
+                        "combo_diamonds": cumulative_units * unit,
+                        "duplicate": True,
+                    }
+                self._seen_gift_msg_ids.add(clean_msg_id)
+                self._seen_gift_msg_order.append(clean_msg_id)
+                while len(self._seen_gift_msg_order) > 10000:
+                    old_mid = self._seen_gift_msg_order.popleft()
+                    self._seen_gift_msg_ids.discard(old_mid)
+
             self.gift_count += 1
             self._record_event_tick(now)
 
+            # 2. Combo high-water-mark deduplication with 180s TTL (never pop immediately on repeat_end!)
+            u_ident = clean_uid or clean_nick
             if group_id and str(group_id) != "0":
-                key = (str(user_id or clean_nick), str(gift_id), str(group_id))
-                prev = self._gift_combos.get(key, 0)
-                delta_units = max(0, combo - prev)
-                if combo > prev:
-                    self._gift_combos[key] = combo
-                if repeat_end:
-                    self._gift_combos.pop(key, None)
-                if len(self._gift_combos) > 4000:
-                    for old_k in list(self._gift_combos.keys())[:1000]:
-                        self._gift_combos.pop(old_k, None)
+                key = (u_ident, str(gift_id), str(group_id))
+                prev_units, _ = self._gift_combos.get(key, (0, 0.0))
+                delta_units = max(0, cumulative_units - prev_units)
+                new_max = max(prev_units, cumulative_units)
+                self._gift_combos[key] = (new_max, now)
+                self._prune_gift_combos(now)
             else:
-                delta_units = combo
+                delta_units = cumulative_units
 
             delta_diamonds = delta_units * unit
             self.gift_units += delta_units
             self.total_diamonds += delta_diamonds
             self._period_diamonds += delta_diamonds
 
+            # 3. Track distinct gift senders accurately (prefer user_id, fallback to real nickname)
+            gifter_key = ""
+            if count_as_gifter and (delta_units > 0 or delta_diamonds > 0):
+                if clean_uid and not clean_uid.startswith("light_"):
+                    gifter_key = f"uid:{clean_uid}"
+                elif is_real_douyin_name(clean_nick):
+                    gifter_key = f"nick:{clean_nick}"
+                if gifter_key:
+                    if len(self._session_gifter_keys) < 200000:
+                        self._session_gifter_keys.add(gifter_key)
+                    if delta_diamonds > 0 and len(self._session_paid_gifter_keys) < 200000:
+                        self._session_paid_gifter_keys.add(gifter_key)
+
             if allow_leaderboard and is_real_douyin_name(clean_nick) and (delta_diamonds > 0 or delta_units > 0):
-                u_key = str(user_id) if user_id else f"nick:{clean_nick}"
+                u_key = clean_uid if (clean_uid and not clean_uid.startswith("light_")) else f"nick:{clean_nick}"
                 entry = self._named_gifters.get(u_key)
                 if entry is None:
                     entry = {
-                        "user_id": str(user_id or ""),
+                        "user_id": clean_uid if not clean_uid.startswith("light_") else "",
                         "nickname": clean_nick,
                         "display_id": "",
                         "pay_level": int(pay_level or 0),
                         "fans_level": int(fans_level or 0),
                         "diamonds": 0,
+                        "diamonds_at_rest": 0,
                         "gifts": 0,
                     }
                     self._named_gifters[u_key] = entry
@@ -236,16 +294,25 @@ class StatsAggregator:
             return {
                 "delta_units": delta_units,
                 "delta_diamonds": delta_diamonds,
-                "combo_diamonds": combo * unit,
+                "combo_units": cumulative_units,
+                "combo_diamonds": cumulative_units * unit,
+                "duplicate": False,
             }
 
     def update_rest_ranklist(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
         if not isinstance(data, dict):
-            return {"count": 0, "sum": 0}
+            return {"count": 0, "paid_count": 0, "sum": 0}
 
         raw_ranks = data.get("ranks") or []
-        music_wave_val = parse_cn_score(data.get("music_wave"))
+        extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+        music_wave_val = max(
+            parse_cn_score(data.get("music_wave")),
+            parse_cn_score(data.get("total_score")),
+            parse_cn_score(data.get("room_fan_ticket_count")),
+            parse_cn_score(extra.get("music_wave")),
+            parse_cn_score(extra.get("room_fan_ticket_count")),
+        )
         total_cnt = int(data.get("total") or 0)
 
         parsed: list[dict[str, Any]] = []
@@ -264,11 +331,13 @@ class StatsAggregator:
             pay_lv = int((u.get("pay_grade") or {}).get("level") or 0)
             fans_lv = int(((u.get("fans_club") or {}).get("data") or {}).get("level") or 0)
 
-            score_val = int(item.get("score") or 0)
+            # Prefer exact integer score: exactly_score (when numeric) -> raw integer score -> score_description
+            exact_val = parse_cn_score(item.get("exactly_score"))
+            raw_score = int(item.get("score") or 0)
+            desc_val = parse_cn_score(item.get("score_description"))
+            score_val = max(exact_val, raw_score)
             if score_val <= 0:
-                score_val = parse_cn_score(item.get("exactly_score"))
-            if score_val <= 0:
-                score_val = parse_cn_score(item.get("score_description"))
+                score_val = desc_val
             if score_val > 0:
                 nonzero_count += 1
 
@@ -293,12 +362,18 @@ class StatsAggregator:
             self._ranklist_by_uid = by_uid
             self._ranklist_has_rest = True
             self._ranklist_updated_at = datetime.now().strftime("%H:%M:%S")
+            self._diamonds_at_last_rest = self.total_diamonds
+            # Snapshot each known gifter's session diamonds at this exact REST baseline for zero-lag delta fusion
+            for g in self._named_gifters.values():
+                g["diamonds_at_rest"] = g["diamonds"]
             if music_wave_val > self._ranklist_music_wave:
                 self._ranklist_music_wave = music_wave_val
             self._ranklist_total_count = total_cnt if total_cnt > 0 else len(parsed)
+            self._ranklist_paid_count = nonzero_count
             self._ranklist_score_hidden = len(parsed) > 0 and nonzero_count == 0
             return {
                 "count": len(parsed),
+                "paid_count": nonzero_count,
                 "sum": sum(e["score"] for e in parsed),
                 "hidden": self._ranklist_score_hidden,
             }
@@ -348,11 +423,13 @@ class StatsAggregator:
                             target["score"] = e["score"]
                             self._ranklist_score_hidden = False
 
-    def _build_merged_contributors(self) -> tuple[list[dict[str, Any]], int, int, str]:
+    def _build_merged_contributors(self) -> tuple[list[dict[str, Any]], int, int, str, dict[str, int]]:
         merged: list[dict[str, Any]] = []
         by_uid: dict[str, dict[str, Any]] = {}
         by_nick: dict[str, dict[str, Any]] = {}
+        paid_gifter_keys: set[str] = set(self._session_paid_gifter_keys)
 
+        ranklist_paid_cnt = 0
         for e in self._ranklist_entries:
             item = dict(e)
             item["session_diamonds"] = 0
@@ -360,6 +437,10 @@ class StatsAggregator:
             if item["user_id"]:
                 by_uid[item["user_id"]] = item
             by_nick[item["nickname"]] = item
+            if int(item.get("score") or 0) > 0:
+                ranklist_paid_cnt += 1
+                k = f"uid:{item['user_id']}" if item["user_id"] else f"nick:{item['nickname']}"
+                paid_gifter_keys.add(k)
 
         for g in self._named_gifters.values():
             uid = g["user_id"]
@@ -367,13 +448,19 @@ class StatsAggregator:
             target = (by_uid.get(uid) if uid else None) or by_nick.get(nick)
             if target is not None:
                 target["session_diamonds"] = g["diamonds"]
-                if g["diamonds"] > target["score"]:
-                    target["score"] = g["diamonds"]
+                # Real-time delta since last REST ranklist sync (eliminates 10-15s lag without double-counting!)
+                live_delta = max(0, g["diamonds"] - int(g.get("diamonds_at_rest") or 0))
+                fused_score = max(int(target["score"] or 0) + live_delta, g["diamonds"])
+                if fused_score > int(target["score"] or 0):
+                    target["score"] = fused_score
                     target["source"] = "merged"
                 if not target["pay_level"] and g["pay_level"]:
                     target["pay_level"] = g["pay_level"]
                 if not target["fans_level"] and g["fans_level"]:
                     target["fans_level"] = g["fans_level"]
+                if fused_score > 0:
+                    k = f"uid:{uid}" if uid else f"nick:{nick}"
+                    paid_gifter_keys.add(k)
             else:
                 item = {
                     "rank": len(merged) + 1,
@@ -392,6 +479,9 @@ class StatsAggregator:
                 if uid:
                     by_uid[uid] = item
                 by_nick[nick] = item
+                if g["diamonds"] > 0:
+                    k = f"uid:{uid}" if uid else f"nick:{nick}"
+                    paid_gifter_keys.add(k)
 
         has_any_score = any(x["score"] > 0 for x in merged)
         if has_any_score:
@@ -400,23 +490,39 @@ class StatsAggregator:
             merged.sort(key=lambda x: x["rank"])
 
         ranklist_sum = sum(max(0, int(x["score"] or 0)) for x in merged)
+        # Zero-lag official soundwave = authoritative total + exact live gift delta since that official update
+        realtime_room_ft = (
+            self._room_fan_ticket_count + max(0, self.total_diamonds - self._diamonds_at_last_room_ft)
+            if self._room_fan_ticket_count > 0
+            else 0
+        )
+        realtime_rank_wave = (
+            self._ranklist_music_wave + max(0, self.total_diamonds - self._diamonds_at_last_rest)
+            if self._ranklist_music_wave > 0
+            else 0
+        )
         inferred = max(
-            self._room_fan_ticket_count,
-            self._ranklist_music_wave,
+            realtime_room_ft,
+            realtime_rank_wave,
             ranklist_sum,
             self.total_diamonds,
         )
 
-        if self._room_fan_ticket_count > 0 and self._room_fan_ticket_count >= ranklist_sum:
-            source_label = "房间实时音浪 + 贡献榜同步"
-        elif self._ranklist_music_wave > 0 and self._ranklist_music_wave >= ranklist_sum:
-            source_label = "官方榜音浪 + 贡献榜明细"
+        # Distinct gift sender counts (strictly excludes 0-score viewers on the online list!)
+        session_gifters = len(self._session_gifter_keys)
+        session_paid_gifters = len(self._session_paid_gifter_keys)
+        total_gifters = max(len(paid_gifter_keys), session_gifters)
+
+        if realtime_room_ft > 0 and realtime_room_ft >= max(ranklist_sum, realtime_rank_wave):
+            source_label = "官方实时音浪 + 增量精准校准"
+        elif realtime_rank_wave > 0 and realtime_rank_wave >= ranklist_sum:
+            source_label = "官方榜音浪 + 实时增量校准"
         elif ranklist_sum > 0 and not self._ranklist_score_hidden:
-            source_label = f"贡献榜 {len(merged)} 人贡献值反推"
+            source_label = f"贡献榜 {len(paid_gifter_keys)} 位付费用户 + 实时连击校准"
         elif self.total_diamonds > 0:
-            source_label = "本场监听礼物实时累加"
+            source_label = f"本场监听 {session_paid_gifters or session_gifters} 人实时礼物精准累加"
         elif self._ranklist_score_hidden and len(merged) > 0:
-            source_label = "已获取真实榜单（登录 Cookie 解锁贡献分）"
+            source_label = "在线榜已隐藏贡献分（登录 Cookie 解锁精确历史音浪）"
         else:
             source_label = "等待贡献榜与礼物数据"
 
@@ -427,14 +533,27 @@ class StatsAggregator:
             item["score_str"] = f"{sc:,}" if sc > 0 else ("隐藏" if self._ranklist_score_hidden else "0")
             item["share_pct"] = round((sc / denom) * 100.0, 1) if sc > 0 else 0.0
 
-        return merged, ranklist_sum, inferred, source_label
+        gifter_metrics = {
+            "gifter_count": total_gifters,
+            "paid_gifter_count": len(paid_gifter_keys),
+            "session_gifter_count": session_gifters,
+            "session_paid_gifter_count": session_paid_gifters,
+            "ranklist_paid_count": ranklist_paid_cnt,
+            "realtime_room_ft": realtime_room_ft,
+        }
+        return merged, ranklist_sum, inferred, source_label, gifter_metrics
 
     def get_full_ranklist(self) -> dict[str, Any]:
         with self._lock:
-            merged, ranklist_sum, inferred, source_label = self._build_merged_contributors()
+            merged, ranklist_sum, inferred, source_label, gm = self._build_merged_contributors()
             return {
                 "items": merged,
                 "count": len(merged),
+                "gifter_count": gm["gifter_count"],
+                "paid_gifter_count": gm["paid_gifter_count"],
+                "session_gifter_count": gm["session_gifter_count"],
+                "session_paid_gifter_count": gm["session_paid_gifter_count"],
+                "ranklist_paid_count": gm["ranklist_paid_count"],
                 "ranklist_soundwave_sum": ranklist_sum,
                 "ranklist_soundwave_sum_str": format_cn_number(ranklist_sum),
                 "inferred_total_soundwave": inferred,
@@ -445,7 +564,8 @@ class StatsAggregator:
                 "source_label": source_label,
                 "updated_at": self._ranklist_updated_at,
                 "session_diamonds": self.total_diamonds,
-                "room_fan_ticket": self._room_fan_ticket_count,
+                "session_diamonds_str": format_cn_number(self.total_diamonds),
+                "room_fan_ticket": gm["realtime_room_ft"] or self._room_fan_ticket_count,
             }
 
     def record_like(self, delta: int, total: int = 0) -> None:
@@ -613,7 +733,7 @@ class StatsAggregator:
         now = time.time()
         with self._lock:
             self._prune_windows(now)
-            _, _, inferred, _ = self._build_merged_contributors()
+            _, _, inferred, _, gm = self._build_merged_contributors()
             return {
                 "current_viewers": self.current_viewers,
                 "current_viewers_str": self.current_viewers_str or format_cn_number(self.current_viewers),
@@ -622,6 +742,8 @@ class StatsAggregator:
                 "peak_viewers": self.peak_viewers,
                 "inferred_total_soundwave": inferred,
                 "inferred_total_soundwave_str": format_cn_number(inferred),
+                "gifter_count": gm["gifter_count"],
+                "session_gifter_count": gm["session_gifter_count"],
                 "danmu_per_min": round(self._calc_danmu_per_min(now), 1),
                 "total_likes_str": format_cn_number(self.total_likes),
                 "fansclub_total_members": self.fansclub_total_members,
@@ -639,7 +761,7 @@ class StatsAggregator:
             session_likes = self._compute_accurate_session_likes()
             session_views = self._compute_accurate_session_views()
 
-            merged, ranklist_sum, inferred, source_label = self._build_merged_contributors()
+            merged, ranklist_sum, inferred, source_label, gm = self._build_merged_contributors()
 
             return {
                 "current_viewers": self.current_viewers,
@@ -657,6 +779,11 @@ class StatsAggregator:
                 "gift_units": self.gift_units,
                 "total_diamonds": self.total_diamonds,
                 "total_diamonds_str": format_cn_number(self.total_diamonds),
+                "gifter_count": gm["gifter_count"],
+                "paid_gifter_count": gm["paid_gifter_count"],
+                "session_gifter_count": gm["session_gifter_count"],
+                "session_paid_gifter_count": gm["session_paid_gifter_count"],
+                "ranklist_paid_count": gm["ranklist_paid_count"],
                 "member_count": self.member_count,
                 "social_count": self.social_count,
                 # Detailed Fansclub telemetry (fixes "粉丝团只显示点亮人数")
@@ -673,7 +800,7 @@ class StatsAggregator:
                 "events_per_sec": events_per_sec,
                 "uptime_sec": uptime_sec,
                 # Contributor leaderboard & inferred total soundwave
-                "top_gifters": merged[:12],
+                "top_gifters": merged[:30],
                 "ranklist_count": len(merged),
                 "ranklist_soundwave_sum": ranklist_sum,
                 "ranklist_soundwave_sum_str": format_cn_number(ranklist_sum),
@@ -681,7 +808,7 @@ class StatsAggregator:
                 "inferred_total_soundwave_str": format_cn_number(inferred),
                 "inferred_rmb": round(inferred / 10.0, 1),
                 "inferred_rmb_str": f"¥{inferred / 10.0:,.1f}",
-                "room_fan_ticket": self._room_fan_ticket_count,
+                "room_fan_ticket": gm["realtime_room_ft"] or self._room_fan_ticket_count,
                 "ranklist_score_hidden": self._ranklist_score_hidden,
                 "ranklist_source_label": source_label,
                 "ranklist_updated_at": self._ranklist_updated_at,

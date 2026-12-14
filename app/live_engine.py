@@ -23,14 +23,19 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 import websocket
 from loguru import logger
 
 from app.config import ConfigManager, normalize_room_task
+from app.ecom_tracker import EcomTracker
 from app.paths import ensure_vendor_on_path
+from app.pk_tracker import PKTracker
 from app.recorder import FFmpegRecorder, select_stream_url
-from app.stats_aggregator import StatsAggregator, format_cn_number
+from app.stats_aggregator import StatsAggregator, format_cn_number, parse_cn_score
 
 ensure_vendor_on_path()
 
@@ -61,8 +66,31 @@ METHOD_TO_CATEGORY: dict[str, str] = {
     "RoomUserSeqMessage": "stats",
     "RoomStatsMessage": "stats",
     "RoomRankMessage": "stats",
+    "UpdateFanTicketMessage": "stats",
     "SocialMessage": "social",
     "ControlMessage": "system",
+    # PK / LinkMic Battle real-time telemetry
+    "LinkMicBattle": "pk",
+    "LinkMicMethod": "pk",
+    "LinkMicArmies": "pk",
+    "LinkMicBattleFinish": "pk",
+    "LinkMicBattlePunish": "pk",
+    "BattleEndPunishMessage": "pk",
+    "BattleStatusMessage": "pk",
+    "BattleStateSyncMessage": "pk",
+    "LinkMessage": "pk",
+    "LinkmicTeamfightMessage": "pk",
+    "LinkmicTeamfightScoreMessage": "pk",
+    "LinkmicUIMessage": "pk",
+    # E-commerce (小黄车) real-time shopping telemetry
+    "LiveShoppingMessage": "ecom",
+    "ProductChangeMessage": "ecom",
+    "LiveEcomMessage": "ecom",
+    "LiveEcomGeneralMessage": "ecom",
+    "ShelfTradeDataMessage": "ecom",
+    "EcomBuyIntentionMessage": "ecom",
+    "VideoLiveGoodsOrderMessage": "ecom",
+    "AwemeShopExplainMessage": "ecom",
 }
 
 WS_HOSTS: tuple[str, ...] = (
@@ -81,7 +109,72 @@ LIGHT_GIFT_NAMES: dict[str, str] = {
     "1663": "点赞心",
 }
 
+# Standard diamond unit price fallback when lightweight gift packets omit diamond_count
+LIGHT_GIFT_DIAMONDS: dict[str, int] = {
+    "110": 1,
+    "462": 1,
+    "463": 1,
+    "565": 2,
+    "626": 9,
+    "1389": 1,
+}
+
 DIRECT_PROXIES = {"http": "", "https": ""}
+
+# Shared in-memory cache for Douyin user_id -> {nickname, display_id, ts} (used for PK opponent name resolution!)
+_DOUYIN_USER_CACHE_LOCK = threading.Lock()
+_DOUYIN_USER_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def lookup_douyin_user_profile(
+    target_uid: str,
+    room_id: str = "",
+    use_system_proxy: bool = False,
+    auth: DouyinAuth | None = None,
+) -> dict[str, str]:
+    """Resolve a numeric Douyin user_id to real Douyin nickname & display_id via live.douyin.com/webcast/user/."""
+    uid = str(target_uid or "").strip()
+    if not uid.isdigit() or len(uid) < 5:
+        return {}
+    now = time.time()
+    with _DOUYIN_USER_CACHE_LOCK:
+        cached = _DOUYIN_USER_CACHE.get(uid)
+        if cached and (now - float(cached.get("ts") or 0.0)) < (3600.0 if cached.get("nickname") else 90.0):
+            return {"nickname": str(cached.get("nickname") or ""), "display_id": str(cached.get("display_id") or "")}
+    try:
+        client = auth
+        if client is None:
+            client = DouyinAuth()
+            if not use_system_proxy:
+                client._proxies = dict(DIRECT_PROXIES)
+            client.perepare_auth("")
+        qs = f"aid=6383&live_id=1&device_platform=web&target_uid={uid}"
+        if room_id:
+            qs += f"&current_room_id={room_id}"
+        resp = client.request(
+            "GET",
+            f"https://{LIVE_HOST}/webcast/user/?{qs}",
+            headers={"referer": f"https://{LIVE_HOST}/", "accept": "application/json, text/plain, */*"},
+            verify=False,
+            timeout=8,
+        )
+        if resp.status_code == 200 and resp.text:
+            body = resp.json()
+            data = body.get("data") if isinstance(body, dict) else None
+            if isinstance(data, dict):
+                nick = str(data.get("nickname") or "").replace(ZWSP, "").strip()
+                disp = str(data.get("display_id") or data.get("short_id") or "").strip()
+                if nick:
+                    with _DOUYIN_USER_CACHE_LOCK:
+                        if len(_DOUYIN_USER_CACHE) > 2000:
+                            _DOUYIN_USER_CACHE.clear()
+                        _DOUYIN_USER_CACHE[uid] = {"nickname": nick, "display_id": disp, "ts": now}
+                    return {"nickname": nick, "display_id": disp}
+    except Exception as exc:
+        logger.debug(f"解析对手主播 {uid} 抖音昵称失败: {exc}")
+    with _DOUYIN_USER_CACHE_LOCK:
+        _DOUYIN_USER_CACHE[uid] = {"nickname": "", "display_id": "", "ts": now}
+    return {}
 
 
 def _parse_hhmm(value: str) -> tuple[int, int] | None:
@@ -209,25 +302,88 @@ def _classify_fansclub_event(action: int, content: str) -> tuple[str, str]:
     return "other", "动态"
 
 
+def normalize_cookie_input(raw_input: str) -> str:
+    """
+    Smart cloud Cookie parser: accepts
+    1) cURL (bash / Windows cmd) copied from browser DevTools Network tab (preserves HttpOnly sessionid!)
+    2) Cookie-Editor / EditThisCookie JSON array
+    3) Netscape cookies.txt lines
+    4) 'Cookie: k=v; ...' header line
+    5) Plain 'k=v; k2=v2' cookie string
+    """
+    import json as _json
+
+    text = str(raw_input or "").strip()
+    if not text:
+        return ""
+
+    # 1. Cookie-Editor JSON array export
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            arr = _json.loads(text)
+            if isinstance(arr, list):
+                pairs = []
+                for item in arr:
+                    if isinstance(item, dict) and item.get("name"):
+                        pairs.append(f"{str(item['name']).strip()}={str(item.get('value', '')).strip()}")
+                if pairs:
+                    return "; ".join(pairs)
+        except Exception:
+            pass
+
+    # 2. cURL command (bash or cmd with ^ escapes)
+    if re.match(r"^\s*curl\b", text, re.IGNORECASE):
+        unfolded = text.replace("^\r\n", " ").replace("^\n", " ").replace("\\\r\n", " ").replace("\\\n", " ")
+        # Match -b '...' / --cookie '...' / -H 'cookie: ...' (single or double quotes, with or without ^)
+        cleaned = unfolded.replace('^"', '"').replace("^%", "%").replace("^&", "&")
+        patterns = [
+            r"""(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]""",
+            r"""(?:^|\s)-H\s+['"]cookie\s*:\s*([^'"]+)['"]""",
+        ]
+        for pat in patterns:
+            m = re.search(pat, cleaned, re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+
+    # 3. Netscape cookies.txt tab-separated lines
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if lines and all("\t" in ln and len(ln.split("\t")) >= 7 for ln in lines[:3]):
+        pairs = []
+        for ln in lines:
+            cols = ln.split("\t")
+            if len(cols) >= 7 and cols[5].strip():
+                pairs.append(f"{cols[5].strip()}={cols[6].strip()}")
+        if pairs:
+            return "; ".join(pairs)
+
+    # 4. Header prefix 'Cookie: ...'
+    m_hdr = re.match(r"^\s*cookie\s*:\s*(.+)$", text, re.IGNORECASE | re.DOTALL)
+    if m_hdr:
+        text = m_hdr.group(1).strip()
+
+    # Flatten accidental newlines
+    return " ".join(text.splitlines()).strip()
+
+
 def validate_cookie_string(
     cookie_str: str,
     test_network: bool = True,
     use_system_proxy: bool = False,
 ) -> dict[str, Any]:
-    raw = (cookie_str or "").strip()
+    raw = normalize_cookie_input(cookie_str)
     parsed = trans_cookies(raw)
     keys = set(parsed.keys())
 
     has_ttwid = bool(parsed.get("ttwid"))
-    has_login = bool(keys.intersection({"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "odin_tt"}))
+    has_login = bool(keys.intersection({"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "uid_tt_ss", "odin_tt"}))
     has_web_id = bool(parsed.get("s_v_web_id"))
 
     details = []
     details.append("已包含 ttwid" if has_ttwid else "未显式包含 ttwid（连接时将自动获取）")
     details.append(
-        "检测到登录态凭证（可解锁贡献榜精确分）"
+        "✅ 已检测到抖音登录态（sessionid/sid_tt），可解锁贡献榜精确音浪"
         if has_login
-        else "游客态（支持公开直播间监听，登录后可解锁完整贡献榜数值）"
+        else "⚠ 未检测到登录态（缺少 HttpOnly 的 sessionid），仅处于游客态，无法解锁隐藏贡献分；请用 F12 → 网络 → 右键「复制为 cURL」整段粘贴！"
     )
 
     network_ok = None
@@ -248,7 +404,7 @@ def validate_cookie_string(
             got_ttwid = resp.cookies.get("ttwid") or auth.cookie.get("ttwid", "")
             if resp.status_code == 200 and ("__ac_nonce" not in (resp.text or "") or got_ttwid):
                 network_ok = True
-                mode_tag = "系统代理" if use_system_proxy else "国内直连"
+                mode_tag = "系统代理" if use_system_proxy else "云端直连"
                 network_msg = f"{mode_tag}连通正常（HTTP {resp.status_code}）"
                 if got_ttwid and not has_ttwid:
                     network_msg += "，已自动握手获取 ttwid"
@@ -259,15 +415,21 @@ def validate_cookie_string(
             network_ok = False
             network_msg = f"连通测试失败: {exc}"
 
+    summary_msg = f"已识别 {len(keys)} 个 Cookie 字段 · {details[1]}"
+    if network_msg:
+        summary_msg += f" · {network_msg}"
+
     return {
         "ok": bool(network_ok) if test_network else (len(keys) > 0),
         "token_count": len(keys),
         "has_ttwid": has_ttwid,
         "has_login": has_login,
         "has_web_id": has_web_id,
+        "normalized_cookie": raw,
         "details": details,
         "network_ok": network_ok,
         "network_msg": network_msg,
+        "message": summary_msg,
     }
 
 
@@ -313,17 +475,42 @@ class RoomMonitorSession:
     def __init__(
         self,
         live_id: str,
-        config: ConfigManager,
+        config: Any,
         task_cfg: dict[str, Any] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_status: Callable[[str, dict[str, Any]], None] | None = None,
+        db: Any = None,
+        user_id: int | None = None,
+        record_quota_lock: threading.RLock | None = None,
     ) -> None:
         self.live_id = str(live_id).strip()
         self.config = config
+        self._db = db
+        self._user_id = user_id
+        self._record_quota_lock = record_quota_lock or threading.RLock()
+        self._db_session_id: int | None = None
+        self._last_history_flush_ts: float = 0.0
         self.task = normalize_room_task({**(task_cfg or {}), "live_id": self.live_id})
         self.stats = StatsAggregator()
         self._on_event = on_event
         self._on_status = on_status
+        self.pk = PKTracker(
+            live_id=self.live_id,
+            db=db,
+            user_id=user_id,
+            on_pk_event=lambda content, meta: self._emit_event("pk", content, meta=meta),
+            on_resolve_anchor=self._async_resolve_pk_anchor,
+            on_pk_updated=lambda: self._set_status(self._status, self._status_message),
+        )
+        self.ecom = EcomTracker(
+            live_id=self.live_id,
+            db=db,
+            user_id=user_id,
+            on_ecom_event=lambda content, meta: self._emit_event("ecom", content, meta=meta),
+        )
+        self._last_ecom_sync_ts: float = 0.0
+        # Heal any previously persisted PK records that still show placeholder 主播#xxxx
+        threading.Thread(target=self.pk.heal_unresolved_names, daemon=True).start()
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -371,9 +558,32 @@ class RoomMonitorSession:
         self._last_stats_log_ts: float = 0.0
         self._last_ws_data_ts: float = 0.0
 
+        def _on_rec_start(info: dict[str, Any]) -> int | None:
+            if self._db and self._user_id is not None:
+                return self._db.create_recording_record(
+                    user_id=self._user_id,
+                    live_id=self.live_id,
+                    anchor_name=info.get("anchor_name") or self.live_id,
+                    file_path=info.get("file_path") or "",
+                    fmt=info.get("format") or "mp4",
+                    quality=info.get("quality") or "",
+                )
+            return None
+
+        def _on_rec_finish(info: dict[str, Any]) -> None:
+            if self._db and info.get("rec_id") is not None:
+                self._db.finish_recording_record(
+                    rec_id=int(info["rec_id"]),
+                    size_bytes=int(info.get("size_bytes") or 0),
+                    duration_sec=int(info.get("duration_sec") or 0),
+                    file_path=str(info.get("file_path") or ""),
+                )
+
         self.recorder = FFmpegRecorder(
             live_id=self.live_id,
             on_log=lambda msg: self._emit_event("system", f"[录制] {msg}"),
+            on_start=_on_rec_start,
+            on_finish=_on_rec_finish,
         )
 
         if self._schedule_armed:
@@ -381,6 +591,24 @@ class RoomMonitorSession:
             self._status_message = f"定时待命（{self.task['schedule_start']} 开始）"
 
     # ---------- Helpers & State Snapshots ----------
+
+    def _async_resolve_pk_anchor(self, target_uid: str) -> None:
+        uid = str(target_uid or "").strip()
+        if not uid.isdigit():
+            return
+
+        def _worker():
+            with self._lock:
+                rid = str(self._room_meta.get("room_id") or "")
+            use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
+            prof = lookup_douyin_user_profile(uid, room_id=rid, use_system_proxy=use_proxy)
+            nick = prof.get("nickname") or ""
+            disp = prof.get("display_id") or ""
+            if nick:
+                logger.info(f"[{self.live_id}] 自动识别 PK 对手主播：{uid} → {nick} (抖音号 {disp or '-'})")
+                self.pk.register_anchor(uid=uid, nickname=nick, display_id=disp)
+
+        threading.Thread(target=_worker, name=f"PKNameResolve-{uid[-4:]}", daemon=True).start()
 
     def _offline_remaining_sec(self) -> int:
         timeout_min = int(self.task.get("offline_stop_minutes", 30) or 0)
@@ -404,6 +632,8 @@ class RoomMonitorSession:
                 "has_stream": bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default")),
                 "recording": self.recorder.status(),
                 "stats": self.stats.compact_summary(),
+                "pk": self.pk.compact_summary(),
+                "ecom": self.ecom.compact_summary(),
             }
 
     def get_state(self) -> dict[str, Any]:
@@ -424,6 +654,8 @@ class RoomMonitorSession:
                 ),
                 "recording": self.recorder.status(),
                 "stats": self.stats.snapshot(),
+                "pk": self.pk.snapshot(),
+                "ecom": self.ecom.snapshot(),
             }
 
     def get_history(self, limit: int = 250) -> list[dict[str, Any]]:
@@ -440,6 +672,9 @@ class RoomMonitorSession:
             merged = {**self.task, **(patch or {}), "live_id": self.live_id}
             self.task = normalize_room_task(merged)
             self._schedule_armed = bool(self.task.get("schedule_enabled", False))
+            # Reset daily trigger lock when user explicitly updates schedule parameters
+            if any(k in (patch or {}) for k in ("schedule_enabled", "schedule_start", "schedule_end", "schedule_daily")):
+                self._schedule_triggered_date = ""
             if self.task.get("alias") and not self._room_meta.get("room_id"):
                 self._room_meta["anchor_name"] = self.task["alias"]
             if self._schedule_armed and not self._running:
@@ -480,7 +715,7 @@ class RoomMonitorSession:
                 "room_id": self.live_id,
                 "type": category,
                 "ts": int(now * 1000),
-                "time": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+                "time": datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S"),
                 "user": user or _extract_user_info(None),
                 "content": content,
                 "meta": meta or {},
@@ -495,6 +730,36 @@ class RoomMonitorSession:
 
     # ---------- Start / Stop / Schedule / Record Controls ----------
 
+    def _flush_history_to_db(self, write_snapshot: bool = True, ended: bool = False) -> None:
+        if not self._db or self._user_id is None:
+            return
+        try:
+            with self._lock:
+                sid = self._db_session_id
+                anchor = self._room_meta.get("anchor_name") or self.live_id
+                title = self._room_meta.get("room_title") or ""
+            snap = self.stats.snapshot()
+            if sid is None and not ended:
+                sid = self._db.start_monitor_session(self._user_id, self.live_id, anchor, title)
+                with self._lock:
+                    self._db_session_id = sid
+            if sid is not None:
+                self._db.record_monitor_tick(
+                    user_id=self._user_id,
+                    live_id=self.live_id,
+                    session_id=sid,
+                    snap=snap,
+                    anchor_name=anchor,
+                    room_title=title,
+                    write_snapshot=write_snapshot,
+                    ended=ended,
+                )
+                if ended:
+                    with self._lock:
+                        self._db_session_id = None
+        except Exception as exc:
+            logger.debug(f"[{self.live_id}] 写入历史快照异常: {exc}")
+
     def start(self, reset_stats: bool = True, triggered_by_schedule: bool = False) -> dict[str, Any]:
         self._stop_worker_only()
         with self._lock:
@@ -504,9 +769,21 @@ class RoomMonitorSession:
             self._running = True
             self._has_been_live = False
             self._offline_since = None
+            self._last_history_flush_ts = 0.0
             if reset_stats:
                 self._history.clear()
                 self.stats.reset()
+                self._db_session_id = None
+            if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
+                self.config.set_room_auto_monitor(self.live_id, True)
+
+        if self._db and self._user_id is not None and self._db_session_id is None:
+            try:
+                anchor = self._room_meta.get("anchor_name") or self.live_id
+                title = self._room_meta.get("room_title") or ""
+                self._db_session_id = self._db.start_monitor_session(self._user_id, self.live_id, anchor, title)
+            except Exception as exc:
+                logger.debug(f"[{self.live_id}] 创建监控场次记录异常: {exc}")
 
         prefix = "【定时触发】" if triggered_by_schedule else ""
         self._set_status("connecting", f"{prefix}正在连接直播间 {self.live_id}...")
@@ -537,15 +814,25 @@ class RoomMonitorSession:
         self._worker_thread = None
         self.recorder.stop(timeout=4.0)
         self._live_auth = None
+        self.pk.check_timeouts(force_close=True)
+        self.ecom.flush()
+        self._flush_history_to_db(write_snapshot=True, ended=True)
         with self._lock:
             self._running = False
 
     def stop(self, reason: str = "已手动停止监控", final_status: str = "idle", disarm_schedule: bool = True) -> dict[str, Any]:
+        if hasattr(self.config, "set_room_auto_monitor"):
+            self.config.set_room_auto_monitor(self.live_id, False)
         if disarm_schedule:
             with self._lock:
                 self._schedule_armed = False
                 self.task["schedule_enabled"] = False
                 self.config.upsert_saved_room(self.task)
+        else:
+            with self._lock:
+                if self._schedule_armed:
+                    # Prevent scheduler from immediately re-triggering on the same calendar day after manual stop
+                    self._schedule_triggered_date = datetime.now(BJ_TZ).strftime("%Y-%m-%d")
         self._stop_worker_only()
         with self._lock:
             self._offline_since = None
@@ -555,6 +842,7 @@ class RoomMonitorSession:
 
     def scheduler_tick(self, now_dt: datetime) -> None:
         """Called every 1s by MultiRoomManager to enforce schedule windows & offline countdown updates."""
+        self.pk.check_timeouts(force_close=False)
         with self._lock:
             armed = self._schedule_armed and bool(self.task.get("schedule_enabled", False))
             running = self._running
@@ -584,10 +872,8 @@ class RoomMonitorSession:
 
         if in_window:
             if not running:
-                # Avoid immediately restarting in the same day if auto_stopped after 30min offline!
-                if status == "auto_stopped" and self._schedule_triggered_date == today_key:
-                    return
-                if not daily and self._schedule_triggered_date == today_key:
+                # Avoid immediately restarting in the same day if auto_stopped or manually stopped today!
+                if self._schedule_triggered_date == today_key:
                     return
                 self._schedule_triggered_date = today_key
                 self._next_schedule_sec = 0
@@ -615,15 +901,27 @@ class RoomMonitorSession:
         url, q_label = select_stream_url(self._stream_urls, q)
         if not url:
             return {"ok": False, "error": "当前暂无可用直播流地址（请先确保直播间正在开播）"}
-        res = self.recorder.start(
-            stream_url=url,
-            anchor_name=self._room_meta.get("anchor_name") or self.live_id,
-            save_dir=rec_cfg.get("save_dir", ""),
-            ffmpeg_path=rec_cfg.get("ffmpeg_path", ""),
-            fmt=f,
-            quality_label=q_label,
-            use_system_proxy=bool(self.config.get_options().get("use_system_proxy", False)),
-        )
+        with self._record_quota_lock:
+            if self.recorder.is_recording():
+                return {"ok": True, "already_recording": True, "status": self.recorder.status()}
+            if self._db and self._user_id is not None:
+                quota = self._db.get_user_recording_quota(self._user_id)
+                if not quota.get("allowed"):
+                    return {
+                        "ok": False,
+                        "quota_exceeded": True,
+                        "quota": quota,
+                        "error": quota.get("error") or "录制数量已达会员上限，请先删除旧录制后再试",
+                    }
+            res = self.recorder.start(
+                stream_url=url,
+                anchor_name=self._room_meta.get("anchor_name") or self.live_id,
+                save_dir=rec_cfg.get("save_dir", ""),
+                ffmpeg_path=rec_cfg.get("ffmpeg_path", ""),
+                fmt=f,
+                quality_label=q_label,
+                use_system_proxy=bool(self.config.get_options().get("use_system_proxy", False)),
+            )
         self._set_status(self._status, self._status_message)
         return res
 
@@ -638,6 +936,8 @@ class RoomMonitorSession:
         try:
             self._live_auth = self._build_auth(cookie_str)
             threading.Thread(target=self.refresh_ranklist, daemon=True).start()
+            if self.ecom.has_cart:
+                threading.Thread(target=self.refresh_ecom_cart, args=(True,), daemon=True).start()
         except Exception as exc:
             logger.debug(f"[{self.live_id}] 热更新 Cookie 失败: {exc}")
 
@@ -670,9 +970,53 @@ class RoomMonitorSession:
                 timeout=12,
             )
             self.stats.update_rest_ranklist(resp)
+            self._set_status(self._status, self._status_message)
         except Exception as exc:
             logger.debug(f"[{self.live_id}] 拉取贡献榜失败: {exc}")
         return self.stats.get_full_ranklist()
+
+    def refresh_ecom_cart(self, fetch_list: bool = True) -> dict[str, Any]:
+        """Fetch live shopping cart product list (with exact prices) & current explaining card (with live sales)."""
+        with self._lock:
+            room_id = self._room_meta.get("room_id") or ""
+            anchor_id = self._room_meta.get("anchor_id") or ""
+            sec_uid = self._room_meta.get("sec_uid") or ""
+        if not room_id or not anchor_id:
+            return self.ecom.snapshot()
+        try:
+            auth = self._live_auth or self._build_auth()
+            use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
+            auth._proxies = None if use_proxy else dict(DIRECT_PROXIES)
+            hdrs = {"referer": f"https://{LIVE_HOST}/{self.live_id}", "accept": "application/json, text/plain, */*"}
+
+            # 1. Fetch live shopping cart product list with exact prices (aid=1128 returns real fen prices!)
+            if fetch_list:
+                r_list = auth.request(
+                    "GET",
+                    f"https://{LIVE_HOST}/live/promotions/page/?aid=1128&room_id={room_id}&author_id={anchor_id}&sec_author_id={sec_uid}&offset=0&limit=50&need_promotion_list=1",
+                    headers=hdrs,
+                    verify=False,
+                    timeout=10,
+                )
+                if r_list.status_code == 200 and r_list.text and r_list.text.strip().startswith("{"):
+                    self.ecom.ingest_promotions_page(r_list.json())
+
+            # 2. Fetch currently explaining popup card with real-time hot_atmosphere.sale_num (aid=6383)
+            r_pop = auth.request(
+                "GET",
+                f"https://{LIVE_HOST}/live/promotions/pop/v3/?aid=6383&live_id=1&device_platform=web&room_id={room_id}&author_id={anchor_id}&sec_author_id={sec_uid}",
+                headers=hdrs,
+                verify=False,
+                timeout=8,
+            )
+            if r_pop.status_code == 200 and r_pop.text and r_pop.text.strip().startswith("{"):
+                self.ecom.ingest_pop_card(r_pop.json())
+
+            self._last_ecom_sync_ts = time.time()
+            self._set_status(self._status, self._status_message)
+        except Exception as exc:
+            logger.debug(f"[{self.live_id}] 拉取小黄车商品数据失败: {exc}")
+        return self.ecom.snapshot()
 
     # ---------- Real Douyin Live Worker Loop ----------
 
@@ -687,6 +1031,11 @@ class RoomMonitorSession:
             tot_val = int(rstats.get("total_user") or 0)
             tot_str = str(rstats.get("total_user_str") or "")
             init_likes = int(room_obj.get("like_count") or 0)
+            init_fan_ticket = max(
+                parse_cn_score(rstats.get("fan_ticket")),
+                parse_cn_score(room_obj.get("fan_ticket")),
+                parse_cn_score(rstats.get("money_str")),
+            )
             if cur_val > 0 or tot_val > 0 or tot_str:
                 self.stats.record_viewer_stats(
                     current=cur_val if cur_val > 0 else None,
@@ -697,11 +1046,69 @@ class RoomMonitorSession:
                 )
             if init_likes > 0:
                 self.stats.seed_initial_likes(init_likes)
+            if init_fan_ticket > 0:
+                self.stats.update_room_fan_ticket(init_fan_ticket)
             urls = _extract_stream_urls_from_state(state_data)
             if urls.get("flv") or urls.get("hls") or urls.get("default"):
                 self._stream_urls = urls
+            self._apply_ssr_pk_state(room_obj)
+            self.ecom.ingest_ssr_cart(
+                has_commerce_goods=bool(room_obj.get("has_commerce_goods")),
+                room_cart=room_obj.get("room_cart") if isinstance(room_obj.get("room_cart"), dict) else None,
+            )
         except Exception as exc:
             logger.debug(f"[{self.live_id}] SSR 状态解析异常: {exc}")
+
+    def _apply_ssr_pk_state(self, room_obj: dict[str, Any]) -> None:
+        """Recover in-progress PK info if connecting when anchor is already mid-PK."""
+        try:
+            lm = room_obj.get("link_mic")
+            if not isinstance(lm, dict) or not lm:
+                return
+            # Harvest linked anchor names from SSR link_mic
+            for list_key in ("linked_user_list", "anchor_list", "rival_anchor_list", "users"):
+                arr = lm.get(list_key)
+                if isinstance(arr, list):
+                    for item in arr:
+                        if not isinstance(item, dict):
+                            continue
+                        u = item.get("user") if isinstance(item.get("user"), dict) else item
+                        uid = str(u.get("id_str") or u.get("id") or u.get("user_id") or "")
+                        nick = str(u.get("nickname") or u.get("nick_name") or "").replace(ZWSP, "").strip()
+                        if uid and nick:
+                            self.pk.register_anchor(uid=uid, nickname=nick)
+            bs = lm.get("battle_settings")
+            b_scores = lm.get("battle_scores") or lm.get("user_scores") or []
+            if isinstance(bs, dict) and bs.get("battle_id"):
+                bid = str(bs.get("battle_id_str") or bs.get("battle_id") or "")
+                cid = str(bs.get("channel_id_str") or bs.get("channel_id") or lm.get("channel_id") or "")
+                st_ms = int(bs.get("start_time_ms") or 0)
+                dur = int(bs.get("duration") or 0)
+                theme = str(bs.get("theme") or "")
+                finished = bool(int(bs.get("finished") or 0))
+                if not finished and isinstance(b_scores, list) and b_scores:
+                    parsed_scores = []
+                    for s in b_scores:
+                        if not isinstance(s, dict):
+                            continue
+                        uid = str(s.get("user_id_str") or s.get("user_id") or "")
+                        sc = int(s.get("score") or 0)
+                        tsc = int(s.get("multi_pk_team_score") or 0)
+                        if uid:
+                            parsed_scores.append({"uid": uid, "score": sc, "team_score": tsc})
+                    if parsed_scores:
+                        self.pk.ingest_scores(
+                            scores=parsed_scores,
+                            battle_id=bid,
+                            channel_id=cid,
+                            start_time_ms=st_ms,
+                            duration_sec=dur,
+                            theme=theme,
+                            authoritative=True,
+                            finished=False,
+                        )
+        except Exception as exc:
+            logger.debug(f"[{self.live_id}] SSR PK 状态解析跳过: {exc}")
 
     def _handle_offline_transition(self, anchor_name: str) -> bool:
         """
@@ -711,6 +1118,7 @@ class RoomMonitorSession:
         # Always stop active FFmpeg segment gracefully when stream goes offline
         if self.recorder.is_recording():
             self.recorder.stop(timeout=4.0)
+        self.pk.check_timeouts(force_close=True)
 
         timeout_min = int(self.task.get("offline_stop_minutes", 30) or 0)
         if self._has_been_live and timeout_min > 0:
@@ -776,6 +1184,12 @@ class RoomMonitorSession:
                         "room_status": room_status,
                     }
                     self._live_auth = auth
+                    self.pk.set_room_identity(
+                        anchor_id=room_patch["anchor_id"],
+                        anchor_name=anchor_name,
+                        room_id=room_patch["room_id"],
+                        sec_uid=room_patch["sec_uid"],
+                    )
                     self.config.remember_room(self.live_id, anchor_name, room_title)
 
                     if room_status == 4:
@@ -846,10 +1260,14 @@ class RoomMonitorSession:
         self._last_ws_data_ts = time.time()
 
         def _aux_loop():
-            # Initial ranklist pull immediately
+            # Initial ranklist & shopping cart pull immediately
             self.refresh_ranklist()
+            if self.ecom.has_cart:
+                self.refresh_ecom_cart(fetch_list=True)
             last_rank = time.time()
             last_rest = time.time()
+            last_ecom_pop = time.time()
+            last_ecom_list = time.time()
 
             while not self._aux_stop.wait(timeout=3.0):
                 if self._stop_event.is_set():
@@ -867,10 +1285,20 @@ class RoomMonitorSession:
                         pass
                     return
 
-                # 2. Periodic contributor ranklist refresh (every 15s)
-                if now - last_rank >= 15.0:
+                # 2. Periodic contributor ranklist refresh (every 10s for tighter accuracy)
+                if now - last_rank >= 10.0:
                     last_rank = now
                     self.refresh_ranklist()
+
+                # 2b. Periodic live shopping cart (小黄车) sales & explaining card refresh (only when cart exists!)
+                if self.ecom.has_cart:
+                    if now - last_ecom_list >= 45.0:
+                        last_ecom_list = now
+                        last_ecom_pop = now
+                        self.refresh_ecom_cart(fetch_list=True)
+                    elif now - last_ecom_pop >= 12.0:
+                        last_ecom_pop = now
+                        self.refresh_ecom_cart(fetch_list=False)
 
                 # 3. Periodic REST authoritative calibration (every 30s) — fixes 2M+ room drift & detects offline!
                 if now - last_rest >= self.REST_CALIBRATION_SEC:
@@ -888,6 +1316,11 @@ class RoomMonitorSession:
                             self._apply_ssr_room_state(st_data)
                     except Exception as exc:
                         logger.debug(f"[{self.live_id}] REST 校准跳过: {exc}")
+
+                # 4. Periodic 7-day history persistence (every 60s, independent of open browser tabs!)
+                if now - self._last_history_flush_ts >= 60.0:
+                    self._last_history_flush_ts = now
+                    self._flush_history_to_db(write_snapshot=True, ended=False)
 
         threading.Thread(target=_aux_loop, name=f"AuxMonitor-{self.live_id}", daemon=True).start()
 
@@ -1070,7 +1503,7 @@ class RoomMonitorSession:
             category = METHOD_TO_CATEGORY.get(method)
             if not category:
                 continue
-            if deep_mute and category != "system" and not switches.get(category, True):
+            if deep_mute and category not in ("system", "pk", "ecom") and not switches.get(category, True):
                 continue
             try:
                 self._dispatch_protobuf(method, msg.payload, ws_conn)
@@ -1128,10 +1561,20 @@ class RoomMonitorSession:
         elif method == "GiftMessage":
             u = _extract_user_info(m.user)
             self.stats.note_active_fan(u["id"], u["fans_level"], u["fans_club_name"])
+            msg_id = str(getattr(m.common, "msg_id", "") or "")
             gift_id = str(getattr(m, "gift_id", "") or getattr(m.gift, "id", "") or "")
             gift_name = str(getattr(m.gift, "name", "") or LIGHT_GIFT_NAMES.get(gift_id, "") or f"礼物#{gift_id}")
             diamond_unit = int(getattr(m.gift, "diamond_count", 0) or 0)
-            combo_count = max(1, int(getattr(m, "combo_count", 0) or getattr(m, "repeat_count", 0) or getattr(m, "total_count", 0) or 1))
+            if diamond_unit <= 0 and gift_id in LIGHT_GIFT_DIAMONDS:
+                diamond_unit = LIGHT_GIFT_DIAMONDS[gift_id]
+
+            group_count = max(1, int(getattr(m, "group_count", 0) or 1))
+            repeat_cnt = int(getattr(m, "repeat_count", 0) or 0)
+            combo_cnt = int(getattr(m, "combo_count", 0) or 0)
+            total_cnt = int(getattr(m, "total_count", 0) or 0)
+            direct_cnt = int(getattr(m, "count", 0) or 0)
+            combo_count = max(1, repeat_cnt, combo_cnt)
+            total_units = max(total_cnt, direct_cnt, combo_count * group_count)
             repeat_end = bool(getattr(m, "repeat_end", 0))
             group_id = str(getattr(m, "group_id", "") or "")
             to_nick = str(getattr(m.to_user, "nickname", "") or "").replace(ZWSP, "")
@@ -1155,14 +1598,22 @@ class RoomMonitorSession:
                 pay_level=u["pay_level"],
                 fans_level=u["fans_level"],
                 allow_leaderboard=True,
+                group_count=group_count,
+                total_units=total_units,
+                msg_id=msg_id,
+                count_as_gifter=True,
             )
+            if calc.get("duplicate"):
+                return
             to_hint = f" 给 {to_nick}" if to_nick and to_nick != self._room_meta.get("anchor_name") else ""
+            qty_label = f"×{group_count}×{combo_count}连击" if (group_count > 1 and combo_count > 1) else f"×{calc['combo_units']}"
             end_tag = "（连击结束）" if (repeat_end and combo_count > 1) else ""
-            diamond_str = f" · {calc['combo_diamonds']} 钻" if calc["combo_diamonds"] > 0 else ""
-            content = f"送出 {gift_name} ×{combo_count}{to_hint}{diamond_str}{end_tag}"
-            self._emit_event("gift", content, user=u, meta={"gift_name": gift_name, "combo_count": combo_count, "combo_diamonds": calc["combo_diamonds"]})
+            diamond_str = f" · {calc['combo_diamonds']} 音浪" if calc["combo_diamonds"] > 0 else ""
+            content = f"送出 {gift_name} {qty_label}{to_hint}{diamond_str}{end_tag}"
+            self._emit_event("gift", content, user=u, meta={"gift_name": gift_name, "combo_count": calc["combo_units"], "combo_diamonds": calc["combo_diamonds"]})
 
         elif method == "LightGiftMessage":
+            msg_id = str(getattr(m.common, "msg_id", "") or "")
             gift_id = str(getattr(m.gift_info, "gift_id", "") or getattr(m.gift_struct, "id", "") or "")
             gift_name = str(
                 getattr(m.gift_struct, "name", "")
@@ -1170,26 +1621,41 @@ class RoomMonitorSession:
                 or (f"轻礼物#{gift_id}" if gift_id else "人气轻礼物")
             )
             diamond_unit = int(getattr(m.gift_struct, "diamond_count", 0) or getattr(m.gift_info, "diamond_count", 0) or 0)
-            combo_count = max(1, int(getattr(m, "combo_count", 0) or getattr(m, "repeat_count", 0) or getattr(m, "count", 0) or 1))
+            if diamond_unit <= 0 and gift_id in LIGHT_GIFT_DIAMONDS:
+                diamond_unit = LIGHT_GIFT_DIAMONDS[gift_id]
+            group_count = max(1, int(getattr(m, "group_count", 0) or 1))
+            combo_count = max(1, int(getattr(m, "repeat_count", 0) or 0), int(getattr(m, "combo_count", 0) or 0))
+            direct_cnt = int(getattr(m, "count", 0) or 0)
+            total_units = max(direct_cnt, combo_count * group_count)
             u = _extract_user_info(getattr(m.common, "user", None))
+            has_real_user = bool(u["id"]) or u["nickname"] not in ("系统", "匿名用户", "", "热心观众")
             if u["nickname"] in ("系统", "匿名用户", ""):
                 u["nickname"] = "观众"
             calc = self.stats.record_gift(
-                user_id=u["id"] or f"light_{getattr(m.common, 'msg_id', '')}",
+                user_id=u["id"],
                 nickname=u["nickname"],
                 gift_id=gift_id or gift_name,
                 group_id="",
                 combo_count=combo_count,
                 diamond_unit=diamond_unit,
                 repeat_end=True,
-                allow_leaderboard=False,
+                pay_level=u["pay_level"],
+                fans_level=u["fans_level"],
+                allow_leaderboard=has_real_user,
+                group_count=group_count,
+                total_units=total_units,
+                msg_id=msg_id,
+                count_as_gifter=has_real_user,
             )
-            diamond_str = f" · {calc['combo_diamonds']} 钻" if calc["combo_diamonds"] > 0 else ""
-            self._emit_event("gift", f"送出 {gift_name} ×{combo_count}{diamond_str}", user=u, meta={"gift_name": gift_name, "light": True})
+            if calc.get("duplicate"):
+                return
+            diamond_str = f" · {calc['combo_diamonds']} 音浪" if calc["combo_diamonds"] > 0 else ""
+            self._emit_event("gift", f"送出 {gift_name} ×{calc['combo_units']}{diamond_str}", user=u, meta={"gift_name": gift_name, "light": True})
 
         elif method == "BindingGiftMessage":
             desc = str(getattr(m.common, "describe", "") or "送出了组合礼物")
-            self.stats.record_gift("", "礼物播报", "binding", "", 1, 0, True, allow_leaderboard=False)
+            msg_id = str(getattr(m.common, "msg_id", "") or "")
+            self.stats.record_gift("", "礼物播报", "binding", "", 1, 0, True, allow_leaderboard=False, msg_id=msg_id, count_as_gifter=False)
             self._emit_event("gift", desc, meta={"gift_name": "组合礼物"})
 
         elif method == "LikeMessage":
@@ -1330,21 +1796,30 @@ class RoomMonitorSession:
 
         elif method == "RoomRankMessage":
             try:
+                raw_list = list(getattr(m, "ranks", []) or []) or list(getattr(m, "audience_ranks", []) or [])
                 ws_ranks = []
-                for idx, rk in enumerate(getattr(m, "audience_ranks", []) or [], 1):
+                for idx, rk in enumerate(raw_list, 1):
                     ru = _extract_user_info(rk.user)
                     ws_ranks.append({
-                        "rank": idx,
+                        "rank": int(getattr(rk, "rank", 0) or idx),
                         "user_id": ru["id"],
                         "nickname": ru["nickname"],
                         "pay_level": ru["pay_level"],
                         "fans_level": ru["fans_level"],
-                        "score": int(getattr(rk, "score", 0) or 0),
+                        "score": int(getattr(rk, "score", 0) or 0) or parse_cn_score(getattr(rk, "score_str", "")),
                     })
                 if ws_ranks:
                     self.stats.update_ws_ranks(ws_ranks)
             except Exception:
                 pass
+
+        elif method == "UpdateFanTicketMessage":
+            room_ft = int(getattr(m, "room_fan_ticket_count", 0) or 0)
+            if room_ft <= 0:
+                room_ft = parse_cn_score(getattr(m, "room_fan_ticket_count_text", ""))
+            force_upd = bool(getattr(m, "force_update", False))
+            if room_ft > 0:
+                self.stats.update_room_fan_ticket(room_ft, force_update=force_upd)
 
         elif method == "RoomStatsMessage":
             # Only update online viewer count when display_type indicates real online audience (not incremental delta!)
@@ -1377,47 +1852,570 @@ class RoomMonitorSession:
                 except Exception:
                     pass
 
+        elif METHOD_TO_CATEGORY.get(method) == "pk":
+            self._dispatch_pk_protobuf(method, m)
+
+        elif METHOD_TO_CATEGORY.get(method) == "ecom":
+            self._dispatch_ecom_protobuf(method, m)
+
+    def _dispatch_ecom_protobuf(self, method: str, m) -> None:
+        if method == "LiveShoppingMessage":
+            msg_type = int(getattr(m, "msg_type", 0) or 0)
+            pid = str(getattr(m, "promotion_id", "") or "")
+            pnum = int(getattr(m, "promotions_num", 0) or 0)
+            upi = getattr(m, "updated_product_info", None)
+            title = str(getattr(upi, "title", "") or "").strip() if upi else ""
+            price_fen = int(getattr(upi, "price", 0) or 0) if upi else 0
+            cover = str(getattr(upi, "cover", "") or "").strip() if upi else ""
+            if price_fen <= 0:
+                usi = getattr(m, "update_sku_info", None)
+                if usi is not None:
+                    price_fen = int(getattr(usi, "coupon_price", 0) or getattr(usi, "min_price", 0) or 0)
+            sold_out = bool(getattr(m, "sold_out", False))
+            ha = getattr(m, "hot_atmosphere", None)
+            hot_sale = str(getattr(ha, "sale_num", "") or getattr(ha, "num", "") or "").strip() if ha else ""
+            toast = str(getattr(m, "update_toast", "") or getattr(m, "ecom_notice", "") or "").strip()
+
+            need_refresh = self.ecom.ingest_ws_shopping(
+                msg_type=msg_type,
+                promotion_id=pid,
+                promotions_num=pnum,
+                title=title,
+                price_fen=price_fen,
+                cover=cover,
+                sold_out=sold_out,
+                hot_sale_num=hot_sale,
+                toast=toast,
+            )
+            # Auction success counts as an exact live order!
+            auc = getattr(m, "auction_success", None)
+            if auc is not None and int(getattr(auc, "price", 0) or 0) > 0:
+                self.ecom.ingest_ws_order_event(
+                    units=max(1, int(getattr(auc, "total", 1) or 1)),
+                    money_fen=int(getattr(auc, "price", 0) or 0),
+                    text=f"竞拍成交：{getattr(auc, 'product_name', '') or getattr(auc, 'title', '')}",
+                    promotion_id=str(getattr(auc, "product_id", "") or pid),
+                )
+            if need_refresh and (time.time() - self._last_ecom_sync_ts) >= 5.0:
+                self._last_ecom_sync_ts = time.time()
+                threading.Thread(target=self.refresh_ecom_cart, args=(True,), daemon=True).start()
+
+        elif method == "ProductChangeMessage":
+            total = int(getattr(m, "total", 0) or 0)
+            toast = str(getattr(m, "update_toast", "") or "").strip()
+            items = []
+            for pi in (getattr(m, "update_product_info", None) or []):
+                items.append({
+                    "promotion_id": str(getattr(pi, "promotion_id", "") or ""),
+                    "index": int(getattr(pi, "index", 0) or 0),
+                    "explain_type": int(getattr(pi, "explain_type", 0) or 0),
+                })
+            need_refresh = self.ecom.ingest_ws_product_change(total=total, items=items, toast=toast)
+            if need_refresh and (time.time() - self._last_ecom_sync_ts) >= 8.0:
+                self._last_ecom_sync_ts = time.time()
+                threading.Thread(target=self.refresh_ecom_cart, args=(True,), daemon=True).start()
+
+        elif method == "LiveEcomMessage":
+            nick = str(getattr(m, "nick_name", "") or "").replace(ZWSP, "").strip()
+            cnt = int(getattr(m, "purchase_cnt", 0) or 0)
+            text = str(getattr(m, "text", "") or "").strip()
+            if nick or cnt > 0 or text:
+                self.ecom.ingest_ws_order_event(
+                    buyer_name=nick,
+                    units=max(1, cnt),
+                    text=f"{nick} {text}".strip() if (nick and text and nick not in text) else (text or f"{nick} 正在抢购 ×{max(1, cnt)}"),
+                )
+
+        elif method == "VideoLiveGoodsOrderMessage":
+            u = _extract_user_info(getattr(m, "user", None))
+            go = getattr(m, "goods_order", None)
+            if go is not None:
+                self.ecom.ingest_ws_order_event(
+                    buyer_name=u["nickname"],
+                    units=max(1, int(getattr(go, "order_num", 1) or 1)),
+                    money_fen=int(getattr(go, "order_money", 0) or 0),
+                )
+
+        elif method == "EcomBuyIntentionMessage":
+            counts = []
+            for c in (getattr(m, "counts", None) or []):
+                counts.append({
+                    "id": str(getattr(c, "id", "") or ""),
+                    "title": str(getattr(c, "title", "") or ""),
+                    "count": int(getattr(c, "count", 0) or 0),
+                })
+            self.ecom.ingest_ws_buy_intention(counts)
+
+        elif method == "ShelfTradeDataMessage":
+            data = getattr(m, "data", None)
+            if data is not None:
+                top_list = []
+                for td in (getattr(data, "top_data", None) or []):
+                    t_title = str(getattr(td, "top_data_title", "") or "").strip()
+                    t_val = str(getattr(td, "top_data_value", "") or "").strip()
+                    if t_title and t_val:
+                        top_list.append({"title": t_title, "value": t_val})
+                self.ecom.ingest_ws_shelf_trade(top_list)
+
+        elif method == "AwemeShopExplainMessage":
+            ex = getattr(m, "extra", None)
+            if ex is not None:
+                pid = str(getattr(ex, "promotion_id", "") or "")
+                active = bool(getattr(ex, "active", False))
+                if pid and pid != "0" and active:
+                    need = self.ecom.ingest_ws_shopping(msg_type=2, promotion_id=pid)
+                    if need and (time.time() - self._last_ecom_sync_ts) >= 5.0:
+                        self._last_ecom_sync_ts = time.time()
+                        threading.Thread(target=self.refresh_ecom_cart, args=(True,), daemon=True).start()
+
+        elif method == "LiveEcomGeneralMessage":
+            ct = str(getattr(m, "content_type", "") or "")
+            if ct == "LivePopMessage" and self.ecom.has_cart and (time.time() - self._last_ecom_sync_ts) >= 8.0:
+                self._last_ecom_sync_ts = time.time()
+                threading.Thread(target=self.refresh_ecom_cart, args=(False,), daemon=True).start()
+
+    def _extract_battle_participants(self, msg_obj) -> list[dict[str, Any]]:
+        participants: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for map_attr in ("user_infos", "open_user_infos"):
+            mp = getattr(msg_obj, map_attr, None)
+            if mp is None or not hasattr(mp, "items"):
+                continue
+            for k, bui in mp.items():
+                u = getattr(bui, "user", None)
+                uid = str(getattr(u, "user_id_str", "") or getattr(u, "user_id", "") or (k if map_attr == "user_infos" else "") or "")
+                oid = str(getattr(u, "open_id", "") or getattr(u, "user_open_id_str", "") or (k if map_attr == "open_user_infos" else "") or "")
+                nick = str(getattr(u, "nick_name", "") or "").replace(ZWSP, "").strip()
+                rid = str(getattr(bui, "room_id", "") or "")
+                key = uid or oid or rid
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                participants.append({
+                    "uid": uid or oid,
+                    "open_id": oid,
+                    "nickname": nick,
+                    "room_id": rid,
+                    "team_id": int(getattr(bui, "multi_pk_team_id", 0) or 0),
+                    "pk_result": int(getattr(bui, "pk_result", 0) or 0),
+                })
+        # LinkMicBattleFinish also carries repeated anchors: User
+        for anc in (getattr(msg_obj, "anchors", None) or []):
+            uid = str(getattr(anc, "id_str", "") or getattr(anc, "id", "") or "")
+            nick = str(getattr(anc, "nickname", "") or "").replace(ZWSP, "").strip()
+            if uid:
+                self.pk.register_anchor(uid=uid, nickname=nick)
+                if uid not in seen:
+                    seen.add(uid)
+                    participants.append({"uid": uid, "nickname": nick})
+        return participants
+
+    def _dispatch_pk_protobuf(self, method: str, m) -> None:
+        if method == "LinkMicBattle":
+            bs = getattr(m, "battle_settings", None)
+            bid = str(getattr(bs, "battle_id_str", "") or getattr(bs, "battle_id", "") or "")
+            cid = str(getattr(bs, "channel_id_str", "") or getattr(bs, "channel_id", "") or "")
+            st_ms = int(getattr(bs, "start_time_ms", 0) or 0)
+            dur = int(getattr(bs, "duration", 0) or 0)
+            theme = str(getattr(bs, "theme", "") or getattr(bs, "normal_activity_name", "") or "")
+            finished = bool(int(getattr(bs, "finished", 0) or 0))
+            parts = self._extract_battle_participants(m)
+            if bid or parts:
+                self.pk.ingest_battle_start(
+                    battle_id=bid,
+                    channel_id=cid,
+                    start_time_ms=st_ms,
+                    duration_sec=dur,
+                    theme=theme,
+                    participants=parts,
+                    finished=finished,
+                )
+                self._set_status(self._status, self._status_message)
+
+        elif method == "LinkMicMethod":
+            # 1. Harvest linked anchor names from linked_users / linked_list_users / from_user
+            for arr_name in ("linked_users", "linked_list_users"):
+                for lu in (getattr(m, arr_name, None) or []):
+                    u = getattr(lu, "user", None)
+                    if u is not None:
+                        uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "")
+                        nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "").strip()
+                        if uid and nick:
+                            self.pk.register_anchor(uid=uid, nickname=nick)
+            fu = getattr(m, "from_user", None)
+            if fu is not None:
+                fuid = str(getattr(fu, "id_str", "") or getattr(fu, "id", "") or "")
+                fnick = str(getattr(fu, "nickname", "") or "").replace(ZWSP, "").strip()
+                if fuid and fnick:
+                    self.pk.register_anchor(uid=fuid, nickname=fnick)
+
+            # 2. Extract top contributors per anchor if present
+            contrib_map: dict[str, list[dict[str, Any]]] = {}
+            cm = getattr(m, "contributors", None)
+            if cm is not None and hasattr(cm, "items"):
+                for aid, clist in cm.items():
+                    items = []
+                    for c in (getattr(clist, "contributor_list", None) or []):
+                        cu = getattr(c, "user", None)
+                        cnick = str(getattr(cu, "nickname", "") or "").replace(ZWSP, "").strip()
+                        csc = int(getattr(c, "score", 0) or 0)
+                        if cnick:
+                            items.append({"nickname": cnick, "score": csc})
+                    if items:
+                        contrib_map[str(aid)] = items
+
+            # 3. Real-time authoritative PK score updates (user_scores)
+            us_list = list(getattr(m, "user_scores", None) or [])
+            if us_list:
+                bid = str(getattr(m, "battle_id_str", "") or getattr(m, "battle_id", "") or "")
+                cid = str(getattr(m, "channel_id", "") or "")
+                st_ms = int(getattr(m, "start_time_ms", 0) or 0)
+                if st_ms <= 0:
+                    st_sec = int(getattr(m, "start_time", 0) or 0)
+                    st_ms = st_sec * 1000 if st_sec > 0 else 0
+                dur = int(getattr(m, "duration", 0) or 0)
+                theme = str(getattr(m, "theme", "") or "")
+                parsed_scores = []
+                for us in us_list:
+                    uid = str(getattr(us, "user_id_str", "") or getattr(us, "user_id", "") or "")
+                    oid = str(getattr(us, "open_id_str", "") or getattr(us, "open_id", "") or "")
+                    sc = int(getattr(us, "score", 0) or 0)
+                    tsc = int(getattr(us, "multi_pk_team_score", 0) or 0)
+                    ccnt = int(getattr(us, "contribute_count", 0) or 0)
+                    if uid or oid:
+                        parsed_scores.append({
+                            "uid": uid or oid,
+                            "open_id": oid,
+                            "score": sc,
+                            "team_score": tsc,
+                            "contribute_count": ccnt,
+                            "top_contributors": contrib_map.get(uid) or contrib_map.get(oid) or [],
+                        })
+                if parsed_scores:
+                    self.pk.ingest_scores(
+                        scores=parsed_scores,
+                        battle_id=bid,
+                        channel_id=cid,
+                        start_time_ms=st_ms,
+                        duration_sec=dur,
+                        theme=theme,
+                        authoritative=True,
+                    )
+
+        elif method == "LinkMicArmies":
+            rl2 = getattr(m, "rank_list_v2", None)
+            bs = getattr(rl2, "battle_settings", None) if rl2 is not None else None
+            bid = str(getattr(bs, "battle_id_str", "") or getattr(bs, "battle_id", "") or "")
+            cid = str(getattr(bs, "channel_id_str", "") or getattr(bs, "channel_id", "") or "")
+            st_ms = int(getattr(bs, "start_time_ms", 0) or 0)
+            dur = int(getattr(bs, "duration", 0) or 0)
+            theme = str(getattr(bs, "theme", "") or "")
+            finished = bool(int(getattr(bs, "finished", 0) or 0))
+
+            armies_by_anchor: dict[str, list[dict[str, Any]]] = {}
+            for map_attr in ("user_armies_map", "open_user_armies_map"):
+                mp = getattr(m, map_attr, None)
+                if mp is not None and hasattr(mp, "items"):
+                    for aid, ua in mp.items():
+                        aid_s = str(aid)
+                        items = []
+                        for x in (getattr(ua, "user_armies", None) or []):
+                            items.append({
+                                "nickname": str(getattr(x, "nickname", "") or "").replace(ZWSP, "").strip(),
+                                "score": int(getattr(x, "score", 0) or 0),
+                            })
+                        if items or aid_s:
+                            armies_by_anchor[aid_s] = items
+
+            ac_map = getattr(rl2, "anchor_contributors", None) if rl2 is not None else None
+            if ac_map is not None and hasattr(ac_map, "items"):
+                for aid, bac in ac_map.items():
+                    aid_s = str(aid)
+                    items = []
+                    for rk in (getattr(bac, "ranks", None) or []):
+                        ru = getattr(rk, "user", None)
+                        items.append({
+                            "nickname": str(getattr(ru, "nickname", "") or "").replace(ZWSP, "").strip(),
+                            "score": int(getattr(rk, "score", 0) or 0),
+                        })
+                    if items or aid_s not in armies_by_anchor:
+                        armies_by_anchor[aid_s] = items
+
+            if armies_by_anchor:
+                self.pk.ingest_armies(
+                    armies_by_anchor=armies_by_anchor,
+                    battle_id=bid,
+                    channel_id=cid,
+                    start_time_ms=st_ms,
+                    duration_sec=dur,
+                    theme=theme,
+                    finished=finished,
+                )
+
+        elif method == "LinkMicBattleFinish":
+            bs = getattr(m, "battle_settings", None)
+            bid = str(getattr(bs, "battle_id_str", "") or getattr(bs, "battle_id", "") or "")
+            cid = str(getattr(bs, "channel_id_str", "") or getattr(bs, "channel_id", "") or "")
+            st_ms = int(getattr(bs, "start_time_ms", 0) or 0)
+            dur = int(getattr(bs, "duration", 0) or 0)
+            theme = str(getattr(bs, "theme", "") or "")
+            parts = self._extract_battle_participants(m)
+
+            armies_map: dict[str, list[dict[str, Any]]] = {}
+            for ba in (getattr(m, "battle_armies", None) or []):
+                aid = str(getattr(ba, "anchor_id_str", "") or getattr(ba, "anchor_id", "") or getattr(ba, "anchor_open_id", "") or "")
+                items = [
+                    {
+                        "nickname": str(getattr(ru, "nickname", "") or "").replace(ZWSP, "").strip(),
+                        "score": int(getattr(ru, "score", 0) or 0),
+                    }
+                    for ru in (getattr(ba, "rank_list", None) or [])
+                ]
+                if aid and items:
+                    armies_map[aid] = items
+
+            final_scores = []
+            for sc_obj in (getattr(m, "battle_scores", None) or []):
+                uid = str(getattr(sc_obj, "user_id_str", "") or getattr(sc_obj, "user_id", "") or "")
+                oid = str(getattr(sc_obj, "open_id", "") or "")
+                sc = int(getattr(sc_obj, "score", 0) or 0)
+                tsc = int(getattr(sc_obj, "multi_pk_team_score", 0) or 0)
+                if uid or oid:
+                    final_scores.append({
+                        "uid": uid or oid,
+                        "open_id": oid,
+                        "score": sc,
+                        "team_score": tsc,
+                        "top_contributors": armies_map.get(uid) or armies_map.get(oid) or [],
+                    })
+
+            self.pk.ingest_finish(
+                battle_id=bid,
+                channel_id=cid,
+                start_time_ms=st_ms,
+                duration_sec=dur,
+                theme=theme,
+                participants=parts,
+                scores=final_scores,
+            )
+            self._set_status(self._status, self._status_message)
+
+        elif method == "LinkMicBattlePunish":
+            bid = str(getattr(m, "battle_id", "") or "")
+            cid = str(getattr(m, "channel_id", "") or "")
+            pdur = int(getattr(m, "duration", 0) or 0)
+            mvp_u = getattr(m, "mvp", None)
+            mvp_name = str(getattr(mvp_u, "nickname", "") or "").replace(ZWSP, "").strip()
+            self.pk.ingest_punish(battle_id=bid, channel_id=cid, punish_duration=pdur, mvp_name=mvp_name)
+            self._set_status(self._status, self._status_message)
+
+        elif method == "BattleEndPunishMessage":
+            bs = getattr(m, "battle_settings", None)
+            bid = str(getattr(bs, "battle_id_str", "") or getattr(bs, "battle_id", "") or "")
+            cid = str(getattr(bs, "channel_id_str", "") or getattr(bs, "channel_id", "") or "")
+            self.pk.ingest_finish(battle_id=bid, channel_id=cid)
+            self._set_status(self._status, self._status_message)
+
+        elif method == "BattleStatusMessage":
+            bid = str(getattr(m, "battle_id", "") or "")
+            cid = str(getattr(m, "channel_id", "") or "")
+            st_code = int(getattr(m, "status", 0) or 0)
+            dur = int(getattr(m, "duration", 0) or 0)
+            pdur = int(getattr(m, "punish_duration", 0) or 0)
+            st_ms_raw = str(getattr(m, "start_time_ms", "") or "0")
+            st_ms = int(st_ms_raw) if st_ms_raw.isdigit() else 0
+            if st_code == 2:
+                self.pk.ingest_punish(battle_id=bid, channel_id=cid, punish_duration=pdur)
+            elif st_code >= 3:
+                self.pk.ingest_finish(battle_id=bid, channel_id=cid, start_time_ms=st_ms, duration_sec=dur)
+                self._set_status(self._status, self._status_message)
+
+        elif method == "BattleStateSyncMessage":
+            bs = getattr(m, "battle_settings", None)
+            bid = str(getattr(bs, "battle_id_str", "") or getattr(bs, "battle_id", "") or "")
+            cid = str(getattr(bs, "channel_id_str", "") or getattr(bs, "channel_id", "") or "")
+            st_ms = int(getattr(bs, "start_time_ms", 0) or 0)
+            dur = int(getattr(bs, "duration", 0) or 0)
+            finished = bool(int(getattr(bs, "finished", 0) or 0))
+            if bid and finished:
+                self.pk.ingest_finish(battle_id=bid, channel_id=cid, start_time_ms=st_ms, duration_sec=dur)
+                self._set_status(self._status, self._status_message)
+
+        elif method == "LinkMessage":
+            # Harvest linked opponent anchor nicknames as soon as anchors link up
+            for container_attr, list_attr in (
+                ("linked_list_change_content", "linked_users"),
+                ("linker_battle_connect_content", "anchor_user_list"),
+                ("linker_client_ui_info_change_content", "linked_list_users"),
+            ):
+                cont = getattr(m, container_attr, None)
+                if cont is None:
+                    continue
+                for lu in (getattr(cont, list_attr, None) or []):
+                    u = getattr(lu, "user", None)
+                    if u is not None:
+                        uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "")
+                        nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "").strip()
+                        if uid and nick:
+                            self.pk.register_anchor(uid=uid, nickname=nick)
+
+        elif method in ("LinkmicTeamfightMessage", "LinkmicTeamfightScoreMessage"):
+            ti = getattr(m, "teamfight_info", None)
+            if ti is None:
+                return
+            bid = str(getattr(ti, "teamfight_id_str", "") or getattr(ti, "teamfight_id", "") or "")
+            st_sec = int(getattr(ti, "start_time", 0) or 0)
+            dur = int(getattr(ti, "duration", 0) or 0)
+            status_code = int(getattr(ti, "status", 0) or 0)
+            finished = status_code >= 3 or (method == "LinkmicTeamfightMessage" and int(getattr(m, "msg_type", 0) or 0) in (2, 3))
+            scores = []
+            for team in (getattr(ti, "team_infos", None) or []):
+                tid = int(getattr(team, "team_id", 0) or 0)
+                oid = str(getattr(team, "owner_id", "") or getattr(team, "team_id_str", "") or tid)
+                sc = int(getattr(team, "score", 0) or 0)
+                if sc <= 0:
+                    sc = parse_cn_score(getattr(team, "score_str", ""))
+                top_c = []
+                ctl = getattr(team, "team_contributor_top_list", None)
+                for cu in (getattr(ctl, "user_list", None) or []):
+                    cnick = str(getattr(cu, "nickname", "") or "").replace(ZWSP, "").strip()
+                    if cnick:
+                        top_c.append({"nickname": cnick, "score": 0})
+                scores.append({
+                    "uid": oid,
+                    "team_id": tid,
+                    "score": sc,
+                    "team_score": sc,
+                    "top_contributors": top_c[:3],
+                })
+            if bid and scores:
+                self.pk.ingest_scores(
+                    scores=scores,
+                    battle_id=f"tf_{bid}",
+                    start_time_ms=st_sec * 1000 if st_sec > 0 else 0,
+                    duration_sec=dur,
+                    mode_hint="房内团战",
+                    authoritative=True,
+                    finished=finished,
+                )
+
+        elif method == "LinkmicUIMessage":
+            basic = getattr(m, "basic", None)
+            if basic is not None:
+                for pos in (getattr(basic, "positions", None) or []):
+                    u = getattr(pos, "user", None)
+                    if u is not None:
+                        uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "")
+                        nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "").strip()
+                        if uid and nick:
+                            self.pk.register_anchor(uid=uid, nickname=nick)
+            comp = getattr(m, "component", None)
+            if comp is not None:
+                for bar_attr, id_attr, mode_lbl in (
+                    ("room_battle_pk_bar", "battle_id", "1v1 PK"),
+                    ("teamfight_v2_pk_bar", "teamfight_id", "房内团战"),
+                ):
+                    bar = getattr(comp, bar_attr, None)
+                    if bar is None:
+                        continue
+                    bid = str(getattr(bar, id_attr, "") or "").strip()
+                    tinfos = list(getattr(bar, "team_infos", None) or [])
+                    if not bid or not tinfos:
+                        continue
+                    st_raw = str(getattr(bar, "start_time", "") or "0")
+                    dur_raw = str(getattr(bar, "duration", "") or "0")
+                    st_sec = int(st_raw) if st_raw.isdigit() else 0
+                    dur_sec = int(dur_raw) if dur_raw.isdigit() else 0
+                    theme = str(getattr(bar, "theme_title", "") or getattr(bar, "title", "") or "")
+                    status_code = int(getattr(bar, "status", 0) or 0)
+                    scores = []
+                    for ti in tinfos:
+                        u = getattr(ti, "user", None)
+                        uid = str(getattr(ti, "owner_id", "") or getattr(u, "id_str", "") or getattr(u, "id", "") or "")
+                        rid = str(getattr(ti, "room_id", "") or "")
+                        nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "").strip()
+                        sc_raw = str(getattr(ti, "score", "") or "")
+                        sc = int(sc_raw) if sc_raw.isdigit() else parse_cn_score(getattr(ti, "score_str", ""))
+                        win_st = int(getattr(ti, "win_status", 0) or 0)
+                        if uid or rid:
+                            scores.append({
+                                "uid": uid or rid,
+                                "room_id": rid,
+                                "nickname": nick,
+                                "score": sc,
+                                "pk_result": win_st if win_st in (1, 2, 3) else 0,
+                            })
+                    if scores:
+                        self.pk.ingest_scores(
+                            scores=scores,
+                            battle_id=bid,
+                            start_time_ms=st_sec * 1000 if st_sec > 0 else 0,
+                            duration_sec=dur_sec,
+                            theme=theme,
+                            mode_hint=mode_lbl,
+                            authoritative=True,
+                            finished=(status_code >= 3),
+                        )
+
 
 class MultiRoomManager:
     """Coordinates multiple concurrent RoomMonitorSession instances & their schedule timers."""
 
     def __init__(
         self,
-        config: ConfigManager,
+        config: Any,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_status: Callable[[str, dict[str, Any]], None] | None = None,
+        db: Any = None,
+        user_id: int | None = None,
     ) -> None:
         self.config = config
+        self._db = db
+        self._user_id = user_id
         self._on_event = on_event
         self._on_status = on_status
         self._lock = threading.RLock()
+        self._record_quota_lock = threading.RLock()
         self._rooms: dict[str, RoomMonitorSession] = {}
         self._room_order: list[str] = []
         self._stop_sched = threading.Event()
 
-        # Restore persisted room configurations (armed schedules resume automatically)
+        # Restore persisted room configurations (armed schedules & active background monitors resume automatically!)
+        auto_resume_sessions: list[RoomMonitorSession] = []
         for saved in self.config.get_saved_rooms():
             lid = saved.get("live_id")
             if lid and lid not in self._rooms:
-                self._rooms[lid] = RoomMonitorSession(
+                sess = RoomMonitorSession(
                     live_id=lid,
                     config=self.config,
                     task_cfg=saved,
                     on_event=self._on_event,
                     on_status=self._on_status,
+                    db=self._db,
+                    user_id=self._user_id,
+                    record_quota_lock=self._record_quota_lock,
                 )
+                self._rooms[lid] = sess
                 self._room_order.append(lid)
+                if saved.get("auto_monitor") and not saved.get("schedule_enabled"):
+                    auto_resume_sessions.append(sess)
 
         self._sched_thread = threading.Thread(
             target=self._scheduler_loop,
-            name="MultiRoomScheduler",
+            name=f"MultiRoomScheduler-u{user_id or 0}",
             daemon=True,
         )
         self._sched_thread.start()
 
+        for sess in auto_resume_sessions:
+            try:
+                sess.start(reset_stats=True, triggered_by_schedule=False)
+            except Exception as exc:
+                logger.debug(f"[{sess.live_id}] 自动恢复后台监控失败: {exc}")
+
     def _scheduler_loop(self) -> None:
         while not self._stop_sched.wait(timeout=1.0):
-            now_dt = datetime.now()
+            now_dt = datetime.now(BJ_TZ)
             with self._lock:
                 sessions = [self._rooms[lid] for lid in self._room_order if lid in self._rooms]
             for sess in sessions:
@@ -1443,6 +2441,15 @@ class MultiRoomManager:
         with self._lock:
             sess = self._rooms.get(live_id)
             if sess is None:
+                # Enforce per-tier max_rooms limit on new rooms
+                if self._db and self._user_id is not None:
+                    u = self._db.get_user_by_id(self._user_id)
+                    if u:
+                        max_rooms = int(u["tier_limits"].get("max_rooms", -1))
+                        if max_rooms > 0 and len(self._rooms) >= max_rooms:
+                            raise RuntimeError(
+                                f"{u['tier_label']}最多同时添加 {max_rooms} 个直播间监控（当前已有 {len(self._rooms)} 个），请先移除不用的房间或联系管理员升级会员等级。"
+                            )
                 cfg = {**(task_patch or {}), "live_id": live_id}
                 sess = RoomMonitorSession(
                     live_id=live_id,
@@ -1450,6 +2457,9 @@ class MultiRoomManager:
                     task_cfg=cfg,
                     on_event=self._on_event,
                     on_status=self._on_status,
+                    db=self._db,
+                    user_id=self._user_id,
+                    record_quota_lock=self._record_quota_lock,
                 )
                 self._rooms[live_id] = sess
                 self._room_order.append(live_id)
@@ -1460,8 +2470,8 @@ class MultiRoomManager:
         if auto_start and not sess.task.get("schedule_enabled", False):
             sess.start(reset_stats=True)
         elif sess.task.get("schedule_enabled", False):
-            # Immediately evaluate whether we are already inside the scheduled time window
-            sess.scheduler_tick(datetime.now())
+            # Immediately evaluate whether we are already inside the scheduled time window (Beijing Time)
+            sess.scheduler_tick(datetime.now(BJ_TZ))
         return sess.get_state()
 
     def get_room(self, live_id: str) -> RoomMonitorSession | None:

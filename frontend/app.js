@@ -1,10 +1,8 @@
-/* ==========================================================================
-   Douyin Live Pulse v2.0 — Multi-Room Controller, FFmpeg UI, Schedule Manager,
-   Custom Neumorphic Right-Click Clipboard Menu & Mega-Room 60FPS Renderer
-   ========================================================================== */
-
+/* Douyin Live Pulse · Multi-Tenant Claude-Style Web Console */
 (() => {
   "use strict";
+
+  const $ = (id) => document.getElementById(id);
 
   const TYPE_LABELS = {
     chat: "弹幕",
@@ -12,1073 +10,225 @@
     like: "点赞",
     member: "进场",
     fansclub: "粉丝团",
-    stats: "人数",
-    social: "社交",
+    pk: "PK",
+    ecom: "小黄车",
+    stats: "统计",
+    social: "关注",
     system: "系统",
   };
 
-  const MAX_BUFFER_EVENTS = 600;
-  const MAX_DOM_ROWS = 260;
-  const MAX_HIGHLIGHT_ROWS = 120;
+  const STATUS_LABELS = {
+    idle: "已停止",
+    scheduled: "定时待命",
+    connecting: "连接中",
+    waiting: "等待开播",
+    connected: "监控中",
+    offline_wait: "下播等待",
+    auto_stopped: "已自动停",
+    error: "连接异常",
+  };
 
   const state = {
+    user: null,
+    quota: null,
+    config: {
+      theme: "light",
+      switches: { chat: true, gift: true, like: true, member: true, fansclub: true, pk: true, ecom: true, stats: true, social: true },
+      options: { deep_mute: false, auto_reconnect: true, compact_rows: false, use_system_proxy: false },
+      recorder: { quality: "FULL_HD1", format: "mp4", ffmpeg_available: true },
+      recent_rooms: [],
+    },
     rooms: [],
     activeRoomId: "",
     active: null,
-    overviewMode: false,
-    config: {
-      theme: "light",
-      cookie: "",
-      has_cookie: false,
-      last_room: "",
-      recent_rooms: [],
-      switches: {
-        chat: true,
-        gift: true,
-        like: true,
-        member: true,
-        fansclub: true,
-        stats: true,
-        social: true,
-      },
-      options: {
-        deep_mute: false,
-        auto_reconnect: true,
-        split_panel: true,
-        compact_rows: false,
-        use_system_proxy: false,
-      },
-      recorder: {
-        ffmpeg_path: "",
-        save_dir: "",
-        quality: "FULL_HD1",
-        format: "mp4",
-        ffmpeg_available: false,
-        resolved_ffmpeg: "",
-      },
-    },
-    ranklistData: {
-      items: [],
-      count: 0,
-      ranklist_soundwave_sum: 0,
-      inferred_total_soundwave: 0,
-      inferred_rmb_str: "¥0.0",
-      score_hidden: false,
-      source_label: "",
-      updated_at: "",
-    },
-    rankSearch: "",
     events: [],
+    pendingEvents: [],
+    rafScheduled: false,
+    activeView: "monitor",
     activeTab: "all",
+    giftSubFilter: "all",
     searchKeyword: "",
     paused: false,
     unreadWhilePaused: 0,
-    pinned: false,
     ws: null,
     wsRetryTimer: null,
-    chartHoverIdx: -1,
+    ranklistData: null,
+    rankSearch: "",
     editingRoomId: "",
-    // rAF coalesced render queue (prevents WebView2 UI stall in 2M+ mega-rooms)
-    pendingRenderEvents: [],
-    rafScheduled: false,
-    // Context menu target tracking
-    ctxTarget: null,
-    ctxSelectionText: "",
+    historyRooms: [],
+    historyRoomFilter: "all",
+    historyRoomSearch: "",
+    historyData: null,
+    historyDrawerOpen: false,
+    historySubtab: "daily",
+    pkHistoryOpen: false,
+    ecomListOpen: false,
+    ecomFilter: "all",
+    ecomSearch: "",
+    trendCollapsed: false,
+    sidebarSwitchesCollapsed: false,
+    adminUsers: [],
+    adminInvites: [],
   };
 
-  const $ = (id) => document.getElementById(id);
+  // ---------- Helpers ----------
 
-  // ---------- Utility Helpers ----------
-
-  function escapeHtml(str) {
-    return String(str ?? "")
+  function escapeHtml(s) {
+    return String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
 
-  function formatDuration(sec) {
-    const s = Math.max(0, Math.floor(Number(sec) || 0));
-    const hh = String(Math.floor(s / 3600)).padStart(2, "0");
-    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
-    const ss = String(s % 60).padStart(2, "0");
-    return `${hh}:${mm}:${ss}`;
-  }
-
-  function formatMMSS(sec) {
-    const s = Math.max(0, Math.floor(Number(sec) || 0));
-    const mm = String(Math.floor(s / 60)).padStart(2, "0");
-    const ss = String(s % 60).padStart(2, "0");
-    return `${mm}:${ss}`;
-  }
-
   function formatCompact(n) {
-    const num = Number(n) || 0;
+    const num = Number(n || 0);
     if (num >= 100000000) return (num / 100000000).toFixed(2) + "亿";
-    if (num >= 10000) return (num / 10000).toFixed(1) + "w";
-    if (num >= 1000) return num.toLocaleString("zh-CN");
-    return String(num);
+    if (num >= 10000) return (num / 10000).toFixed(2) + "万";
+    return Math.round(num).toLocaleString("zh-CN");
   }
 
-  function showToast(msg, variant = "info") {
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return [h, m, r].map((v) => String(v).padStart(2, "0")).join(":");
+  }
+
+  function formatShortDur(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+
+  function showToast(msg, kind = "") {
     const stack = $("toastStack");
     const el = document.createElement("div");
-    el.className = `toast-item ${variant}`;
+    el.className = `toast ${kind}`;
     el.textContent = msg;
     stack.appendChild(el);
-    setTimeout(() => {
-      el.style.opacity = "0";
-      el.style.transform = "translateY(8px)";
-      el.style.transition = "all 0.2s ease";
-      setTimeout(() => el.remove(), 220);
-    }, 2800);
+    setTimeout(() => el.remove(), 3400);
   }
 
-  async function apiPost(url, payload = {}) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
+  async function apiReq(url, opts = {}) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.auth_required) {
+      enterAuthScreen();
+      throw new Error("登录态已失效，请重新登录");
+    }
     if (!res.ok || data.ok === false) {
       throw new Error(data.error || `请求失败 (${res.status})`);
     }
     return data;
   }
 
-  // ---------- Native Win32 + Browser Clipboard Helpers ----------
-
-  async function readClipboardText() {
-    try {
-      const res = await fetch("/api/clipboard");
-      const d = await res.json();
-      if (d.ok && typeof d.text === "string") return d.text;
-    } catch (_) {}
-    try {
-      return await navigator.clipboard.readText();
-    } catch (_) {
-      return "";
-    }
-  }
-
-  async function writeClipboardText(text) {
-    try {
-      await apiPost("/api/clipboard", { text: String(text ?? "") });
-      return true;
-    } catch (_) {}
-    try {
-      await navigator.clipboard.writeText(String(text ?? ""));
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function setupRightClickMenu() {
-    const menu = $("ctxMenu");
-
-    const hideMenu = () => {
-      menu.classList.add("hidden");
-      state.ctxTarget = null;
-      state.ctxSelectionText = "";
-    };
-
-    document.addEventListener("contextmenu", (e) => {
-      const target = e.target;
-      const isEditable =
-        target instanceof HTMLInputElement &&
-        !["checkbox", "radio", "button", "submit", "time", "number"].includes(target.type)
-          ? true
-          : target instanceof HTMLTextAreaElement;
-
-      const selText = window.getSelection ? String(window.getSelection().toString() || "") : "";
-      const rowEl = target.closest ? target.closest(".ev-row") : null;
-
-      if (!isEditable && !selText && !rowEl) {
-        hideMenu();
-        return;
-      }
-
-      e.preventDefault();
-      state.ctxTarget = isEditable ? target : null;
-      state.ctxSelectionText = selText || (rowEl ? rowEl.innerText.trim() : "");
-
-      const btnPaste = menu.querySelector('[data-act="paste"]');
-      const btnCopy = menu.querySelector('[data-act="copy"]');
-      const btnCut = menu.querySelector('[data-act="cut"]');
-      const btnSelectAll = menu.querySelector('[data-act="selectAll"]');
-      const btnClear = menu.querySelector('[data-act="clear"]');
-
-      btnPaste.disabled = !isEditable;
-      btnCut.disabled = !isEditable;
-      btnSelectAll.disabled = !isEditable;
-      btnClear.disabled = !isEditable;
-      btnCopy.disabled = isEditable ? target.selectionStart === target.selectionEnd && !target.value : !state.ctxSelectionText;
-
-      menu.classList.remove("hidden");
-      const mw = menu.offsetWidth || 168;
-      const mh = menu.offsetHeight || 180;
-      const left = Math.min(window.innerWidth - mw - 8, Math.max(8, e.clientX));
-      const top = Math.min(window.innerHeight - mh - 8, Math.max(8, e.clientY));
-      menu.style.left = `${left}px`;
-      menu.style.top = `${top}px`;
+  const apiGet = (url) => apiReq(url);
+  const apiPost = (url, body = {}) =>
+    apiReq(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     });
+  const apiDelete = (url) => apiReq(url, { method: "DELETE" });
 
-    menu.addEventListener("click", async (e) => {
-      const btn = e.target.closest(".ctx-item");
-      if (!btn || btn.disabled) return;
-      const act = btn.dataset.act;
-      const el = state.ctxTarget;
+  // ---------- Auth Flow ----------
 
-      if (act === "paste" && el) {
-        const clip = await readClipboardText();
-        if (clip) {
-          el.focus();
-          const start = el.selectionStart ?? el.value.length;
-          const end = el.selectionEnd ?? el.value.length;
-          el.value = el.value.slice(0, start) + clip + el.value.slice(end);
-          const nextPos = start + clip.length;
-          el.setSelectionRange(nextPos, nextPos);
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      } else if (act === "copy") {
-        let txt = "";
-        if (el) {
-          const s = el.selectionStart ?? 0;
-          const en = el.selectionEnd ?? 0;
-          txt = s !== en ? el.value.slice(s, en) : el.value;
-        } else {
-          txt = state.ctxSelectionText;
-        }
-        if (txt) {
-          await writeClipboardText(txt);
-          showToast("已复制到剪贴板");
-        }
-      } else if (act === "cut" && el) {
-        const s = el.selectionStart ?? 0;
-        const en = el.selectionEnd ?? 0;
-        const txt = s !== en ? el.value.slice(s, en) : el.value;
-        if (txt) {
-          await writeClipboardText(txt);
-          if (s !== en) {
-            el.value = el.value.slice(0, s) + el.value.slice(en);
-            el.setSelectionRange(s, s);
-          } else {
-            el.value = "";
-          }
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      } else if (act === "selectAll" && el) {
-        el.focus();
-        el.select();
-      } else if (act === "clear" && el) {
-        el.value = "";
-        el.focus();
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      hideMenu();
-    });
-
-    document.addEventListener("click", (e) => {
-      if (!e.target.closest("#ctxMenu")) hideMenu();
-    });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") hideMenu();
-    });
-  }
-
-  // ---------- Theme & Config Sync ----------
-
-  function applyTheme(theme) {
-    const t = theme === "dark" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", t);
-    $("themeIconSun").classList.toggle("hidden", t === "dark");
-    $("themeIconMoon").classList.toggle("hidden", t !== "dark");
-    drawTrendChart();
-  }
-
-  function applyConfigUI() {
-    const cfg = state.config;
-    applyTheme(cfg.theme);
-
-    document.querySelectorAll("input[data-switch]").forEach((input) => {
-      const k = input.dataset.switch;
-      const checked = cfg.switches[k] !== false;
-      input.checked = checked;
-      const row = input.closest(".switch-row");
-      if (row) row.classList.toggle("off", !checked);
-    });
-
-    document.querySelectorAll("input[data-option]").forEach((input) => {
-      const k = input.dataset.option;
-      input.checked = Boolean(cfg.options[k]);
-    });
-
-    const statsOn = cfg.switches.stats !== false;
-    $("dashboardBlock").classList.toggle("hidden", !statsOn);
-    $("statsMutedBanner").classList.toggle("hidden", statsOn);
-    $("cnt-stats").textContent = statsOn ? "ON" : "OFF";
-
-    $("highlightPane").classList.toggle("hidden", !cfg.options.split_panel);
-    $("streamPanes").classList.toggle("compact-rows", Boolean(cfg.options.compact_rows));
-
-    $("cookieLed").classList.toggle("ready", Boolean(cfg.has_cookie));
-    $("ffmpegLed").classList.toggle("ready", Boolean(cfg.recorder?.ffmpeg_available));
-
-    renderRecentRooms();
-    if (statsOn) requestAnimationFrame(drawTrendChart);
-  }
-
-  function renderRecentRooms() {
-    const box = $("recentDropdown");
-    const list = state.config.recent_rooms || [];
-    if (!list.length) {
-      box.innerHTML = `<div class="empty-mini">暂无历史直播间记录</div>`;
-      return;
+  function enterAuthScreen() {
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) {}
+      state.ws = null;
     }
-    box.innerHTML = list
-      .map(
-        (r) => `
-      <div class="recent-item" data-room="${escapeHtml(r.live_id)}">
-        <span class="recent-item-name">${escapeHtml(r.anchor_name || r.live_id)}</span>
-        <span class="recent-item-id">${escapeHtml(r.live_id)}</span>
-      </div>`
-      )
-      .join("");
-    box.querySelectorAll(".recent-item").forEach((el) => {
-      el.addEventListener("click", () => {
-        $("roomInput").value = el.dataset.room;
-        box.classList.add("hidden");
-      });
-    });
-  }
-
-  // ---------- Multi-Room Tab Bar & Overview Grid ----------
-
-  function selectRoom(liveId) {
-    const rid = String(liveId || "").trim();
-    state.activeRoomId = rid;
-    state.overviewMode = false;
-    $("overviewPanel").classList.add("hidden");
-    $("detailStage").classList.remove("hidden");
-    $("overviewToggleBtn").classList.remove("active");
-
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify({ action: "select_room", room_id: rid }));
-    }
-    renderRoomTabs();
-  }
-
-  function renderRoomTabs() {
-    const container = $("roomTabsList");
-    const rooms = state.rooms || [];
-    const liveCnt = rooms.filter((r) => r.status === "connected").length;
-    const recCnt = rooms.filter((r) => r.recording?.recording).length;
-    $("roomsSummaryPill").textContent =
-      recCnt > 0 ? `${rooms.length} 房 · ${liveCnt} 在线 · ${recCnt} 录制` : `${rooms.length} 房 · ${liveCnt} 在线`;
-
-    if (!rooms.length) {
-      container.innerHTML = `<div class="room-tabs-empty">暂未添加直播间，可在上方输入房间号点击「添加监控」或「定时/录制」同时监控多个直播间</div>`;
-      return;
-    }
-
-    container.innerHTML = rooms
-      .map((r) => {
-        const active = r.live_id === state.activeRoomId && !state.overviewMode;
-        const name = r.room?.anchor_name || r.task?.alias || r.live_id;
-        let subChip = "";
-        if (r.status === "connected") {
-          subChip = formatCompact(r.stats?.current_viewers || 0);
-        } else if (r.status === "offline_wait" && r.offline_remaining_sec >= 0) {
-          subChip = `⏳${formatMMSS(r.offline_remaining_sec)}`;
-        } else if (r.status === "scheduled") {
-          subChip = `⏰${r.task?.schedule_start || ""}`;
-        } else if (r.status === "auto_stopped") {
-          subChip = "已自动停";
-        }
-        const recHtml = r.recording?.recording ? `<span class="rt-rec">REC</span>` : "";
-        return `
-        <div class="room-tab ${active ? "active" : ""}" data-rid="${escapeHtml(r.live_id)}" title="${escapeHtml(name)} (${escapeHtml(r.live_id)}) - ${escapeHtml(r.status_message || "")}">
-          <span class="rt-dot ${escapeHtml(r.status || "idle")}"></span>
-          <span class="rt-name">${escapeHtml(name)}</span>
-          ${subChip ? `<span class="rt-stat">${escapeHtml(subChip)}</span>` : ""}
-          ${recHtml}
-          <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" title="移除该直播间监控">×</button>
-        </div>`;
-      })
-      .join("");
-
-    container.querySelectorAll(".room-tab").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        if (e.target.closest(".rt-close")) return;
-        selectRoom(el.dataset.rid);
-      });
-    });
-    container.querySelectorAll(".rt-close").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const rid = btn.dataset.remove;
-        try {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(rid)}/remove`);
-          state.rooms = res.rooms || [];
-          if (state.activeRoomId === rid) {
-            state.activeRoomId = res.next_room_id || "";
-            state.active = null;
-            state.events = [];
-            if (state.activeRoomId) selectRoom(state.activeRoomId);
-            else {
-              renderActiveRoom();
-              rebuildFeeds();
-            }
-          }
-          renderRoomTabs();
-          if (state.overviewMode) renderOverviewGrid();
-          showToast(`已移除直播间 ${rid}`);
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      });
-    });
-
-    if (state.overviewMode) renderOverviewGrid();
-  }
-
-  function renderOverviewGrid() {
-    const grid = $("overviewGrid");
-    const rooms = state.rooms || [];
-    if (!rooms.length) {
-      grid.innerHTML = `<div class="empty-mini">暂无已添加的直播间</div>`;
-      return;
-    }
-    grid.innerHTML = rooms
-      .map((r) => {
-        const st = r.stats || {};
-        const rec = r.recording || {};
-        const name = r.room?.anchor_name || r.task?.alias || r.live_id;
-        return `
-        <div class="neu-card ov-card" data-rid="${escapeHtml(r.live_id)}">
-          <div class="ov-top">
-            <div class="ov-anchor">${escapeHtml(name)}</div>
-            <span class="room-badge ${r.status === "connected" ? "live" : ""}">${escapeHtml(statusBadgeText(r.status))}</span>
-          </div>
-          <div class="ov-metrics">
-            <div class="ov-m neu-inset"><span>当前在线</span><strong>${formatCompact(st.current_viewers || 0)}</strong></div>
-            <div class="ov-m neu-inset"><span>累计观看</span><strong>${escapeHtml(st.total_viewers_str || "0")}</strong></div>
-            <div class="ov-m neu-inset"><span>反推音浪</span><strong>${escapeHtml(st.inferred_total_soundwave_str || "0")}</strong></div>
-          </div>
-          <div class="ov-foot">
-            <span>${escapeHtml(r.status_message || "")}</span>
-            ${rec.recording ? `<span class="rt-rec">REC ${formatDuration(rec.duration_sec)}</span>` : `<span>${Number(st.danmu_per_min || 0).toFixed(0)} 弹幕/分</span>`}
-          </div>
-        </div>`;
-      })
-      .join("");
-
-    grid.querySelectorAll(".ov-card").forEach((card) => {
-      card.addEventListener("click", () => selectRoom(card.dataset.rid));
-    });
-  }
-
-  function statusBadgeText(status) {
-    const map = {
-      connected: "LIVE 监听中",
-      connecting: "连接中",
-      waiting: "等待开播",
-      scheduled: "定时待命",
-      offline_wait: "下播倒计时",
-      auto_stopped: "已自动停止",
-      error: "连接异常",
-      idle: "待启动",
-    };
-    return map[status] || "待启动";
-  }
-
-  // ---------- Active Room Card, KPIs & Fansclub Breakdown ----------
-
-  function renderActiveRoom() {
-    const a = state.active;
-    if (!a) {
-      $("statusDot").className = "status-dot";
-      $("statusText").textContent = state.rooms.length ? `已管理 ${state.rooms.length} 个直播间` : "等待添加直播间";
-      $("statusText").title = $("statusText").textContent;
-      $("roomBadge").textContent = "未选择";
-      $("roomBadge").className = "room-badge";
-      $("roomUptime").textContent = "00:00:00";
-      $("roomAnchor").textContent = "请先添加直播间";
-      $("roomTitle").textContent = "支持多直播间并发监控、定时时段、下播30分钟自动停止与 FFmpeg 录制";
-      $("roomRuleLine").classList.add("hidden");
-      $("roomStartStopBtn").disabled = true;
-      $("roomRecordBtn").disabled = true;
-      $("roomEditTaskBtn").disabled = true;
-      $("recStatusPill").classList.add("hidden");
-      return;
-    }
-
-    const dot = $("statusDot");
-    dot.className = `status-dot ${a.status || "idle"}`;
-    const msg = a.status_message || "待启动监控";
-    $("statusText").textContent = msg;
-    $("statusText").title = msg;
-
-    const badge = $("roomBadge");
-    badge.textContent = statusBadgeText(a.status);
-    badge.className = `room-badge ${a.status === "connected" ? "live" : ""}`;
-
-    const room = a.room || {};
-    const anchorText = room.anchor_name || a.task?.alias || a.live_id;
-    const titleText = room.room_title || `房间号 ${a.live_id}`;
-    $("roomAnchor").textContent = anchorText;
-    $("roomAnchor").title = anchorText;
-    $("roomTitle").textContent = titleText;
-    $("roomTitle").title = titleText;
-
-    // Schedule / Offline countdown / Auto-record summary line
-    const task = a.task || {};
-    const rules = [];
-    if (task.schedule_enabled) {
-      rules.push(`⏰${task.schedule_start}~${task.schedule_end || "下播止"}${task.schedule_daily ? "(每日)" : ""}`);
-    }
-    if (task.offline_stop_minutes > 0) {
-      if (a.status === "offline_wait" && a.offline_remaining_sec >= 0) {
-        rules.push(`⏳复播剩余 ${formatMMSS(a.offline_remaining_sec)}`);
-      } else {
-        rules.push(`下播${task.offline_stop_minutes}m停`);
-      }
-    }
-    if (task.auto_record) rules.push("自动录");
-    const ruleLine = $("roomRuleLine");
-    if (rules.length) {
-      ruleLine.textContent = rules.join(" · ");
-      ruleLine.title = ruleLine.textContent;
-      ruleLine.classList.remove("hidden");
-    } else {
-      ruleLine.classList.add("hidden");
-    }
-
-    // Room buttons
-    const startStopBtn = $("roomStartStopBtn");
-    startStopBtn.disabled = false;
-    const isRunning = Boolean(a.running);
-    startStopBtn.textContent = isRunning ? "停止监控" : "立即启动";
-    startStopBtn.className = `micro-pill ${isRunning ? "danger-pill" : "primary-pill"}`;
-
-    const rec = a.recording || {};
-    const recBtn = $("roomRecordBtn");
-    recBtn.disabled = !rec.recording && !a.has_stream;
-    recBtn.textContent = rec.recording ? `停录 ${rec.size_str.replace(" ", "")}` : "开始录制";
-    recBtn.className = `micro-pill rec-pill ${rec.recording ? "recording" : ""}`;
-    recBtn.title = rec.recording
-      ? `正在录制：${rec.file_name} (${formatDuration(rec.duration_sec)})`
-      : a.has_stream
-        ? "使用 FFmpeg 无损录制当前直播流"
-        : "等待直播开播获取拉流地址后可录制";
-
-    $("roomEditTaskBtn").disabled = false;
-
-    const recPill = $("recStatusPill");
-    if (rec.recording) {
-      recPill.textContent = `● REC ${formatDuration(rec.duration_sec)} · ${rec.size_str}`;
-      recPill.classList.remove("hidden");
-    } else {
-      recPill.classList.add("hidden");
-    }
-
-    renderStats(a.stats || {});
-  }
-
-  function renderStats(st) {
-    const curExact = Number(st.current_viewers || 0);
-    const totExact = Number(st.total_viewers || 0);
-    const likesExact = Number(st.total_likes || 0);
-
-    $("kpiCurrentViewers").textContent =
-      curExact > 0 ? curExact.toLocaleString("zh-CN") : (st.current_viewers_str || "0");
-    $("kpiCurrentViewers").title = `当前精确在线：${curExact.toLocaleString("zh-CN")} 人`;
-    $("kpiPeakViewers").textContent =
-      Number(st.peak_viewers || 0) > 0 ? Number(st.peak_viewers).toLocaleString("zh-CN") : "0";
-
-    $("kpiTotalViewers").textContent =
-      st.total_viewers_str || (totExact > 0 ? totExact.toLocaleString("zh-CN") : "0");
-    $("kpiTotalViewers").title =
-      totExact > 0 ? `累计精确场观：${totExact.toLocaleString("zh-CN")} 人次（大房权威增量校正）` : "";
-    const deltaViews = Number(st.session_views_delta || 0);
-    $("kpiTotalExactLabel").textContent = totExact > 0 ? "本场新增" : "进场捕获";
-    $("kpiMemberCount").textContent = `+${formatCompact(deltaViews)}`;
-
-    const inferredWave = Number(st.inferred_total_soundwave ?? st.total_diamonds ?? 0);
-    const waveStr = st.inferred_total_soundwave_str || formatCompact(inferredWave);
-    const rmbStr = st.inferred_rmb_str || `¥${(inferredWave / 10).toFixed(1)}`;
-    $("kpiDiamonds").textContent = waveStr;
-    $("kpiDiamonds").title =
-      `推算总音浪：${inferredWave.toLocaleString("zh-CN")} 音浪（${st.ranklist_source_label || "实时统计"}）\n` +
-      `贡献榜累加：${Number(st.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} 音浪 | 本场实时礼物：${Number(st.total_diamonds || 0).toLocaleString("zh-CN")} 钻`;
-    $("kpiSoundwaveSubLabel").textContent = st.ranklist_score_hidden && inferredWave === 0 ? "贡献分隐藏" : "估算流水";
-    $("kpiGiftUnits").textContent =
-      st.ranklist_score_hidden && inferredWave === 0 ? `${formatCompact(st.gift_units)} 件礼物` : rmbStr;
-
-    // Comprehensive Fansclub KPI (总成员 / 新入团 / 升级 / 点亮 / 活跃团员)
-    const fcTotal = Number(st.fansclub_total_members || 0);
-    const fcJoin = Number(st.fansclub_join_count || 0);
-    const fcUpg = Number(st.fansclub_upgrade_count || 0);
-    const fcLight = Number(st.fansclub_light_count || 0);
-    const fcEvents = Number(st.fansclub_count || 0);
-    const fcActive = Number(st.fansclub_active_seen || 0);
-
-    $("kpiFansLabel").textContent = st.fansclub_name ? `粉丝团·${st.fansclub_name}` : "粉丝团全景";
-    $("kpiFansMain").textContent =
-      fcTotal > 0 ? (st.fansclub_total_members_str || formatCompact(fcTotal)) : formatCompact(fcEvents);
-    $("kpiFansMain").title =
-      `官方粉丝团总人数：${fcTotal > 0 ? fcTotal.toLocaleString("zh-CN") : "待推送"}\n` +
-      `本场新入团：${fcJoin} | 升级：${fcUpg} | 点亮：${fcLight} | 活跃团员去重：${fcActive}`;
-    $("kpiFansBreakdown").textContent = `入${fcJoin}·升${fcUpg}·亮${fcLight}`;
-    $("kpiFansActive").textContent = `活${formatCompact(fcActive)}`;
-    $("fansSubLine").textContent = `入团 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}`;
-
-    $("kpiDanmuRate").textContent = Number(st.danmu_per_min || 0).toFixed(1);
-    $("kpiChatCount").textContent = `${formatCompact(st.chat_count)} 条`;
-    $("kpiTotalLikes").textContent = st.total_likes_str || formatCompact(likesExact);
-    $("kpiTotalLikes").title = `本场权威总赞：${likesExact.toLocaleString("zh-CN")}`;
-    $("kpiSessionLikes").textContent = `+${formatCompact(st.session_likes || 0)}`;
-
-    $("roomUptime").textContent = formatDuration(st.uptime_sec || 0);
-    $("throughputPill").textContent = `${Number(st.events_per_sec || 0).toFixed(1)} msg/s`;
-
-    // Sidebar counters
-    $("cnt-chat").textContent = formatCompact(st.chat_count || 0);
-    $("cnt-gift").textContent = formatCompact(st.gift_count || 0);
-    $("cnt-like").textContent = formatCompact(st.session_likes || 0);
-    $("cnt-member").textContent = formatCompact(st.member_count || 0);
-    $("cnt-fansclub").textContent = formatCompact(fcEvents);
-    $("cnt-social").textContent = formatCompact(st.social_count || 0);
-
-    // Real Douyin Contributor Ranklist (Sidebar Preview)
-    const gifters = st.top_gifters || [];
-    const rkCount = Number(st.ranklist_count || gifters.length || 0);
-    $("rankCountBadge").textContent = `${rkCount}人`;
-    $("rankHiddenTip").classList.toggle("hidden", !(st.ranklist_score_hidden && rkCount > 0));
-
-    const gl = $("gifterList");
-    if (!gifters.length) {
-      gl.innerHTML = `<div class="empty-mini">连接直播间后自动获取真实贡献榜</div>`;
-    } else {
-      gl.innerHTML = gifters
-        .slice(0, 6)
-        .map((g, idx) => {
-          const rankNo = g.display_rank || g.rank || idx + 1;
-          const scoreVal = Number(g.score ?? g.diamonds ?? 0);
-          const scoreLabel =
-            scoreVal > 0 ? `${formatCompact(scoreVal)} 音浪` : st.ranklist_score_hidden ? "已隐藏" : "0 音浪";
-          const lvHtml = g.pay_level > 0 ? `<span class="gifter-lv">Lv.${g.pay_level}</span>` : "";
-          return `
-        <div class="gifter-item" title="${escapeHtml(g.nickname)}${g.display_id ? " · 抖音号 " + escapeHtml(g.display_id) : ""} · 贡献值 ${scoreVal.toLocaleString("zh-CN")} 音浪">
-          <div class="gifter-left">
-            <span class="gifter-rank r${rankNo <= 3 ? rankNo : ""}">${rankNo}</span>
-            ${lvHtml}
-            <span class="gifter-name">${escapeHtml(g.nickname)}</span>
-          </div>
-          <span class="gifter-val ${scoreVal <= 0 ? "muted" : ""}">${escapeHtml(scoreLabel)}</span>
-        </div>`;
-        })
-        .join("");
-    }
-
-    if (state.config.switches.stats !== false && !state.overviewMode) {
-      drawTrendChart();
-    }
-  }
-
-  // ---------- Ranklist Detail Modal ----------
-
-  function renderRankModalTable() {
-    const rk = state.ranklistData || {};
-    const sumVal = Number(rk.ranklist_soundwave_sum || 0);
-    const infVal = Number(rk.inferred_total_soundwave || 0);
-    $("rmRankSum").textContent = `${sumVal.toLocaleString("zh-CN")} 音浪`;
-    $("rmInferredTotal").textContent = `${infVal.toLocaleString("zh-CN")} (${rk.inferred_rmb_str || "¥0.0"})`;
-    $("rmMeta").textContent = `${rk.count || 0} 人 · ${rk.updated_at || "--:--:--"}`;
-    $("rankModalSource").textContent =
-      `数据来源：${rk.source_label || "直播间在线贡献榜"}（1 贡献值 = 1 音浪，10 音浪 = ¥1 账面流水）`;
-    $("rankUnlockCookieBtn").classList.toggle("hidden", !rk.score_hidden);
-
-    const kw = (state.rankSearch || "").trim().toLowerCase();
-    const items = (rk.items || []).filter((it) => {
-      if (!kw) return true;
-      return (
-        String(it.nickname || "").toLowerCase().includes(kw) ||
-        String(it.display_id || "").toLowerCase().includes(kw)
-      );
-    });
-
-    const tbody = $("rankTableBody");
-    if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">暂无匹配的贡献榜用户</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = items
-      .map((it) => {
-        const sc = Number(it.score || 0);
-        const pct = Number(it.share_pct || 0);
-        const barW = Math.min(100, Math.max(sc > 0 ? 4 : 0, pct));
-        const scoreText = sc > 0 ? sc.toLocaleString("zh-CN") : rk.score_hidden ? "隐藏(需登录)" : "0";
-        const rmbText = sc > 0 ? `¥${(sc / 10).toFixed(1)}` : "-";
-        return `
-        <tr>
-          <td><span class="gifter-rank r${it.display_rank <= 3 ? it.display_rank : ""}">${it.display_rank}</span></td>
-          <td>
-            <div class="rk-user-cell">
-              <span class="rk-nick">${escapeHtml(it.nickname)}</span>
-              ${it.display_id ? `<span class="rk-did">抖音号: ${escapeHtml(it.display_id)}</span>` : ""}
-            </div>
-          </td>
-          <td>${it.pay_level > 0 ? `<span class="u-badge u-pay">Lv.${it.pay_level}</span>` : "-"}</td>
-          <td class="rk-score">${escapeHtml(scoreText)}</td>
-          <td>
-            <div class="rk-bar-wrap">
-              <div class="rk-bar-bg"><div class="rk-bar-fill" style="width:${barW}%"></div></div>
-              <span class="rk-pct">${sc > 0 ? pct.toFixed(1) + "%" : "-"}</span>
-            </div>
-          </td>
-          <td class="rk-rmb">${escapeHtml(rmbText)}</td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  async function loadFullRanklist(refresh = false) {
-    if (!state.activeRoomId) return;
-    try {
-      const res = await fetch(
-        `/api/rooms/${encodeURIComponent(state.activeRoomId)}/ranklist?refresh=${refresh ? "1" : "0"}`
-      );
-      const data = await res.json();
-      if (data.ok && data.ranklist) {
-        state.ranklistData = data.ranklist;
-        renderRankModalTable();
-      }
-    } catch (err) {
-      showToast(`获取贡献榜失败: ${err.message}`, "error");
-    }
-  }
-
-  // ---------- High-FPS Coalesced Live Feed Rendering ----------
-
-  function isEventVisibleInMain(ev) {
-    const type = ev.type;
-    if (type !== "system" && state.config.switches[type] === false) return false;
-    if (state.activeTab !== "all" && type !== state.activeTab) return false;
-    const kw = state.searchKeyword.trim().toLowerCase();
-    if (kw) {
-      const nick = (ev.user?.nickname || "").toLowerCase();
-      const text = (ev.content || "").toLowerCase();
-      if (!nick.includes(kw) && !text.includes(kw)) return false;
-    }
-    return true;
-  }
-
-  function isEventHighlight(ev) {
-    if (ev.type === "gift" && state.config.switches.gift !== false) return true;
-    if (ev.type === "fansclub" && state.config.switches.fansclub !== false) return true;
-    return false;
-  }
-
-  function buildEventRow(ev) {
-    const row = document.createElement("div");
-    row.className = `ev-row ev-${ev.type}`;
-
-    const u = ev.user || {};
-    const badges = [];
-    if (ev.type !== "system" && ev.type !== "stats") {
-      if (u.pay_level > 0) badges.push(`<span class="u-badge u-pay">Lv.${u.pay_level}</span>`);
-      if (u.fans_level > 0) {
-        const club = u.fans_club_name ? `${escapeHtml(u.fans_club_name)}·` : "团·";
-        badges.push(`<span class="u-badge u-fans">${club}${u.fans_level}</span>`);
-      }
-    }
-
-    const contentText = String(ev.content || "");
-    const alreadyPrefixed =
-      ev.type === "fansclub" && u.nickname && contentText.includes(u.nickname);
-    const showNick = ev.type !== "system" && ev.type !== "stats" && u.nickname && u.nickname !== "系统" && !alreadyPrefixed;
-    const nickHtml = showNick ? `<span class="ev-nick">${escapeHtml(u.nickname)}</span>` : "";
-
-    row.innerHTML = `
-      <span class="ev-time">${escapeHtml(ev.time || "")}</span>
-      <span class="ev-tag tag-${escapeHtml(ev.type)}">${escapeHtml(TYPE_LABELS[ev.type] || ev.type)}</span>
-      <div class="ev-body">${badges.join("")}${nickHtml}<span class="ev-text">${escapeHtml(contentText)}</span></div>
-    `;
-    return row;
-  }
-
-  function rebuildFeeds() {
-    const mainFeed = $("mainFeed");
-    const hiFeed = $("highlightFeed");
-    mainFeed.innerHTML = "";
-    hiFeed.innerHTML = "";
-
-    const mainFrag = document.createDocumentFragment();
-    const hiFrag = document.createDocumentFragment();
-    const visibleMain = [];
-    const visibleHi = [];
-    for (const ev of state.events) {
-      if (isEventVisibleInMain(ev)) visibleMain.push(ev);
-      if (isEventHighlight(ev)) visibleHi.push(ev);
-    }
-
-    for (const ev of visibleMain.slice(-MAX_DOM_ROWS)) mainFrag.appendChild(buildEventRow(ev));
-    for (const ev of visibleHi.slice(-MAX_HIGHLIGHT_ROWS)) hiFrag.appendChild(buildEventRow(ev));
-
-    if (!visibleMain.length) {
-      mainFeed.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-orb neu-card">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-              <line x1="12" y1="19" x2="12" y2="22"></line>
-            </svg>
-          </div>
-          <h4>${state.activeRoomId ? "等待直播间实时消息" : "多直播间监控与录制已就绪"}</h4>
-          <p>${state.activeRoomId ? "请确认对应功能开关已开启，或等待主播开播接收推送流。" : "在顶部输入直播间号点击「添加监控」立即开始，或点击「定时/录制」配置定时时段与自动录制。"}</p>
-        </div>`;
-    } else {
-      mainFeed.appendChild(mainFrag);
-      if (!state.paused) mainFeed.scrollTop = mainFeed.scrollHeight;
-    }
-
-    if (!visibleHi.length) {
-      hiFeed.innerHTML = `<div class="empty-mini centered">收到礼物或粉丝团动态时将在此独立固定展示</div>`;
-    } else {
-      hiFeed.appendChild(hiFrag);
-      hiFeed.scrollTop = hiFeed.scrollHeight;
-    }
-  }
-
-  function enqueueEventsForRender(batch) {
-    if (!batch || !batch.length) return;
-    state.pendingRenderEvents.push(...batch);
-    if (state.pendingRenderEvents.length > 150) {
-      state.pendingRenderEvents.splice(0, state.pendingRenderEvents.length - 150);
-    }
-    if (!state.rafScheduled) {
-      state.rafScheduled = true;
-      requestAnimationFrame(flushRenderQueue);
-    }
-  }
-
-  function flushRenderQueue() {
-    state.rafScheduled = false;
-    const batch = state.pendingRenderEvents.splice(0, state.pendingRenderEvents.length);
-    if (!batch.length) return;
-
-    const mainFeed = $("mainFeed");
-    const hiFeed = $("highlightFeed");
-    const mainFrag = document.createDocumentFragment();
-    const hiFrag = document.createDocumentFragment();
-    let addedMain = 0;
-    let addedHi = 0;
-
-    for (const ev of batch) {
-      state.events.push(ev);
-      if (isEventVisibleInMain(ev)) {
-        mainFrag.appendChild(buildEventRow(ev));
-        addedMain++;
-      }
-      if (isEventHighlight(ev)) {
-        hiFrag.appendChild(buildEventRow(ev));
-        addedHi++;
-      }
-    }
-
-    if (state.events.length > MAX_BUFFER_EVENTS) {
-      state.events.splice(0, state.events.length - MAX_BUFFER_EVENTS);
-    }
-
-    if (addedMain > 0) {
-      const empty = mainFeed.querySelector(".empty-state");
-      if (empty) empty.remove();
-      mainFeed.appendChild(mainFrag);
-      while (mainFeed.children.length > MAX_DOM_ROWS) {
-        mainFeed.removeChild(mainFeed.firstElementChild);
-      }
-      if (state.paused) {
-        state.unreadWhilePaused += addedMain;
-        const btn = $("jumpBottomBtn");
-        btn.textContent = `有 ${state.unreadWhilePaused} 条新消息 ↓`;
-        btn.classList.remove("hidden");
-      } else {
-        mainFeed.scrollTop = mainFeed.scrollHeight;
-      }
-    }
-
-    if (addedHi > 0) {
-      const emptyMini = hiFeed.querySelector(".empty-mini");
-      if (emptyMini) emptyMini.remove();
-      hiFeed.appendChild(hiFrag);
-      while (hiFeed.children.length > MAX_HIGHLIGHT_ROWS) {
-        hiFeed.removeChild(hiFeed.firstElementChild);
-      }
-      hiFeed.scrollTop = hiFeed.scrollHeight;
-    }
-  }
-
-  // ---------- Dual-Track Canvas Trend Chart ----------
-
-  function drawTrendChart() {
-    const canvas = $("trendCanvas");
-    const well = $("chartWell");
-    if (!canvas || !well || well.clientWidth < 40 || well.clientHeight < 30) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const w = well.clientWidth - 16;
-    const h = well.clientHeight - 12;
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
-    }
-
-    const ctx = canvas.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-
-    const cs = getComputedStyle(document.documentElement);
-    const gridColor = cs.getPropertyValue("--chart-grid").trim() || "rgba(148,163,184,0.2)";
-    const textMuted = cs.getPropertyValue("--text-3").trim() || "#8394AC";
-
-    const pts = state.active?.stats?.trend || [];
-    const padL = 48;
-    const padR = 44;
-    const padT = 14;
-    const padB = 20;
-    const plotW = Math.max(10, w - padL - padR);
-    const plotH = Math.max(10, h - padT - padB);
-
-    ctx.strokeStyle = gridColor;
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 3; i++) {
-      const y = padT + (plotH * i) / 3;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-    }
-
-    if (pts.length < 2) {
-      ctx.fillStyle = textMuted;
-      ctx.font = '12px "Microsoft YaHei UI", sans-serif';
-      ctx.textAlign = "center";
-      ctx.fillText("连接直播间后每 2 秒自动绘制实时在线人数与弹幕速率趋势曲线", w / 2, h / 2 + 4);
-      return;
-    }
-
-    const viewersArr = pts.map((p) => Number(p.viewers) || 0);
-    const ratesArr = pts.map((p) => Number(p.danmu_rate) || 0);
-
-    const minV = Math.min(...viewersArr);
-    const maxV = Math.max(...viewersArr, minV + 10);
-    const spanV = Math.max(10, maxV - minV);
-    const padMinV = Math.max(0, minV - spanV * 0.15);
-    const padMaxV = maxV + spanV * 0.12;
-    const maxR = Math.max(10, ...ratesArr) * 1.15;
-
-    const xAt = (i) => padL + (plotW * i) / (pts.length - 1);
-    const yV = (v) => padT + plotH * (1 - (v - padMinV) / Math.max(1, padMaxV - padMinV));
-    const yR = (r) => padT + plotH * (1 - r / Math.max(1, maxR));
-
-    ctx.fillStyle = textMuted;
-    ctx.font = "10.5px Consolas, monospace";
-    ctx.textAlign = "right";
-    ctx.fillText(formatCompact(Math.round(padMaxV)), padL - 6, padT + 4);
-    ctx.fillText(formatCompact(Math.round((padMaxV + padMinV) / 2)), padL - 6, padT + plotH / 2 + 3);
-    ctx.fillText(formatCompact(Math.round(padMinV)), padL - 6, padT + plotH + 3);
-
-    ctx.textAlign = "left";
-    ctx.fillStyle = "#06B6D4";
-    ctx.fillText(`${Math.round(maxR)}`, w - padR + 5, padT + 4);
-    ctx.fillText("0", w - padR + 5, padT + plotH + 3);
-
-    ctx.fillStyle = textMuted;
-    ctx.textAlign = "center";
-    const step = Math.max(1, Math.floor(pts.length / 5));
-    for (let i = 0; i < pts.length; i += step) {
-      ctx.fillText(pts[i].label || "", xAt(i), h - 4);
-    }
-
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    grad.addColorStop(0, "rgba(59, 130, 246, 0.28)");
-    grad.addColorStop(1, "rgba(59, 130, 246, 0.01)");
-    ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = xAt(i);
-      const y = yV(p.viewers);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.lineTo(xAt(pts.length - 1), padT + plotH);
-    ctx.lineTo(xAt(0), padT + plotH);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = xAt(i);
-      const y = yV(p.viewers);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = "#3B82F6";
-    ctx.lineWidth = 2.2;
-    ctx.lineJoin = "round";
-    ctx.stroke();
-
-    ctx.save();
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = xAt(i);
-      const y = yR(p.danmu_rate);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = "#06B6D4";
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-    ctx.restore();
-
-    const lastIdx = pts.length - 1;
-    const lx = xAt(lastIdx);
-    const ly = yV(pts[lastIdx].viewers);
-    ctx.beginPath();
-    ctx.arc(lx, ly, 4, 0, Math.PI * 2);
-    ctx.fillStyle = "#3B82F6";
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(lx, ly, 7, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(59, 130, 246, 0.25)";
-    ctx.fill();
-
-    if (state.chartHoverIdx >= 0 && state.chartHoverIdx < pts.length) {
-      const hx = xAt(state.chartHoverIdx);
-      ctx.save();
-      ctx.strokeStyle = "rgba(59, 130, 246, 0.45)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hx, padT);
-      ctx.lineTo(hx, padT + plotH);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  // ---------- WebSocket Connection ----------
-
-  function connectWebSocket() {
     if (state.wsRetryTimer) {
       clearTimeout(state.wsRetryTimer);
       state.wsRetryTimer = null;
+    }
+    state.user = null;
+    $("appShell").classList.add("hidden");
+    $("authOverlay").classList.remove("hidden");
+  }
+
+  function enterAppShell(user, quota) {
+    state.user = user;
+    if (quota) state.quota = quota;
+    $("authOverlay").classList.add("hidden");
+    $("appShell").classList.remove("hidden");
+    renderUserProfile();
+    connectWebSocket();
+  }
+
+  function renderUserProfile() {
+    const u = state.user;
+    if (!u) return;
+    $("userAvatar").textContent = (u.username || "U").slice(0, 1).toUpperCase();
+    $("userNameDisplay").textContent = u.username;
+    const badge = $("userTierBadge");
+    badge.textContent = u.tier_label || "普通会员";
+    badge.className = `tier-pill tier-${u.role === "admin" ? "admin" : (u.tier || "normal")}`;
+    $("navAdminBtn").classList.toggle("hidden", u.role !== "admin");
+    updateQuotaNavBadge();
+  }
+
+  function updateQuotaNavBadge() {
+    const q = state.quota;
+    if (!q) return;
+    $("navQuotaBadge").textContent = q.unlimited ? `${q.used}/∞` : `${q.used}/${q.limit}`;
+  }
+
+  async function bootstrapAuth() {
+    try {
+      const res = await fetch("/api/auth/me");
+      const data = await res.json();
+      if (data.authenticated && data.user) {
+        enterAppShell(data.user, data.quota);
+      } else {
+        enterAuthScreen();
+      }
+    } catch (_) {
+      enterAuthScreen();
+    }
+  }
+
+  // ---------- View Navigation ----------
+
+  function switchView(view) {
+    if (view === "admin" && state.user?.role !== "admin") return;
+    state.activeView = view;
+    document.querySelectorAll(".cl-nav-item[data-view]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === view);
+    });
+    ["monitor", "overview", "history", "recordings", "admin"].forEach((v) => {
+      const pane = $("view" + v.charAt(0).toUpperCase() + v.slice(1));
+      if (pane) pane.classList.toggle("hidden", v !== view);
+    });
+    closeMobileSidebar();
+
+    if (view === "overview") renderOverviewGrid();
+    else if (view === "history") loadHistoryRooms();
+    else if (view === "recordings") loadRecordings();
+    else if (view === "admin") loadAdminAll();
+    else if (view === "monitor") drawLiveChart();
+  }
+
+  function closeMobileSidebar() {
+    $("clSidebar").classList.remove("open");
+    $("sidebarBackdrop").classList.add("hidden");
+  }
+
+  // ---------- WebSocket Real-Time Engine ----------
+
+  function connectWebSocket() {
+    if (!state.user) return;
+    if (state.wsRetryTimer) {
+      clearTimeout(state.wsRetryTimer);
+      state.wsRetryTimer = null;
+    }
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) {}
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -1091,6 +241,8 @@
         if (msg.kind === "init") {
           const d = msg.data;
           if (d.app?.version) $("appVersion").textContent = `v${d.app.version}`;
+          if (d.user) { state.user = d.user; renderUserProfile(); }
+          if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); }
           if (d.config) state.config = d.config;
           state.rooms = d.rooms || [];
           state.activeRoomId = d.active_room_id || "";
@@ -1100,16 +252,12 @@
           renderRoomTabs();
           renderActiveRoom();
           rebuildFeeds();
+          if (state.activeView === "overview") renderOverviewGrid();
         } else if (msg.kind === "room_selected") {
           const d = msg.data;
           state.activeRoomId = d.active_room_id || "";
           state.active = d.active || null;
           state.events = Array.isArray(d.history) ? d.history : [];
-          state.paused = false;
-          state.unreadWhilePaused = 0;
-          $("jumpBottomBtn").classList.add("hidden");
-          $("pauseBtn").classList.remove("active");
-          $("pauseBtn").textContent = "暂停滚动";
           renderRoomTabs();
           renderActiveRoom();
           rebuildFeeds();
@@ -1121,643 +269,2117 @@
           }
           renderRoomTabs();
           renderActiveRoom();
+          if (state.activeView === "overview") renderOverviewGrid();
         } else if (msg.kind === "events") {
-          if (msg.room_id === state.activeRoomId) {
-            enqueueEventsForRender(msg.data);
+          if (msg.room_id === state.activeRoomId && Array.isArray(msg.data)) {
+            state.pendingEvents.push(...msg.data);
+            scheduleFeedFlush();
           }
         } else if (msg.kind === "config") {
           state.config = msg.data;
           applyConfigUI();
-        } else if (msg.kind === "cookie_auto") {
-          handleAutoCookieEvent(msg.data || {});
         }
-      } catch (err) {
-        console.error("WS message parse error:", err);
-      }
+      } catch (_) {}
     };
 
     ws.onclose = () => {
-      state.wsRetryTimer = setTimeout(connectWebSocket, 1500);
+      if (state.user) {
+        state.wsRetryTimer = setTimeout(connectWebSocket, 2000);
+      }
     };
   }
 
-  // ---------- Modals & Auto-Cookie ----------
+  function selectRoom(roomId) {
+    state.activeRoomId = roomId;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ action: "select_room", room_id: roomId }));
+    }
+    if (state.activeView !== "monitor") switchView("monitor");
+  }
 
-  function handleAutoCookieEvent(d) {
-    const statusBox = $("autoCookieStatus");
-    const capBtn = $("captureNowCookieBtn");
-    if (d.status === "waiting") {
-      statusBox.textContent = "已打开抖音内置登录窗口，请扫码或短信登录，登录成功后将自动抓取并关闭窗口...";
-      statusBox.classList.remove("hidden");
-      capBtn.classList.remove("hidden");
-    } else if (d.status === "captured") {
-      if (d.config) {
-        state.config = d.config;
-        applyConfigUI();
-      }
-      if (d.cookie) $("cookieTextarea").value = d.cookie;
-      capBtn.classList.add("hidden");
-      statusBox.textContent = `已自动获取${d.is_logged_in ? "登录态" : "游客态"} Cookie（共 ${d.token_count || 0} 个字段）并保存生效！`;
-      statusBox.classList.remove("hidden");
-      showToast(`自动获取${d.is_logged_in ? "登录" : ""} Cookie 成功，已自动刷新所有房间贡献榜！`, "success");
-      if (!$("rankModal").classList.contains("hidden")) {
-        setTimeout(() => loadFullRanklist(true), 1200);
-      }
-    } else if (d.status === "closed") {
-      capBtn.classList.add("hidden");
-      statusBox.textContent = "内置登录窗口已关闭（如未完成登录，可重新点击「一键内置登录自动获取」）。";
-      statusBox.classList.remove("hidden");
+  // ---------- Config UI ----------
+
+  function applyConfigUI() {
+    const theme = state.config?.theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", theme);
+    $("themeBtn").textContent = theme === "dark" ? "☀ 浅色" : "☾ 深色";
+
+    const sw = state.config?.switches || {};
+    document.querySelectorAll("[data-switch]").forEach((el) => {
+      el.checked = sw[el.dataset.switch] !== false;
+    });
+
+    const opt = state.config?.options || {};
+    document.querySelectorAll("[data-option]").forEach((el) => {
+      el.checked = Boolean(opt[el.dataset.option]);
+    });
+
+    $("mainFeed").classList.toggle("compact", Boolean(opt.compact_rows));
+
+    $("cookieLed").classList.toggle("ok", Boolean(state.config?.has_cookie));
+    $("ffmpegLed").classList.toggle("ok", Boolean(state.config?.recorder?.ffmpeg_available));
+    renderRecentDropdown();
+  }
+
+  function renderRecentDropdown() {
+    const dd = $("recentDropdown");
+    const recents = state.config?.recent_rooms || [];
+    if (!recents.length) {
+      dd.innerHTML = `<div class="empty-mini">暂无历史监控过的房间</div>`;
+      return;
+    }
+    const headerHtml = `
+      <div class="recent-head">
+        <span>历史监控过的房间（${recents.length}）</span>
+        <button class="btn btn-ghost btn-xxs" id="clearRecentRoomsBtn" title="清空快捷历史列表">清空列表</button>
+      </div>`;
+    dd.innerHTML =
+      headerHtml +
+      recents
+        .map(
+          (r) => `
+      <div class="recent-item" data-lid="${escapeHtml(r.live_id)}">
+        <div class="recent-item-main">
+          <span class="recent-item-name">${escapeHtml(r.anchor_name || r.live_id)}</span>
+          <span class="mono-text">${escapeHtml(r.live_id)}</span>
+        </div>
+        <button class="recent-del" data-del-recent="${escapeHtml(r.live_id)}" title="从历史房间中删除">✕</button>
+      </div>`
+        )
+        .join("");
+
+    dd.querySelectorAll(".recent-item").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest("[data-del-recent]")) return;
+        $("roomInput").value = el.dataset.lid;
+        dd.classList.add("hidden");
+      };
+    });
+    dd.querySelectorAll("[data-del-recent]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const lid = btn.dataset.delRecent;
+        try {
+          const res = await apiDelete(`/api/recent_rooms/${encodeURIComponent(lid)}`);
+          if (res.config) { state.config = res.config; renderRecentDropdown(); }
+          showToast(`已从历史房间移除 ${lid}`);
+          if (state.activeView === "history") loadHistoryRooms();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
+    const clearBtn = $("clearRecentRoomsBtn");
+    if (clearBtn) {
+      clearBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm("确定清空顶部的历史房间快捷列表吗？（不会删除已保存的近一周数据库统计）")) return;
+        try {
+          const res = await apiDelete("/api/recent_rooms");
+          if (res.config) { state.config = res.config; renderRecentDropdown(); }
+          showToast("已清空历史房间快捷列表");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
     }
   }
 
-  function openCookieModal() {
-    $("cookieTextarea").value = state.config.cookie || "";
-    $("cookieDiag").classList.add("hidden");
-    $("cookieModal").classList.remove("hidden");
+  // ---------- Render Monitor & Overview ----------
+
+  function renderRoomTabs() {
+    const list = $("roomTabsList");
+    const rooms = state.rooms || [];
+    $("roomsSummaryPill").textContent = `${rooms.length} 房间`;
+    $("navRoomsBadge").textContent = String(rooms.length);
+
+    if (!rooms.length) {
+      list.innerHTML = `<div class="room-tabs-empty">暂未添加直播间 · 在上方输入房间号点击「添加监控」或「定时 / 录制」</div>`;
+      return;
+    }
+
+    list.innerHTML = rooms
+      .map((r) => {
+        const active = r.live_id === state.activeRoomId ? "active" : "";
+        const name = r.task?.alias || r.room?.anchor_name || r.live_id;
+        const recDot = r.recording?.recording ? `<span class="rt-rec">●REC</span>` : "";
+        const pkDot = r.pk?.active ? `<span class="rt-pk">⚔PK</span>` : "";
+        const ecomDot = r.ecom?.has_cart ? `<span class="rt-ecom">🛒${r.ecom.session_sales > 0 ? "+" + formatCompact(r.ecom.session_sales) : (r.ecom.cart_total || "")}</span>` : "";
+        const viewers = r.stats?.current_viewers > 0 ? `<span class="rt-num">${formatCompact(r.stats.current_viewers)}</span>` : "";
+        return `
+        <div class="room-tab ${active}" data-rid="${escapeHtml(r.live_id)}">
+          <span class="rt-dot st-${escapeHtml(r.status || "idle")}"></span>
+          <span>${escapeHtml(name)}</span>
+          ${pkDot}
+          ${ecomDot}
+          ${recDot}
+          ${viewers}
+          <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" title="移除房间">✕</button>
+        </div>`;
+      })
+      .join("");
+
+    list.querySelectorAll(".room-tab").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest("[data-remove]")) return;
+        selectRoom(el.dataset.rid);
+      };
+    });
+    list.querySelectorAll("[data-remove]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const rid = btn.dataset.remove;
+        try {
+          const res = await apiPost(`/api/rooms/${encodeURIComponent(rid)}/remove`);
+          state.rooms = res.rooms || [];
+          if (state.activeRoomId === rid) {
+            state.activeRoomId = res.next_room_id || "";
+            if (state.activeRoomId) selectRoom(state.activeRoomId);
+            else { state.active = null; state.events = []; renderActiveRoom(); rebuildFeeds(); }
+          }
+          renderRoomTabs();
+          showToast(`已移除直播间 ${rid}`);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
   }
 
-  function openRoomTaskModal(editRoom = null) {
-    if (editRoom) {
-      state.editingRoomId = editRoom.live_id;
-      $("roomTaskModalTitle").textContent = `编辑监控规则 · ${editRoom.room?.anchor_name || editRoom.live_id}`;
-      $("taskRoomInput").value = editRoom.live_id;
-      $("taskRoomInput").disabled = true;
-      const t = editRoom.task || {};
-      $("taskAliasInput").value = t.alias || "";
-      $("taskSchedEnabled").checked = Boolean(t.schedule_enabled);
-      $("taskSchedStart").value = t.schedule_start || "20:00";
-      $("taskSchedEnd").value = t.schedule_end || "";
-      $("taskSchedDaily").checked = t.schedule_daily !== false;
-      $("taskOfflineMin").value = String(t.offline_stop_minutes ?? 30);
-      $("taskAutoRecord").checked = Boolean(t.auto_record);
-      $("taskRecQuality").value = t.record_quality || "FULL_HD1";
-      $("taskRecFormat").value = t.record_format || "mp4";
+  function renderActiveRoom() {
+    const a = state.active;
+    const dot = $("statusDot");
+    if (!a) {
+      dot.className = "status-dot";
+      $("statusText").textContent = "等待添加直播间";
+      $("roomBadge").textContent = "未选择";
+      $("roomBadge").className = "badge badge-neutral";
+      $("roomAnchor").textContent = "请先添加或选择一个直播间";
+      $("roomTitle").textContent = "支持多房间后台 24 小时并发监控、定时启停、精准音浪与送礼人数统计及 FFmpeg 无损录制";
+      $("roomRuleLine").classList.add("hidden");
+      $("roomStartStopBtn").disabled = true;
+      $("roomRecordBtn").disabled = true;
+      $("roomEditTaskBtn").disabled = true;
+      $("recStatusPill").classList.add("hidden");
+      renderStats({});
+      renderPkDashboard(null);
+      renderEcomDashboard(null);
+      return;
+    }
+
+    dot.className = `status-dot ${a.status || "idle"}`;
+    $("statusText").textContent = a.status_message || STATUS_LABELS[a.status] || "运行中";
+    $("roomBadge").textContent = STATUS_LABELS[a.status] || a.status;
+    $("roomBadge").className = `badge ${a.status === "connected" ? "badge-success" : a.status === "error" ? "badge-danger" : "badge-warm"}`;
+    $("roomAnchor").textContent = a.room?.anchor_name || a.task?.alias || `直播间 ${a.live_id}`;
+    $("roomTitle").textContent = a.room?.room_title || `房间号 ${a.live_id}`;
+
+    // Schedule / Rule summary line
+    const rules = [];
+    if (a.task?.schedule_enabled) {
+      rules.push(`定时(北京时间)：${a.task.schedule_start}~${a.task.schedule_end || "下播止"}${a.task.schedule_daily ? " (每日)" : " (单次)"}`);
+    }
+    if (a.task?.offline_stop_minutes > 0) rules.push(`下播 ${a.task.offline_stop_minutes} 分钟自动停`);
+    if (a.task?.auto_record) rules.push(`开播自动录制(${a.task.record_format?.toUpperCase() || "MP4"})`);
+    if (rules.length) {
+      $("roomRuleLine").textContent = "后台规则：" + rules.join(" · ");
+      $("roomRuleLine").classList.remove("hidden");
     } else {
-      state.editingRoomId = "";
-      $("roomTaskModalTitle").textContent = "添加直播间监控任务（定时 / 录制）";
-      $("taskRoomInput").value = $("roomInput").value.trim();
-      $("taskRoomInput").disabled = false;
-      $("taskAliasInput").value = "";
-      $("taskSchedEnabled").checked = false;
-      $("taskSchedStart").value = "20:00";
-      $("taskSchedEnd").value = "";
-      $("taskSchedDaily").checked = true;
-      $("taskOfflineMin").value = "30";
-      $("taskAutoRecord").checked = false;
-      $("taskRecQuality").value = state.config.recorder?.quality || "FULL_HD1";
-      $("taskRecFormat").value = state.config.recorder?.format || "mp4";
+      $("roomRuleLine").classList.add("hidden");
     }
-    $("taskSchedFields").style.opacity = $("taskSchedEnabled").checked ? "1" : "0.5";
+
+    const startBtn = $("roomStartStopBtn");
+    startBtn.disabled = false;
+    startBtn.textContent = a.running ? "停止监控" : "启动监控";
+    startBtn.className = a.running ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
+
+    const recBtn = $("roomRecordBtn");
+    const isRec = Boolean(a.recording?.recording);
+    if (state._lastRecState !== undefined && state._lastRecState !== isRec) {
+      apiGet("/api/auth/me").then((d) => { if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); } }).catch(() => {});
+    }
+    state._lastRecState = isRec;
+    recBtn.disabled = !isRec && !a.has_stream;
+    recBtn.textContent = isRec ? "停止录制" : "开始录制";
+    recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
+
+    $("roomEditTaskBtn").disabled = false;
+
+    const recPill = $("recStatusPill");
+    if (isRec) {
+      recPill.textContent = `● REC ${formatDuration(a.recording.duration_sec)} · ${a.recording.size_str || "0 B"}`;
+      recPill.classList.remove("hidden");
+    } else {
+      recPill.classList.add("hidden");
+    }
+
+    renderStats(a.stats || {});
+    renderPkDashboard(a.pk || null);
+    renderEcomDashboard(a.ecom || null);
+  }
+
+  function formatYuan(v) {
+    const n = Number(v || 0);
+    if (n >= 100000000) return `¥${(n / 100000000).toFixed(2)}亿`;
+    if (n >= 10000) return `¥${(n / 10000).toFixed(2)}万`;
+    return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: n > 0 && n < 100 ? 2 : 1, maximumFractionDigits: 2 })}`;
+  }
+
+  function renderEcomProductsRowsHtml(products, emptyMsg) {
+    if (!products || !products.length) {
+      return `<tr><td colspan="8" class="empty-mini">${escapeHtml(emptyMsg || "暂无小黄车商品记录")}</td></tr>`;
+    }
+    return products
+      .map((p) => {
+        const price = Number(p.price || 0);
+        const reg = Number(p.regular_price || 0);
+        const sTot = Number(p.sales_total || 0);
+        const sDelta = Number(p.session_sales_delta || 0);
+        const sGmv = Number(p.session_gmv || 0);
+        const stBadge = p.is_explaining
+          ? `<span class="badge badge-danger">● 讲解中</span>`
+          : p.sold_out
+            ? `<span class="badge badge-neutral">已抢光</span>`
+            : `<span class="badge badge-success">在售</span>`;
+        const thumb = p.cover
+          ? `<img class="ecom-thumb" src="${escapeHtml(p.cover)}" alt="" loading="lazy" />`
+          : `<div class="ecom-thumb"></div>`;
+        const titleHtml = p.detail_url
+          ? `<a href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" class="ecom-prod-title">${escapeHtml(p.title)}</a>`
+          : `<div class="ecom-prod-title">${escapeHtml(p.title)}</div>`;
+        return `
+        <tr class="${p.is_explaining ? "pk-row-live" : ""}">
+          <td class="mono-text"><strong>${p.index > 0 ? "#" + p.index : "-"}</strong></td>
+          <td>
+            <div class="ecom-prod-cell">
+              ${thumb}
+              <div style="min-width:0">
+                ${titleHtml}
+                ${p.elastic_title ? `<div class="sub-text">${escapeHtml(p.elastic_title)}</div>` : ""}
+              </div>
+            </div>
+          </td>
+          <td class="mono-text" style="text-align:right;white-space:nowrap">
+            <strong class="text-accent">${price > 0 ? "¥" + price.toFixed(2) : "-"}</strong>
+            ${reg > price && reg > 0 ? `<div class="ecom-reg-price">¥${reg.toFixed(2)}</div>` : ""}
+          </td>
+          <td>${stBadge}</td>
+          <td class="mono-text" style="text-align:right">${sTot > 0 ? sTot.toLocaleString("zh-CN") + " 件" : "-"}</td>
+          <td class="mono-text ${sDelta > 0 ? "pk-diff-pos" : ""}" style="text-align:right">${sDelta > 0 ? "+" + sDelta.toLocaleString("zh-CN") : "0"}</td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:600">${sGmv > 0 ? formatYuan(sGmv) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${Number(p.explain_count || 0)} 次</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function renderEcomDashboard(ecom) {
+    const d = ecom || {
+      has_cart: false, cart_total: 0, tracked_count: 0, sold_out_count: 0, need_login_cookie: false,
+      explaining: null, session_sales_units: 0, session_est_gmv: 0, observed_total_sales: 0,
+      observed_total_gmv: 0, products: [],
+    };
+    const products = d.products || [];
+    const hasCart = Boolean(d.has_cart || products.length > 0);
+    const exp = d.explaining;
+
+    const badge = $("ecomStatusBadge");
+    if (exp) {
+      badge.textContent = "● 正在讲解卖货";
+      badge.className = "badge badge-danger";
+    } else if (hasCart) {
+      badge.textContent = `已挂小黄车`;
+      badge.className = "badge badge-success";
+    } else {
+      badge.textContent = "未挂小黄车";
+      badge.className = "badge badge-neutral";
+    }
+
+    $("ecomSummaryPill").textContent = hasCart
+      ? `${d.cart_total || products.length} 商品 · 本场 +${formatCompact(d.session_sales_units || 0)} 件 · ${formatYuan(d.session_est_gmv || 0)}`
+      : "当前直播间未检测到小黄车";
+    if ($("cnt-ecom")) $("cnt-ecom").textContent = formatCompact(d.session_sales_units || d.cart_total || 0);
+
+    $("ecomLoginTip").classList.toggle("hidden", !(d.need_login_cookie && hasCart));
+    $("ecomKpiStrip").classList.toggle("hidden", !hasCart);
+
+    if (hasCart) {
+      $("ecomKpiTotal").textContent = `${d.cart_total || products.length} 件${d.sold_out_count > 0 ? ` (售罄 ${d.sold_out_count})` : ""}`;
+      $("ecomKpiSessionSales").textContent = `+${Number(d.session_sales_units || 0).toLocaleString("zh-CN")} 件`;
+      $("ecomKpiSessionGmv").textContent = formatYuan(d.session_est_gmv || 0);
+      $("ecomKpiObserved").textContent = `${formatCompact(d.observed_total_sales || 0)} 件 · ${formatYuan(d.observed_total_gmv || 0)}`;
+    }
+
+    $("ecomExplainBox").classList.toggle("hidden", !exp);
+    if (exp) {
+      const cov = $("ecomExplainCover");
+      cov.src = exp.cover || "";
+      cov.classList.toggle("hidden", !exp.cover);
+      $("ecomExplainIndex").textContent = exp.index > 0 ? `#${exp.index}` : "讲解中";
+      const hdr = $("ecomExplainHeader");
+      if (exp.price_header) { hdr.textContent = exp.price_header; hdr.classList.remove("hidden"); }
+      else hdr.classList.add("hidden");
+      const lnk = $("ecomExplainLink");
+      if (exp.detail_url) { lnk.href = exp.detail_url; lnk.classList.remove("hidden"); }
+      else lnk.classList.add("hidden");
+      $("ecomExplainTitle").textContent = exp.title || "-";
+      $("ecomExplainElastic").textContent = exp.elastic_title || (exp.buy_intention > 0 ? `当前购买意向 ${exp.buy_intention} 人` : "");
+      $("ecomExplainPrice").textContent = exp.price > 0 ? `¥${Number(exp.price).toFixed(2)}` : "售价待同步";
+      const rp = $("ecomExplainRegPrice");
+      if (exp.regular_price > exp.price && exp.regular_price > 0) {
+        rp.textContent = `¥${Number(exp.regular_price).toFixed(2)}`;
+        rp.classList.remove("hidden");
+      } else rp.classList.add("hidden");
+      $("ecomExplainSales").textContent = `已售 ${Number(exp.sales_total || 0).toLocaleString("zh-CN")} 件`;
+      $("ecomExplainDelta").textContent = `本场 +${Number(exp.session_sales_delta || 0).toLocaleString("zh-CN")} 件`;
+      $("ecomExplainGmv").textContent = `本场约 ${formatYuan(exp.session_gmv || 0)}`;
+    }
+
+    $("ecomProductsWrap").classList.toggle("hidden", !state.ecomListOpen);
+    $("toggleEcomListBtn").textContent = state.ecomListOpen
+      ? `收起橱窗 ▴`
+      : `展开商品橱窗 (${products.length}) ▾`;
+
+    if (state.ecomListOpen) {
+      const kw = (state.ecomSearch || "").trim().toLowerCase();
+      const flt = state.ecomFilter || "all";
+      const filtered = products.filter((p) => {
+        if (flt === "hot" && !(p.sales_total > 0 || p.session_sales_delta > 0 || p.is_explaining)) return false;
+        if (flt === "instock" && p.sold_out) return false;
+        if (flt === "soldout" && !p.sold_out) return false;
+        if (kw) {
+          const t = `${p.title || ""} ${p.elastic_title || ""}`.toLowerCase();
+          if (!t.includes(kw)) return false;
+        }
+        return true;
+      });
+      $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, "暂无匹配的小黄车商品");
+    }
+  }
+
+  function formatMinSec(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function renderPkRowsHtml(matches, emptyMsg) {
+    if (!matches || !matches.length) {
+      return `<tr><td colspan="9" class="empty-mini">${escapeHtml(emptyMsg || "暂无 PK 场次记录")}</td></tr>`;
+    }
+    return matches
+      .map((m) => {
+        const ss = Number(m.self_score || 0);
+        const os = Number(m.opponent_score || 0);
+        const diff = ss - os;
+        const diffCls = diff > 0 ? "pk-diff-pos" : diff < 0 ? "pk-diff-neg" : "";
+        const diffTxt = diff > 0 ? `+${diff.toLocaleString("zh-CN")}` : diff.toLocaleString("zh-CN");
+        const isLive = m.status === "active" || m.status === "punish";
+        let badge = `<span class="badge badge-neutral">平局</span>`;
+        if (m.status === "active") badge = `<span class="badge badge-danger">● PK 进行中</span>`;
+        else if (m.status === "punish") badge = `<span class="badge badge-warm">惩罚阶段</span>`;
+        else if (m.result === "win") badge = `<span class="badge badge-success">胜</span>`;
+        else if (m.result === "lose") badge = `<span class="badge badge-danger">负</span>`;
+
+        const oppTipParts = [];
+        if (m.opponent_display_id) oppTipParts.push(`抖音号: ${m.opponent_display_id}`);
+        if (m.opponent_id) oppTipParts.push(`UID: ${m.opponent_id}`);
+        const oppTip = oppTipParts.join(" · ");
+        const multiDetail =
+          Array.isArray(m.participants) && m.participants.length > 2
+            ? `<div class="sub-text">${m.participants.map((p) => `${escapeHtml(p.nickname)}:${Number(p.score || 0).toLocaleString("zh-CN")}`).join(" · ")}</div>`
+            : m.theme
+              ? `<div class="sub-text">${escapeHtml(m.theme)}</div>`
+              : m.opponent_display_id
+                ? `<div class="sub-text mono-text">抖音号: ${escapeHtml(m.opponent_display_id)}</div>`
+                : "";
+        const endSub = m.ended_at ? `<div class="sub-text mono-text">止 ${escapeHtml(m.ended_at.slice(11))}</div>` : "";
+        const delBtn =
+          !isLive && Number(m.id || 0) > 0
+            ? `<button class="btn btn-outline-danger btn-xxs" data-del-pk="${m.id}">删除</button>`
+            : `<span class="sub-text">-</span>`;
+        return `
+        <tr class="${isLive ? "pk-row-live" : ""}">
+          <td>
+            <strong class="mono-text">#${m.match_no || "-"}</strong>
+            <div class="sub-text">${escapeHtml(m.mode_label || "1v1 PK")}</div>
+          </td>
+          <td class="mono-text">${escapeHtml(m.started_at_short || m.started_at || "-")}${endSub}</td>
+          <td>
+            <strong>${escapeHtml(m.anchor_name || "我方")}</strong>
+            <span class="sub-text"> vs </span>
+            <strong class="text-accent" title="${escapeHtml(oppTip)}">${escapeHtml(m.opponent_name || "未知对手")}</strong>
+            ${multiDetail}
+          </td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:700">${ss.toLocaleString("zh-CN")}</td>
+          <td class="mono-text" style="text-align:right;font-weight:600">${os.toLocaleString("zh-CN")}</td>
+          <td class="mono-text ${diffCls}" style="text-align:right">${diffTxt}</td>
+          <td>${badge}</td>
+          <td class="mono-text" style="text-align:right">${formatMinSec(m.status === "active" ? m.elapsed_sec : m.duration_sec)}</td>
+          <td style="text-align:right">${delBtn}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function wirePkDeleteButtons(containerEl, onDeleted) {
+    if (!containerEl) return;
+    containerEl.querySelectorAll("[data-del-pk]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm("确定永久删除这条 PK 对阵记录吗？")) return;
+        try {
+          const res = await apiDelete(`/api/pk_battles/${btn.dataset.delPk}`);
+          showToast("已删除该条 PK 记录", "success");
+          if (onDeleted) await onDeleted(res);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
+  }
+
+  function renderPkDashboard(pk) {
+    const data = pk || { active: null, is_pk_active: false, matches: [], total_matches: 0, wins: 0, losses: 0, draws: 0 };
+    const active = data.active;
+    const isLive = Boolean(active && (active.status === "active" || active.status === "punish"));
+    const matches = data.matches || [];
+
+    const badge = $("pkStatusBadge");
+    if (isLive && active.status === "active") {
+      badge.textContent = "● PK 进行中";
+      badge.className = "badge badge-danger";
+    } else if (isLive && active.status === "punish") {
+      badge.textContent = "惩罚阶段 · 比分已定";
+      badge.className = "badge badge-warm";
+    } else {
+      badge.textContent = "空闲待战";
+      badge.className = "badge badge-neutral";
+    }
+
+    $("pkSummaryPill").textContent = `共 ${data.total_matches || 0} 场 · ${data.wins || 0}胜 ${data.losses || 0}负 ${data.draws || 0}平`;
+    if ($("cnt-pk")) $("cnt-pk").textContent = formatCompact(data.total_matches || 0);
+
+    const showTable = state.pkHistoryOpen || isLive;
+    $("pkHistoryWrap").classList.toggle("hidden", !showTable);
+    $("togglePkHistoryBtn").textContent = showTable ? `收起记录 ▴` : `展开记录 (${matches.length}) ▾`;
+
+    $("pkLiveArena").classList.toggle("hidden", !isLive);
+    $("pkIdleStrip").classList.toggle("hidden", isLive);
+
+    if (!isLive) {
+      const latest = matches[0];
+      if (latest) {
+        const resLbl = latest.result === "win" ? "胜" : latest.result === "lose" ? "负" : "平";
+        $("pkIdleText").textContent =
+          `最近一场 PK（${latest.started_at_short || latest.started_at}）：我方 ${latest.anchor_name} ${Number(latest.self_score || 0).toLocaleString("zh-CN")} vs ${latest.opponent_name} ${Number(latest.opponent_score || 0).toLocaleString("zh-CN")}（${resLbl}）· 点击展开全部 ${matches.length} 场记录`;
+      } else {
+        $("pkIdleText").textContent =
+          "当前暂无进行中的 PK · 开打 PK 时自动识别对手真实抖音昵称、实时比分与开始时间，并每场独立归档。";
+      }
+    }
+
+    if (isLive && active) {
+      $("pkArenaMode").textContent = active.mode_label || "1v1 PK";
+      $("pkArenaStart").textContent = `开始时间：${active.started_at || "--:--:--"}`;
+      if (active.status === "active" && active.remaining_sec > 0) {
+        $("pkArenaTimer").textContent = `剩余 ${formatMinSec(active.remaining_sec)}`;
+      } else if (active.status === "punish") {
+        $("pkArenaTimer").textContent = `惩罚结算中`;
+      } else {
+        $("pkArenaTimer").textContent = `已进行 ${formatMinSec(active.elapsed_sec)}`;
+      }
+      const ss = Number(active.self_score || 0);
+      const os = Number(active.opponent_score || 0);
+      const diff = ss - os;
+      const diffEl = $("pkArenaDiff");
+      if (diff > 0) {
+        diffEl.textContent = `领先 +${diff.toLocaleString("zh-CN")}`;
+        diffEl.className = "pk-diff-pill lead";
+      } else if (diff < 0) {
+        diffEl.textContent = `落后 ${diff.toLocaleString("zh-CN")}`;
+        diffEl.className = "pk-diff-pill trail";
+      } else {
+        diffEl.textContent = "势均力敌";
+        diffEl.className = "pk-diff-pill";
+      }
+
+      $("pkSelfName").textContent = active.anchor_name || "我方主播";
+      $("pkSelfScore").textContent = ss.toLocaleString("zh-CN");
+      $("pkOppName").textContent = active.opponent_name || "等待识别对手";
+      $("pkOppName").title = active.opponent_display_id ? `抖音号: ${active.opponent_display_id}` : (active.opponent_id ? `UID: ${active.opponent_id}` : "");
+      $("pkOppScore").textContent = os.toLocaleString("zh-CN");
+
+      const smvp = $("pkSelfMvp");
+      if (active.self_mvp?.nickname) {
+        smvp.textContent = `MVP: ${active.self_mvp.nickname}${active.self_mvp.score > 0 ? ` · ${formatCompact(active.self_mvp.score)}` : ""}`;
+        smvp.classList.remove("hidden");
+      } else {
+        smvp.classList.add("hidden");
+      }
+      const omvp = $("pkOppMvp");
+      if (active.opponent_mvp?.nickname) {
+        omvp.textContent = `MVP: ${active.opponent_mvp.nickname}${active.opponent_mvp.score > 0 ? ` · ${formatCompact(active.opponent_mvp.score)}` : ""}`;
+        omvp.classList.remove("hidden");
+      } else {
+        omvp.classList.add("hidden");
+      }
+
+      const selfPct = Math.max(4, Math.min(96, Number(active.self_pct ?? 50)));
+      const oppPct = Number((100 - selfPct).toFixed(1));
+      $("pkBarSelf").style.width = `${ss === 0 && os === 0 ? 50 : selfPct}%`;
+      $("pkBarOpp").style.width = `${ss === 0 && os === 0 ? 50 : oppPct}%`;
+      $("pkBarSelfPct").textContent = `${Number(active.self_pct ?? 50).toFixed(1)}%`;
+      $("pkBarOppPct").textContent = `${Number(active.opponent_pct ?? 50).toFixed(1)}%`;
+      $("pkBarTheme").textContent = active.theme || "";
+
+      const chips = $("pkMultiChips");
+      const parts = active.participants || [];
+      if (parts.length > 2) {
+        chips.innerHTML = parts
+          .map(
+            (p) =>
+              `<span class="pk-pchip ${p.is_self ? "self" : ""}">${escapeHtml(p.nickname)}<strong>${Number(p.score || 0).toLocaleString("zh-CN")}</strong></span>`
+          )
+          .join("");
+        chips.classList.remove("hidden");
+      } else {
+        chips.classList.add("hidden");
+      }
+    }
+
+    $("pkHistoryBody").innerHTML = renderPkRowsHtml(matches, "暂无 PK 场次记录（连麦开打 PK 后每场将自动分开记录在此）");
+    wirePkDeleteButtons($("pkHistoryBody"), (res) => {
+      if (res.pk && state.active) { state.active.pk = res.pk; renderPkDashboard(res.pk); }
+    });
+  }
+
+  function renderStats(st) {
+    const curExact = Number(st.current_viewers || 0);
+    const totExact = Number(st.total_viewers || 0);
+    const likesExact = Number(st.total_likes || 0);
+
+    $("kpiCurrentViewers").textContent = curExact > 0 ? curExact.toLocaleString("zh-CN") : (st.current_viewers_str || "0");
+    $("kpiPeakViewers").textContent = Number(st.peak_viewers || 0).toLocaleString("zh-CN");
+
+    $("kpiTotalViewers").textContent = st.total_viewers_str || formatCompact(totExact);
+    $("kpiMemberCount").textContent = `+${formatCompact(st.session_views_delta || 0)}`;
+
+    const inferredWave = Number(st.inferred_total_soundwave ?? st.total_diamonds ?? 0);
+    const gifterCount = Number(st.gifter_count || 0);
+    const sessionGifterCount = Number(st.session_gifter_count || 0);
+    const rankPaidCount = Number(st.ranklist_paid_count || 0);
+    $("kpiDiamonds").textContent = st.inferred_total_soundwave_str || formatCompact(inferredWave);
+    $("kpiDiamonds").title =
+      `综合精准总音浪：${inferredWave.toLocaleString("zh-CN")}（${st.ranklist_source_label || "实时统计"}）\n` +
+      `官方房间音浪：${Number(st.room_fan_ticket || 0).toLocaleString("zh-CN")} | 贡献榜累加：${Number(st.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} | 本场实时新增：${Number(st.total_diamonds || 0).toLocaleString("zh-CN")}\n` +
+      `精准送礼人数（去重）：${gifterCount} 人（榜单付费 ${rankPaidCount} 人 · 本场实时 ${sessionGifterCount} 人 · 礼物 ${Number(st.gift_units || 0)} 件）`;
+    $("kpiSoundwaveSubLabel").textContent = `送礼 ${gifterCount.toLocaleString("zh-CN")} 人`;
+    $("kpiGiftUnits").textContent = st.inferred_rmb_str || `¥${(inferredWave / 10).toFixed(1)}`;
+
+    const fcTotal = Number(st.fansclub_total_members || 0);
+    const fcJoin = Number(st.fansclub_join_count || 0);
+    const fcUpg = Number(st.fansclub_upgrade_count || 0);
+    const fcLight = Number(st.fansclub_light_count || 0);
+    const fcEvents = Number(st.fansclub_count || 0);
+    const fcActive = Number(st.fansclub_active_seen || 0);
+    $("kpiFansLabel").textContent = st.fansclub_name ? `粉丝团·${st.fansclub_name}` : "粉丝团全景";
+    $("kpiFansMain").textContent = fcTotal > 0 ? (st.fansclub_total_members_str || formatCompact(fcTotal)) : formatCompact(fcEvents);
+    $("kpiFansBreakdown").textContent = `入${fcJoin}·升${fcUpg}·亮${fcLight}`;
+    $("kpiFansActive").textContent = `活${formatCompact(fcActive)}`;
+
+    $("kpiDanmuRate").textContent = Number(st.danmu_per_min || 0).toFixed(1);
+    $("kpiChatCount").textContent = `${formatCompact(st.chat_count || 0)} 条`;
+    $("kpiTotalLikes").textContent = st.total_likes_str || formatCompact(likesExact);
+    $("kpiSessionLikes").textContent = `+${formatCompact(st.session_likes || 0)}`;
+
+    $("roomUptime").textContent = formatDuration(st.uptime_sec || 0);
+    $("throughputPill").textContent = `${Number(st.events_per_sec || 0).toFixed(1)} msg/s`;
+
+    $("cnt-chat").textContent = formatCompact(st.chat_count || 0);
+    $("cnt-gift").textContent = formatCompact(st.gift_count || 0);
+    $("cnt-like").textContent = formatCompact(st.session_likes || 0);
+    $("cnt-member").textContent = formatCompact(st.member_count || 0);
+    $("cnt-fansclub").textContent = formatCompact(fcEvents);
+    $("cnt-social").textContent = formatCompact(st.social_count || 0);
+
+    const focusTotal = Number(st.gift_count || 0) + fcEvents;
+    if ($("tabGiftFocusCnt")) $("tabGiftFocusCnt").textContent = formatCompact(focusTotal);
+    if ($("giftFocusMeta")) {
+      $("giftFocusMeta").textContent = `礼物 ${formatCompact(st.gift_units || 0)} 件 · 新增 ${formatCompact(st.total_diamonds || 0)} 音浪 · 粉丝团 ${formatCompact(fcEvents)} 条`;
+    }
+
+    const gifters = st.top_gifters || [];
+    const rkCount = Number(st.ranklist_count || gifters.length || 0);
+    $("rankCountBadge").textContent = `送礼 ${gifterCount}人`;
+    $("rankCountBadge").title = `去重送礼人数：${gifterCount} 人（在线榜共 ${rkCount} 人，已排除 0 音浪观众）`;
+    $("rankHiddenTip").classList.toggle("hidden", !(st.ranklist_score_hidden && rkCount > 0));
+
+    const gl = $("gifterList");
+    if (!gifters.length) {
+      gl.innerHTML = `<div class="empty-mini">连接直播间后自动获取真实贡献榜</div>`;
+    } else {
+      gl.innerHTML = gifters
+        .slice(0, 30)
+        .map((g, idx) => {
+          const rankNo = g.display_rank || g.rank || idx + 1;
+          const sc = Number(g.score ?? g.diamonds ?? 0);
+          const scLabel = sc > 0 ? `${formatCompact(sc)} 音浪` : st.ranklist_score_hidden ? "已隐藏" : "0 音浪";
+          const rmbHint = sc > 0 ? `<span class="gifter-rmb">¥${(sc / 10).toFixed(1)}</span>` : "";
+          const lvBadge = Number(g.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${g.pay_level}</span>` : "";
+          return `
+          <div class="gifter-item">
+            <div class="gifter-left">
+              <span class="gifter-rank r${rankNo <= 3 ? rankNo : ""}">${rankNo}</span>
+              ${lvBadge}
+              <span class="gifter-name" title="${escapeHtml(g.nickname)}">${escapeHtml(g.nickname)}</span>
+            </div>
+            <div class="gifter-right">
+              <span class="gifter-val">${escapeHtml(scLabel)}</span>
+              ${rmbHint}
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    if (state.activeView === "monitor") drawLiveChart();
+  }
+
+  function renderOverviewGrid() {
+    const grid = $("overviewGrid");
+    const rooms = state.rooms || [];
+    if (!rooms.length) {
+      grid.innerHTML = `<div class="cl-card empty-mini" style="grid-column:1/-1">暂未添加直播间，可在顶部输入房间号添加监控</div>`;
+      return;
+    }
+    grid.innerHTML = rooms
+      .map((r) => {
+        const st = r.stats || {};
+        const name = r.task?.alias || r.room?.anchor_name || r.live_id;
+        const isRec = Boolean(r.recording?.recording);
+        const recTag = isRec ? `<span class="rec-live-pill">● REC ${formatDuration(r.recording.duration_sec)}</span>` : "";
+        const pkTag = r.pk?.active
+          ? `<span class="rt-pk">⚔ PK ${formatCompact(r.pk.self_score)}:${formatCompact(r.pk.opponent_score)}</span>`
+          : r.pk?.total_matches > 0
+            ? `<span class="pill-muted">PK ${r.pk.total_matches}场 (${r.pk.wins || 0}胜${r.pk.losses || 0}负)</span>`
+            : "";
+        const ecomTag = r.ecom?.has_cart
+          ? `<span class="rt-ecom">🛒 ${r.ecom.session_gmv > 0 ? formatYuan(r.ecom.session_gmv) : `${r.ecom.cart_total || 0}品`}</span>`
+          : "";
+        return `
+        <div class="cl-card ov-card" data-jump="${escapeHtml(r.live_id)}">
+          <div class="section-head" style="margin-bottom:6px">
+            <div class="head-inline">
+              <span class="rt-dot st-${escapeHtml(r.status || "idle")}"></span>
+              <strong>${escapeHtml(name)}</strong>
+              ${pkTag}
+              ${ecomTag}
+            </div>
+            ${recTag || `<span class="badge badge-neutral">${escapeHtml(STATUS_LABELS[r.status] || r.status)}</span>`}
+          </div>
+          <div class="sub-text">${escapeHtml(r.status_message || "")}</div>
+          <div class="ov-metrics">
+            <div class="ov-m"><span>当前在线</span><strong>${escapeHtml(st.current_viewers_str || "0")}</strong></div>
+            <div class="ov-m"><span>精准音浪</span><strong class="text-accent">${escapeHtml(st.inferred_total_soundwave_str || "0")}</strong></div>
+            <div class="ov-m"><span>送礼人数</span><strong>${Number(st.gifter_count || 0)} 人</strong></div>
+            <div class="ov-m"><span>弹幕速率</span><strong>${Number(st.danmu_per_min || 0).toFixed(1)}/分</strong></div>
+          </div>
+          <div class="ov-foot">
+            <span class="sub-text mono-text">房间: ${escapeHtml(r.live_id)} · ${formatDuration(st.uptime_sec || 0)}</span>
+            <div class="ov-actions">
+              <button class="btn ${r.running ? "btn-secondary" : "btn-primary"} btn-xxs" data-ov-toggle="${escapeHtml(r.live_id)}" data-running="${r.running ? "1" : "0"}">${r.running ? "停止" : "启动"}</button>
+              <button class="btn ${isRec ? "btn-danger-active" : "btn-outline-danger"} btn-xxs" data-ov-rec="${escapeHtml(r.live_id)}" data-rec="${isRec ? "1" : "0"}" ${!isRec && !r.has_stream ? "disabled" : ""}>${isRec ? "停录" : "录制"}</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("");
+    grid.querySelectorAll("[data-jump]").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest("[data-ov-toggle]") || e.target.closest("[data-ov-rec]")) return;
+        selectRoom(el.dataset.jump);
+      };
+    });
+    grid.querySelectorAll("[data-ov-toggle]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const lid = btn.dataset.ovToggle;
+        const isRun = btn.dataset.running === "1";
+        try {
+          if (isRun) { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/stop`, { disarm_schedule: false }); showToast(`已停止监控 ${lid}`); }
+          else { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/start`); showToast(`已启动监控 ${lid}`, "success"); }
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+    grid.querySelectorAll("[data-ov-rec]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const lid = btn.dataset.ovRec;
+        const isRec = btn.dataset.rec === "1";
+        try {
+          if (isRec) { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/stop`); showToast(`已保存录制 ${lid}`, "success"); }
+          else { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/start`); showToast(`已开始录制 ${lid}`, "success"); }
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
+  // ---------- Live Feed Rendering ----------
+
+  function isEventVisible(ev) {
+    if (ev.type !== "system" && state.config.switches?.[ev.type] === false) return false;
+    if (state.activeTab === "gift") {
+      if (state.giftSubFilter === "gift" && ev.type !== "gift") return false;
+      else if (state.giftSubFilter === "fansclub" && ev.type !== "fansclub") return false;
+      else if (ev.type !== "gift" && ev.type !== "fansclub") return false;
+    } else if (state.activeTab !== "all" && ev.type !== state.activeTab) {
+      return false;
+    }
+    const kw = state.searchKeyword.trim().toLowerCase();
+    if (kw) {
+      const nick = (ev.user?.nickname || "").toLowerCase();
+      const txt = (ev.content || "").toLowerCase();
+      if (!nick.includes(kw) && !txt.includes(kw)) return false;
+    }
+    return true;
+  }
+
+  function buildEventRow(ev) {
+    const row = document.createElement("div");
+    row.className = "ev-row";
+    const u = ev.user || {};
+    const badges = [];
+    if (ev.type !== "system" && ev.type !== "stats" && ev.type !== "pk" && ev.type !== "ecom") {
+      if (u.pay_level > 0) badges.push(`<span class="u-badge u-pay">Lv.${u.pay_level}</span>`);
+      if (u.fans_level > 0) badges.push(`<span class="u-badge">${escapeHtml(u.fans_club_name || "团")}·${u.fans_level}</span>`);
+    }
+    const showNick = ev.type !== "system" && ev.type !== "stats" && ev.type !== "pk" && ev.type !== "ecom" && u.nickname && u.nickname !== "系统";
+    const nickHtml = showNick ? `<span class="ev-nick">${escapeHtml(u.nickname)}</span>` : "";
+    row.innerHTML = `
+      <span class="ev-time">${escapeHtml(ev.time || "")}</span>
+      <span class="ev-tag tag-${escapeHtml(ev.type)}">${escapeHtml(TYPE_LABELS[ev.type] || ev.type)}</span>
+      <div class="ev-body">${badges.join("")}${nickHtml}<span>${escapeHtml(ev.content || "")}</span></div>`;
+    return row;
+  }
+
+  function rebuildFeeds() {
+    const mf = $("mainFeed");
+    $("giftFocusBar").classList.toggle("hidden", state.activeTab !== "gift");
+    mf.innerHTML = "";
+    let mCount = 0;
+    const mFrag = document.createDocumentFragment();
+    for (const ev of state.events) {
+      if (isEventVisible(ev)) { mFrag.appendChild(buildEventRow(ev)); mCount++; }
+    }
+    if (!mCount) {
+      const emptyTitle = state.activeTab === "gift" ? "暂无礼物或粉丝团动态" : state.activeTab === "pk" ? "暂无 PK 战况播报" : "等待实时数据流";
+      const emptyDesc = state.activeTab === "gift"
+        ? "收到高价值礼物、连击或粉丝团入团/升级/点亮动态时将自动聚合展示于此。"
+        : state.activeTab === "pk"
+          ? "主播连麦开打 PK、进入惩罚或结算比分时将在此实时播报。"
+          : "直播间开播并连接成功后，弹幕、礼物、PK 战况与系统状态将在此实时呈现。";
+      mf.innerHTML = `<div class="empty-state"><h4>${emptyTitle}</h4><p>${emptyDesc}</p></div>`;
+    } else {
+      mf.appendChild(mFrag);
+      mf.scrollTop = mf.scrollHeight;
+    }
+  }
+
+  function scheduleFeedFlush() {
+    if (state.rafScheduled) return;
+    state.rafScheduled = true;
+    requestAnimationFrame(() => {
+      state.rafScheduled = false;
+      const batch = state.pendingEvents.splice(0, 120);
+      if (!batch.length) return;
+      state.events.push(...batch);
+      if (state.events.length > 600) state.events.splice(0, state.events.length - 600);
+
+      const mf = $("mainFeed");
+      const mFrag = document.createDocumentFragment();
+      let addedMain = 0;
+
+      for (const ev of batch) {
+        if (isEventVisible(ev)) { mFrag.appendChild(buildEventRow(ev)); addedMain++; }
+      }
+      if (addedMain) {
+        mf.querySelector(".empty-state")?.remove();
+        mf.appendChild(mFrag);
+        while (mf.children.length > 350) mf.firstChild.remove();
+        if (!state.paused) mf.scrollTop = mf.scrollHeight;
+        else {
+          state.unreadWhilePaused += addedMain;
+          $("jumpBottomBtn").textContent = `有 ${state.unreadWhilePaused} 条新消息 ↓`;
+          $("jumpBottomBtn").classList.remove("hidden");
+        }
+      }
+    });
+  }
+
+  // ---------- Dual-Track Canvas Charts (Live & 7-Day History) ----------
+
+  function drawDualChart(canvasId, points, keyA, keyB, colorA, colorB, emptyMsg) {
+    const canvas = $(canvasId);
+    if (!canvas) return;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const muted = getComputedStyle(document.documentElement).getPropertyValue("--text-muted").trim() || "#8A867C";
+    const border = getComputedStyle(document.documentElement).getPropertyValue("--border").trim() || "#E6E3DA";
+
+    if (!points || points.length < 2) {
+      ctx.fillStyle = muted;
+      ctx.font = "12.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(emptyMsg || "等待采样数据...", W / 2, H / 2 + 4);
+      return;
+    }
+
+    const pad = { l: 44, r: 44, t: 16, b: 24 };
+    const cw = W - pad.l - pad.r;
+    const ch = H - pad.t - pad.b;
+
+    const maxA = Math.max(10, ...points.map((p) => Number(p[keyA] || 0))) * 1.12;
+    const maxB = Math.max(10, ...points.map((p) => Number(p[keyB] || 0))) * 1.12;
+
+    // Subtle horizontal grid
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 3; i++) {
+      const y = pad.t + (ch / 3) * i;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(W - pad.r, y);
+      ctx.stroke();
+    }
+
+    const plotLine = (key, maxVal, color, fillAlpha) => {
+      ctx.beginPath();
+      points.forEach((p, idx) => {
+        const x = pad.l + (cw * idx) / (points.length - 1);
+        const y = pad.t + ch - (Math.min(maxVal, Number(p[key] || 0)) / maxVal) * ch;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      if (fillAlpha > 0) {
+        ctx.lineTo(pad.l + cw, pad.t + ch);
+        ctx.lineTo(pad.l, pad.t + ch);
+        ctx.closePath();
+        ctx.globalAlpha = fillAlpha;
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    };
+
+    plotLine(keyB, maxB, colorB, 0.08);
+    plotLine(keyA, maxA, colorA, 0.14);
+
+    // Axis labels
+    ctx.fillStyle = muted;
+    ctx.font = "11px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(formatCompact(maxA), 4, pad.t + 8);
+    ctx.fillText("0", 4, pad.t + ch);
+    ctx.textAlign = "right";
+    ctx.fillText(formatCompact(maxB), W - 4, pad.t + 8);
+
+    // Time ticks
+    ctx.textAlign = "center";
+    const step = Math.max(1, Math.floor(points.length / 4));
+    for (let i = 0; i < points.length; i += step) {
+      const x = pad.l + (cw * i) / (points.length - 1);
+      ctx.fillText(points[i].label || "", x, H - 6);
+    }
+  }
+
+  function drawLiveChart() {
+    const pts = state.active?.stats?.trend || [];
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#D97757";
+    const teal = getComputedStyle(document.documentElement).getPropertyValue("--teal").trim() || "#2F7D73";
+    drawDualChart("trendCanvas", pts, "viewers", "danmu_rate", accent, teal, "直播间连接后自动绘制实时在线与弹幕趋势曲线");
+  }
+
+  function drawHistoryChart() {
+    const pts = state.historyData?.points || [];
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#D97757";
+    const teal = getComputedStyle(document.documentElement).getPropertyValue("--teal").trim() || "#2F7D73";
+    drawDualChart("historyCanvas", pts, "viewers", "soundwave", accent, teal, "该直播间在所选时间范围内暂无持久化监控快照");
+  }
+
+  function bindChartTooltip(wellId, tooltipId, getPoints, formatFn) {
+    const well = $(wellId);
+    const tip = $(tooltipId);
+    well.addEventListener("mousemove", (e) => {
+      const pts = getPoints();
+      if (!pts || pts.length < 2) { tip.classList.add("hidden"); return; }
+      const rect = well.getBoundingClientRect();
+      const relX = (e.clientX - rect.left - 44) / Math.max(1, rect.width - 88);
+      const idx = Math.max(0, Math.min(pts.length - 1, Math.round(relX * (pts.length - 1))));
+      tip.innerHTML = formatFn(pts[idx]);
+      tip.classList.remove("hidden");
+      const left = Math.min(rect.width - tip.offsetWidth - 8, Math.max(8, e.clientX - rect.left + 12));
+      tip.style.left = `${left}px`;
+      tip.style.top = `12px`;
+    });
+    well.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+  }
+
+  // ---------- 7-Day History & Historical Rooms Management ----------
+
+  async function deleteRoomHistoryData(lid, anchorName) {
+    if (!lid) return;
+    const label = anchorName ? `${anchorName} (${lid})` : lid;
+    if (!confirm(`确定永久删除房间「${label}」的全部历史监控数据、趋势快照、PK 战绩及历史房间记录吗？\n（不影响您已录制的 MP4 视频文件）`)) {
+      return;
+    }
+    try {
+      const res = await apiDelete(`/api/history/rooms/${encodeURIComponent(lid)}?scope=all&remove_recent=1`);
+      if (res.config) { state.config = res.config; renderRecentDropdown(); }
+      const d = res.deleted || {};
+      showToast(`已删除「${label}」数据（场次 ${d.sessions || 0} · 快照 ${d.snapshots || 0} · PK ${d.pk_battles || 0}）`, "success");
+      if ($("historyRoomSelect").value === lid) $("historyRoomSelect").value = "";
+      await loadHistoryRooms();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderHistoryRoomsTable() {
+    const tbody = $("historyRoomsBody");
+    const all = state.historyRooms || [];
+    const currentLid = $("historyRoomSelect").value;
+    const kw = (state.historyRoomSearch || "").trim().toLowerCase();
+    const flt = state.historyRoomFilter || "all";
+
+    const filtered = all.filter((r) => {
+      if (flt === "with_data" && !(r.session_count > 0 || r.pk_count > 0 || r.snapshot_count > 0)) return false;
+      if (flt === "with_pk" && !(r.pk_count > 0)) return false;
+      if (flt === "archived" && r.is_saved) return false;
+      if (kw) {
+        const nm = String(r.anchor_name || "").toLowerCase();
+        const lid = String(r.live_id || "").toLowerCase();
+        if (!nm.includes(kw) && !lid.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    if ($("historyRoomsCount")) $("historyRoomsCount").textContent = `共 ${all.length} 个`;
+    const selObj = all.find((x) => x.live_id === currentLid);
+    const selPill = $("historyDrawerSelectedPill");
+    if (selPill) {
+      if (selObj) {
+        selPill.textContent = `当前：${selObj.anchor_name}`;
+        selPill.classList.remove("hidden");
+      } else {
+        selPill.classList.add("hidden");
+      }
+    }
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂无匹配的历史监控房间</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map((r) => {
+        const isSel = r.live_id === currentLid;
+        const stBadge = r.is_running
+          ? `<span class="badge badge-success">● 监控中</span>`
+          : r.is_saved
+            ? `<span class="badge badge-warm">已添加</span>`
+            : `<span class="badge badge-neutral">历史房间</span>`;
+        const remonBtn = !r.is_saved
+          ? `<button class="btn btn-secondary btn-xs" data-hroom-remon="${escapeHtml(r.live_id)}">重新监控</button>`
+          : "";
+        const pkCell =
+          r.pk_count > 0
+            ? `<strong>${r.pk_count} 场</strong><div class="sub-text">${r.pk_wins || 0}胜 ${r.pk_losses || 0}负 ${r.pk_draws || 0}平</div>`
+            : `<span class="sub-text">0 场</span>`;
+        return `
+        <tr class="${isSel ? "history-row-active" : ""}">
+          <td>
+            <strong>${escapeHtml(r.anchor_name || r.live_id)}</strong>
+            <div class="sub-text mono-text">${escapeHtml(r.live_id)}</div>
+          </td>
+          <td>${stBadge}</td>
+          <td class="mono-text">
+            ${r.session_count || 0} 场 / 共 ${r.total_sessions || 0} 场
+            ${r.snapshot_count > 0 ? `<div class="sub-text">${r.snapshot_count} 条快照</div>` : ""}
+          </td>
+          <td class="mono-text">${pkCell}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(r.max_peak_viewers || 0)}</td>
+          <td class="mono-text text-accent" style="text-align:right">${formatCompact(r.max_soundwave || 0)}</td>
+          <td class="mono-text">${escapeHtml(r.last_started_at || "-")}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn ${isSel ? "btn-primary" : "btn-secondary"} btn-xs" data-hroom-view="${escapeHtml(r.live_id)}">查看</button>
+            ${remonBtn}
+            <button class="btn btn-outline-danger btn-xs" data-hroom-del="${escapeHtml(r.live_id)}" data-hroom-name="${escapeHtml(r.anchor_name || r.live_id)}">删除数据</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll("[data-hroom-view]").forEach((btn) => {
+      btn.onclick = async () => {
+        $("historyRoomSelect").value = btn.dataset.hroomView;
+        setHistoryDrawer(false);
+        renderHistoryRoomsTable();
+        await loadHistoryDetail();
+      };
+    });
+    tbody.querySelectorAll("[data-hroom-remon]").forEach((btn) => {
+      btn.onclick = async () => {
+        const lid = btn.dataset.hroomRemon;
+        try {
+          const res = await apiPost("/api/rooms/add", { room: lid, auto_start: true });
+          state.rooms = res.rooms || [];
+          selectRoom(res.room.live_id);
+          showToast(`已重新添加并启动监控：${lid}`, "success");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
+    tbody.querySelectorAll("[data-hroom-del]").forEach((btn) => {
+      btn.onclick = () => deleteRoomHistoryData(btn.dataset.hroomDel, btn.dataset.hroomName);
+    });
+  }
+
+  async function loadHistoryRooms() {
+    const days = $("historyDaysSelect").value || "7";
+    try {
+      const data = await apiGet(`/api/history/rooms?days=${days}`);
+      state.historyRooms = data.rooms || [];
+      const sel = $("historyRoomSelect");
+      const prev = sel.value || state.activeRoomId;
+      if (!state.historyRooms.length) {
+        sel.innerHTML = `<option value="">暂无监控过的直播间</option>`;
+        $("historyDeleteCurrentBtn").disabled = true;
+        state.historyData = null;
+        renderHistoryRoomsTable();
+        renderHistoryDetail();
+        return;
+      }
+      $("historyDeleteCurrentBtn").disabled = false;
+      sel.innerHTML = state.historyRooms
+        .map((r) => {
+          const tag = r.is_saved ? "" : " [历史]";
+          return `<option value="${escapeHtml(r.live_id)}">${escapeHtml(r.anchor_name)} (${escapeHtml(r.live_id)})${tag} · ${r.session_count}场</option>`;
+        })
+        .join("");
+      if (state.historyRooms.some((r) => r.live_id === prev)) sel.value = prev;
+      renderHistoryRoomsTable();
+      await loadHistoryDetail();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  async function loadHistoryDetail() {
+    const lid = $("historyRoomSelect").value;
+    const days = $("historyDaysSelect").value || "7";
+    if (!lid) { state.historyData = null; renderHistoryDetail(); return; }
+    try {
+      const data = await apiGet(`/api/history/rooms/${encodeURIComponent(lid)}?days=${days}`);
+      state.historyData = data;
+      renderHistoryDetail();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function setHistoryDrawer(open) {
+    state.historyDrawerOpen = Boolean(open);
+    $("historyRoomsCard").classList.toggle("open", state.historyDrawerOpen);
+    $("historyDrawerBody").classList.toggle("hidden", !state.historyDrawerOpen);
+    $("historyDrawerToggle").setAttribute("aria-expanded", String(state.historyDrawerOpen));
+    $("historyDrawerHint").textContent = state.historyDrawerOpen ? "点击收起房间管理" : "点击展开管理房间与删除历史数据";
+  }
+
+  function switchHistorySubtab(tab) {
+    state.historySubtab = tab || "daily";
+    document.querySelectorAll("#historySubtabs .tab-pill").forEach((b) => b.classList.toggle("active", b.dataset.htab === state.historySubtab));
+    $("htabPaneDaily").classList.toggle("hidden", state.historySubtab !== "daily");
+    $("htabPaneSessions").classList.toggle("hidden", state.historySubtab !== "sessions");
+    $("htabPanePk").classList.toggle("hidden", state.historySubtab !== "pk");
+    $("htabPaneEcom").classList.toggle("hidden", state.historySubtab !== "ecom");
+    $("historyPkActions").classList.toggle("hidden", state.historySubtab !== "pk");
+    $("historyEcomActions").classList.toggle("hidden", state.historySubtab !== "ecom");
+  }
+
+  function renderHistoryDetail() {
+    const d = state.historyData;
+    const s = d?.summary || {};
+    $("hkPeakViewers").textContent = formatCompact(s.peak_viewers || 0);
+    $("hkSessions").textContent = `${s.session_count || 0} 场`;
+    $("hkSessionDiamonds").textContent = formatCompact(s.total_session_diamonds || 0);
+    $("hkSessionRmb").textContent = `¥${((s.total_session_diamonds || 0) / 10).toFixed(1)}`;
+    $("hkMaxSoundwave").textContent = formatCompact(s.max_soundwave || 0);
+    $("hkMaxRmb").textContent = `¥${((s.max_soundwave || 0) / 10).toFixed(1)}`;
+    $("hkMaxGifters").textContent = String(s.max_gifters || 0);
+    $("hkTotalChats").textContent = `${formatCompact(s.total_chats || 0)} 条`;
+    $("hkPkCount").textContent = `${s.pk_count || 0} 场`;
+    $("hkPkRecord").textContent = `${s.pk_wins || 0}胜 ${s.pk_losses || 0}负 ${s.pk_draws || 0}平`;
+    $("hkPkWinRate").textContent = `胜率 ${Number(s.pk_win_rate || 0).toFixed(0)}%`;
+    $("hkUptime").textContent = formatShortDur(s.total_uptime_sec || 0);
+    $("hkDaysLabel").textContent = `近 ${s.days || 7} 天`;
+    $("historyChartTitle").textContent = s.anchor_name ? `${s.anchor_name} · 近 ${s.days || 7} 天趋势` : "近一周趋势曲线";
+
+    drawHistoryChart();
+
+    const daily = d?.daily || [];
+    $("historyDailyBody").innerHTML = daily.length
+      ? daily
+          .map(
+            (r) => `
+        <tr>
+          <td class="mono-text">${escapeHtml(r.date)}</td>
+          <td>${r.sessions}</td>
+          <td class="mono-text">${formatCompact(r.peak_viewers)}</td>
+          <td class="mono-text text-accent">${formatCompact(r.max_soundwave)}</td>
+          <td class="mono-text">+${formatCompact(r.session_diamonds)}</td>
+          <td class="mono-text">${r.max_gifters}人</td>
+          <td class="mono-text">${formatCompact(r.chat_count)}</td>
+          <td class="mono-text">${formatShortDur(r.uptime_sec)}</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="8" class="empty-mini">暂无按日数据</td></tr>`;
+
+    const sessions = d?.sessions || [];
+    if ($("htabSessionsCnt")) $("htabSessionsCnt").textContent = String(sessions.length);
+    $("historySessionsBody").innerHTML = sessions.length
+      ? sessions
+          .map(
+            (r) => `
+        <tr>
+          <td class="mono-text">${escapeHtml(r.started_at)}</td>
+          <td class="mono-text">${escapeHtml(r.ended_at)}</td>
+          <td class="mono-text">${formatCompact(r.peak_viewers)}</td>
+          <td class="mono-text text-accent">${formatCompact(r.total_soundwave)}</td>
+          <td class="mono-text">+${formatCompact(r.session_diamonds)}</td>
+          <td class="mono-text">${r.gifter_count}人</td>
+          <td class="mono-text">${formatShortDur(r.uptime_sec)}</td>
+          <td style="text-align:right">
+            <button class="btn btn-outline-danger btn-xs" data-del-hsess="${r.id}">删除</button>
+          </td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="8" class="empty-mini">暂无监控场次</td></tr>`;
+
+    $("historySessionsBody").querySelectorAll("[data-del-hsess]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm("确定删除该场次及其对应时间段快照吗？")) return;
+        try {
+          await apiDelete(`/api/history/sessions/${btn.dataset.delHsess}`);
+          showToast("已删除该场次记录", "success");
+          await loadHistoryRooms();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
+
+    const pkBattles = d?.pk_battles || [];
+    if ($("historyPkCount")) $("historyPkCount").textContent = String(pkBattles.length);
+    if ($("hpkStatTotal")) $("hpkStatTotal").textContent = `${pkBattles.length} 场`;
+    if ($("hpkStatRecord")) $("hpkStatRecord").textContent = `${s.pk_wins || 0}胜 ${s.pk_losses || 0}负 ${s.pk_draws || 0}平 (${Number(s.pk_win_rate || 0).toFixed(1)}%)`;
+    if ($("hpkStatMax")) $("hpkStatMax").textContent = Number(s.pk_max_self_score || 0).toLocaleString("zh-CN");
+    if ($("hpkStatSums")) $("hpkStatSums").textContent = `${formatCompact(s.pk_total_self_score || 0)} / ${formatCompact(s.pk_total_opp_score || 0)}`;
+    if ($("historyPkBody")) {
+      $("historyPkBody").innerHTML = renderPkRowsHtml(pkBattles, "该时间区间内暂无 PK 对阵记录");
+      wirePkDeleteButtons($("historyPkBody"), async () => { await loadHistoryRooms(); });
+    }
+
+    const ecomProds = d?.ecom_products || [];
+    if ($("historyEcomCount")) $("historyEcomCount").textContent = String(ecomProds.length);
+    if ($("hecomStatCount")) $("hecomStatCount").textContent = `${ecomProds.length} 品`;
+    if ($("hecomStatSales")) $("hecomStatSales").textContent = `+${Number(s.ecom_session_sales || 0).toLocaleString("zh-CN")} 件`;
+    if ($("hecomStatGmv")) $("hecomStatGmv").textContent = formatYuan(s.ecom_session_gmv || 0);
+    if ($("hecomStatTotalGmv")) $("hecomStatTotalGmv").textContent = formatYuan(s.ecom_total_gmv || 0);
+    if ($("historyEcomBody")) {
+      $("historyEcomBody").innerHTML = renderEcomProductsRowsHtml(ecomProds, "该时间区间内暂无小黄车卖货记录");
+    }
+  }
+
+  // ---------- My Recordings View ----------
+
+  async function loadRecordings() {
+    try {
+      const data = await apiGet("/api/recordings");
+      state.quota = data.quota;
+      updateQuotaNavBadge();
+      renderRecordings(data.recordings || [], data.quota);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderRecordings(items, quota) {
+    if (quota) {
+      $("recTierPill").textContent = quota.tier_label || "普通会员";
+      $("recTierPill").className = `tier-pill tier-${state.user?.role === "admin" ? "admin" : (quota.tier || "normal")}`;
+      const limitStr = quota.unlimited ? "无限制" : `${quota.limit} 个`;
+      $("recQuotaText").textContent = `已保存 ${quota.used} / ${limitStr} 录制视频`;
+      $("recStorageText").textContent = `· 占用 ${(quota.total_bytes / (1024 * 1024)).toFixed(2)} MB`;
+      $("recQuotaDesc").textContent = quota.allowed
+        ? (quota.unlimited ? "当前会员等级不限制录制视频保存数量。" : `还可再保存 ${Math.max(0, quota.limit - quota.used)} 个视频；达到上限后删除旧视频即可继续录制。`)
+        : quota.error;
+      const pct = quota.unlimited ? 0 : Math.min(100, Math.round((quota.used / Math.max(1, quota.limit)) * 100));
+      $("recQuotaBar").style.width = `${pct}%`;
+      $("recQuotaBar").classList.toggle("full", !quota.allowed);
+    }
+
+    const tbody = $("recordingsTableBody");
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂无录制视频，可在「实时监控」点击录制或开启定时自动录制</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = items
+      .map((r) => {
+        const isRec = r.status === "recording";
+        const stBadge = isRec
+          ? `<span class="badge badge-danger">● 录制中</span>`
+          : `<span class="badge badge-success">已完成</span>`;
+        const playBtn =
+          !isRec && r.format === "mp4"
+            ? `<button class="btn btn-secondary btn-xs" data-play="${r.id}" data-title="${escapeHtml(r.anchor_name)}" data-file="${escapeHtml(r.filename)}">播放</button>`
+            : "";
+        return `
+        <tr>
+          <td><strong>${escapeHtml(r.anchor_name)}</strong><div class="sub-text mono-text">${escapeHtml(r.live_id)}</div></td>
+          <td class="mono-text" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.filename)}">${escapeHtml(r.filename)}</td>
+          <td><span class="badge badge-neutral">${escapeHtml((r.format || "mp4").toUpperCase())}</span> <span class="sub-text">${escapeHtml(r.quality || "")}</span></td>
+          <td class="mono-text">${formatDuration(r.duration_sec)}</td>
+          <td class="mono-text">${r.size_mb.toFixed(2)} MB</td>
+          <td>${stBadge}</td>
+          <td class="mono-text">${escapeHtml(r.started_at)}</td>
+          <td style="text-align:right;white-space:nowrap">
+            ${playBtn}
+            <a class="btn btn-secondary btn-xs" href="/api/recordings/${r.id}/download" download>下载</a>
+            <button class="btn btn-outline-danger btn-xs" data-del-rec="${r.id}" ${isRec ? "disabled title='请先停止录制'" : ""}>删除</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll("[data-play]").forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.dataset.play;
+        $("playerModalTitle").textContent = btn.dataset.title || "视频预览";
+        $("playerModalMeta").textContent = btn.dataset.file || "";
+        const v = $("videoPlayerEl");
+        v.src = `/api/recordings/${id}/stream`;
+        $("videoPlayerModal").classList.remove("hidden");
+        v.play().catch(() => {});
+      };
+    });
+
+    tbody.querySelectorAll("[data-del-rec]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm("确定永久删除该录制视频并释放配额吗？")) return;
+        try {
+          await apiDelete(`/api/recordings/${btn.dataset.delRec}`);
+          showToast("已删除录制视频，配额已释放", "success");
+          await loadRecordings();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
+  }
+
+  // ---------- Admin Dashboard ----------
+
+  async function loadAdminAll() {
+    if (state.user?.role !== "admin") return;
+    try {
+      const [ov, us, inv] = await Promise.all([
+        apiGet("/api/admin/overview"),
+        apiGet("/api/admin/users"),
+        apiGet("/api/admin/invites"),
+      ]);
+      const s = ov.stats || {};
+      $("admUsers").textContent = `${s.total_users || 0} / ${s.active_users || 0}`;
+      $("admMonitors").textContent = String(s.active_monitors || 0);
+      $("admRecActive").textContent = String(s.active_recordings || 0);
+      $("admStorage").textContent = `${Number(s.total_storage_mb || 0).toFixed(1)} MB`;
+      $("admInvites").textContent = String(s.available_invites || 0);
+
+      state.adminUsers = us.users || [];
+      state.adminInvites = inv.invites || [];
+      renderAdminUsers();
+      renderAdminInvites();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderAdminUsers() {
+    const kw = ($("adminUserSearch").value || "").trim().toLowerCase();
+    const list = state.adminUsers.filter((u) => !kw || u.username.toLowerCase().includes(kw));
+    const tbody = $("adminUsersBody");
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="9" class="empty-mini">暂无匹配用户</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map((u) => {
+        const isSelf = u.id === state.user?.id;
+        return `
+        <tr>
+          <td class="mono-text">#${u.id}</td>
+          <td><strong>${escapeHtml(u.username)}</strong></td>
+          <td><span class="badge ${u.role === "admin" ? "badge-warm" : "badge-neutral"}">${u.role === "admin" ? "管理员" : "用户"}</span></td>
+          <td>
+            <select class="input-sm" data-user-tier="${u.id}" ${u.role === "admin" ? "disabled" : ""}>
+              <option value="normal" ${u.tier === "normal" ? "selected" : ""}>普通会员 (1录制)</option>
+              <option value="pro" ${u.tier === "pro" ? "selected" : ""}>专业会员 (10录制)</option>
+              <option value="vip" ${u.tier === "vip" ? "selected" : ""}>尊享会员 (无限)</option>
+            </select>
+          </td>
+          <td><span class="badge ${u.is_active ? "badge-success" : "badge-danger"}">${u.is_active ? "正常" : "已禁用"}</span></td>
+          <td class="mono-text">${u.saved_rooms_count} / ${u.running_monitors}</td>
+          <td class="mono-text">${u.recording_count}个 (${u.storage_mb}MB)</td>
+          <td class="mono-text">${escapeHtml(u.last_login_at)}</td>
+          <td style="text-align:right;white-space:nowrap">
+            ${u.role !== "admin" ? `<button class="btn btn-primary btn-xs" data-save-tier="${u.id}">保存等级</button>` : ""}
+            ${!isSelf ? `<button class="btn btn-secondary btn-xs" data-toggle-user="${u.id}" data-active="${u.is_active ? "1" : "0"}">${u.is_active ? "禁用" : "启用"}</button>` : ""}
+            <button class="btn btn-secondary btn-xs" data-reset-pwd="${u.id}" data-uname="${escapeHtml(u.username)}">改密</button>
+            ${!isSelf ? `<button class="btn btn-outline-danger btn-xs" data-del-user="${u.id}" data-uname="${escapeHtml(u.username)}">删除</button>` : ""}
+          </td>
+        </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll("[data-save-tier]").forEach((btn) => {
+      btn.onclick = async () => {
+        const uid = btn.dataset.saveTier;
+        const tier = tbody.querySelector(`[data-user-tier="${uid}"]`).value;
+        try {
+          await apiPost(`/api/admin/users/${uid}/update`, { tier });
+          showToast("会员等级已更新", "success");
+          await loadAdminAll();
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+
+    tbody.querySelectorAll("[data-toggle-user]").forEach((btn) => {
+      btn.onclick = async () => {
+        const uid = btn.dataset.toggleUser;
+        const nextActive = btn.dataset.active !== "1";
+        try {
+          await apiPost(`/api/admin/users/${uid}/update`, { is_active: nextActive });
+          showToast(nextActive ? "账号已启用" : "账号已禁用并停止其后台任务", "success");
+          await loadAdminAll();
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+
+    tbody.querySelectorAll("[data-reset-pwd]").forEach((btn) => {
+      btn.onclick = async () => {
+        const np = prompt(`请输入用户「${btn.dataset.uname}」的新密码（至少6位）：`);
+        if (!np) return;
+        try {
+          await apiPost(`/api/admin/users/${btn.dataset.resetPwd}/reset_password`, { new_password: np });
+          showToast("密码已重置", "success");
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+
+    tbody.querySelectorAll("[data-del-user]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm(`确定永久删除用户「${btn.dataset.uname}」及其全部监控配置、历史数据和录制视频吗？`)) return;
+        try {
+          await apiDelete(`/api/admin/users/${btn.dataset.delUser}`);
+          showToast("用户已删除", "success");
+          await loadAdminAll();
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
+  function renderAdminInvites() {
+    const tbody = $("adminInvitesBody");
+    if (!state.adminInvites.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-mini">暂无邀请码，点击上方按钮生成</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = state.adminInvites
+      .map((inv) => {
+        const exhausted = inv.max_uses > 0 && inv.used_count >= inv.max_uses;
+        const usable = inv.is_active && !inv.expired && !exhausted;
+        const stBadge = usable
+          ? `<span class="badge badge-success">可用</span>`
+          : inv.expired
+            ? `<span class="badge badge-neutral">已过期</span>`
+            : exhausted
+              ? `<span class="badge badge-neutral">已用完</span>`
+              : `<span class="badge badge-danger">已停用</span>`;
+        return `
+        <tr>
+          <td><span class="code-chip">${escapeHtml(inv.code)}</span></td>
+          <td><span class="tier-pill tier-${escapeHtml(inv.grant_tier)}">${escapeHtml(inv.grant_tier_label)}</span></td>
+          <td class="mono-text">${inv.used_count} / ${inv.max_uses}</td>
+          <td>${escapeHtml(inv.note || "-")}</td>
+          <td class="mono-text">${escapeHtml(inv.expires_at)}</td>
+          <td>${stBadge}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn btn-secondary btn-xs" data-copy-code="${escapeHtml(inv.code)}">复制</button>
+            <button class="btn btn-secondary btn-xs" data-toggle-inv="${inv.id}" data-active="${inv.is_active ? "1" : "0"}">${inv.is_active ? "停用" : "启用"}</button>
+            <button class="btn btn-outline-danger btn-xs" data-del-inv="${inv.id}">删除</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll("[data-copy-code]").forEach((btn) => {
+      btn.onclick = () => {
+        navigator.clipboard?.writeText(btn.dataset.copyCode).then(() => showToast(`已复制邀请码 ${btn.dataset.copyCode}`, "success"));
+      };
+    });
+    tbody.querySelectorAll("[data-toggle-inv]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiPost(`/api/admin/invites/${btn.dataset.toggleInv}/toggle`, { is_active: btn.dataset.active !== "1" });
+          await loadAdminAll();
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+    tbody.querySelectorAll("[data-del-inv]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiDelete(`/api/admin/invites/${btn.dataset.delInv}`);
+          await loadAdminAll();
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
+  // ---------- Ranklist Detail Modal ----------
+
+  async function loadFullRanklist(refresh = false) {
+    if (!state.activeRoomId) return;
+    try {
+      const data = await apiGet(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/ranklist?refresh=${refresh ? "1" : "0"}`);
+      state.ranklistData = data.ranklist;
+      renderRankModalTable();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderRankModalTable() {
+    const rk = state.ranklistData || {};
+    $("rmRankSum").textContent = `${Number(rk.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} / +${Number(rk.session_diamonds || 0).toLocaleString("zh-CN")}`;
+    $("rmInferredTotal").textContent = `${Number(rk.inferred_total_soundwave || 0).toLocaleString("zh-CN")} (${rk.inferred_rmb_str || "¥0.0"})`;
+    $("rmMeta").textContent = `送礼 ${rk.gifter_count || 0} 人 (实时 ${rk.session_gifter_count || 0}) · ${rk.updated_at || "--:--:--"}`;
+    $("rankModalSource").textContent = `数据来源：${rk.source_label || "直播间在线贡献榜"}（已排除 0 音浪观众；1 贡献值 = 1 音浪，10 音浪 = ¥1）`;
+    $("rankUnlockCookieBtn").classList.toggle("hidden", !rk.score_hidden);
+
+    const kw = (state.rankSearch || "").trim().toLowerCase();
+    const items = (rk.items || []).filter(
+      (it) => !kw || String(it.nickname || "").toLowerCase().includes(kw) || String(it.display_id || "").toLowerCase().includes(kw)
+    );
+    const tbody = $("rankTableBody");
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">暂无匹配贡献榜用户</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = items
+      .map((it) => {
+        const sc = Number(it.score || 0);
+        const pct = Number(it.share_pct || 0);
+        return `
+        <tr>
+          <td><span class="gifter-rank r${it.display_rank <= 3 ? it.display_rank : ""}">${it.display_rank}</span></td>
+          <td><strong>${escapeHtml(it.nickname)}</strong>${it.display_id ? `<div class="sub-text mono-text">抖音号: ${escapeHtml(it.display_id)}</div>` : ""}</td>
+          <td>${it.pay_level > 0 ? `<span class="u-badge u-pay">Lv.${it.pay_level}</span>` : "-"}</td>
+          <td class="mono-text text-accent" style="text-align:right">${sc > 0 ? sc.toLocaleString("zh-CN") : rk.score_hidden ? "隐藏" : "0"}</td>
+          <td class="mono-text">${sc > 0 ? pct.toFixed(1) + "%" : "-"}</td>
+          <td class="mono-text" style="text-align:right">${sc > 0 ? "¥" + (sc / 10).toFixed(1) : "-"}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  // ---------- Modals & Actions Wiring ----------
+
+  function openRoomTaskModal(editExisting = false) {
+    state.editingRoomId = editExisting && state.active ? state.active.live_id : "";
+    const t = editExisting && state.active ? state.active.task || {} : {};
+    $("roomTaskModalTitle").textContent = state.editingRoomId ? `编辑房间 ${state.editingRoomId} 监控与定时规则` : "添加直播间定时监控与录制任务";
+    $("taskRoomInput").value = state.editingRoomId || $("roomInput").value.trim();
+    $("taskRoomInput").disabled = Boolean(state.editingRoomId);
+    $("taskAliasInput").value = t.alias || "";
+    $("taskSchedEnabled").checked = Boolean(t.schedule_enabled);
+    $("taskSchedStart").value = t.schedule_start || "20:00";
+    $("taskSchedEnd").value = t.schedule_end || "";
+    $("taskSchedDaily").checked = t.schedule_daily !== false;
+    $("taskOfflineMin").value = t.offline_stop_minutes ?? 30;
+    $("taskAutoRecord").checked = Boolean(t.auto_record);
+    $("taskRecQuality").value = t.record_quality || state.config.recorder?.quality || "FULL_HD1";
+    $("taskRecFormat").value = t.record_format || state.config.recorder?.format || "mp4";
     $("roomTaskModal").classList.remove("hidden");
   }
 
-  async function openRecorderModal() {
-    const rec = state.config.recorder || {};
-    $("recFfmpegInput").value = rec.ffmpeg_path || "";
-    $("recSaveDirInput").value = rec.save_dir || "";
-    $("recDefaultQuality").value = rec.quality || "FULL_HD1";
-    $("recDefaultFormat").value = rec.format || "mp4";
-    $("recorderModal").classList.remove("hidden");
-    await checkFfmpegUI();
-  }
-
   async function checkFfmpegUI() {
-    const box = $("ffmpegDiagBox");
-    box.className = "cookie-diag";
-    box.textContent = "正在检测 FFmpeg 可用性...";
     try {
-      const p = encodeURIComponent($("recFfmpegInput").value.trim());
-      const res = await fetch(`/api/ffmpeg/check?path=${p}`);
-      const d = await res.json();
-      const ff = d.ffmpeg || {};
-      box.classList.add(ff.available ? "ok" : "warn");
-      box.innerHTML = ff.available
-        ? `<div><strong>FFmpeg 已就绪：</strong>${escapeHtml(ff.path)}</div><div>${escapeHtml(ff.version || "")}</div>`
-        : `<div><strong>未检测到 FFmpeg：</strong>${escapeHtml(ff.error || "请指定 ffmpeg.exe 路径")}</div>`;
-      $("ffmpegLed").classList.toggle("ready", Boolean(ff.available));
+      const res = await apiGet("/api/ffmpeg/check");
+      const ff = res.ffmpeg || {};
+      $("ffmpegDiagBox").textContent = ff.available
+        ? `✅ 服务端 FFmpeg 可用：${ff.path} (${ff.version})`
+        : `⚠ ${ff.error || "未检测到 FFmpeg"}`;
     } catch (err) {
-      box.classList.add("warn");
-      box.textContent = `检测异常：${err.message}`;
+      $("ffmpegDiagBox").textContent = err.message;
     }
   }
 
-  // ---------- UI Event Bindings ----------
+  function wireEvents() {
+    // Auth tabs & forms
+    document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        const mode = btn.dataset.authTab;
+        $("tabLogin").classList.toggle("active", mode === "login");
+        $("tabRegister").classList.toggle("active", mode === "register");
+        $("loginForm").classList.toggle("hidden", mode !== "login");
+        $("registerForm").classList.toggle("hidden", mode !== "register");
+        $("loginError").classList.add("hidden");
+        $("registerError").classList.add("hidden");
+      };
+    });
 
-  function bindUI() {
-    // Quick Add Room & Start Immediately
-    $("quickAddBtn").addEventListener("click", async () => {
-      const room = $("roomInput").value.trim();
-      if (!room) {
-        showToast("请先输入直播间号或链接（支持右键粘贴）", "error");
-        $("roomInput").focus();
+    $("loginForm").onsubmit = async (e) => {
+      e.preventDefault();
+      $("loginError").classList.add("hidden");
+      try {
+        const res = await apiPost("/api/auth/login", {
+          username: $("loginUsername").value.trim(),
+          password: $("loginPassword").value,
+        });
+        enterAppShell(res.user, res.quota);
+        showToast(`欢迎回来，${res.user.username}`, "success");
+      } catch (err) {
+        $("loginError").textContent = err.message;
+        $("loginError").classList.remove("hidden");
+      }
+    };
+
+    $("registerForm").onsubmit = async (e) => {
+      e.preventDefault();
+      $("registerError").classList.add("hidden");
+      const p1 = $("regPassword").value;
+      const p2 = $("regPassword2").value;
+      if (p1 !== p2) {
+        $("registerError").textContent = "两次输入的密码不一致";
+        $("registerError").classList.remove("hidden");
         return;
       }
       try {
-        $("quickAddBtn").disabled = true;
-        const res = await apiPost("/api/rooms/add", {
-          room,
-          auto_start: true,
-          offline_stop_minutes: 30,
+        const res = await apiPost("/api/auth/register", {
+          invite_code: $("regInviteCode").value.trim(),
+          username: $("regUsername").value.trim(),
+          password: p1,
         });
-        state.rooms = res.rooms || [];
-        $("roomInput").value = "";
-        selectRoom(res.room.live_id);
-        showToast(`已添加并开始监控直播间 ${res.room.live_id}`, "success");
+        enterAppShell(res.user, res.quota);
+        showToast(`注册成功！当前等级：${res.user.tier_label}`, "success");
       } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        $("quickAddBtn").disabled = false;
+        $("registerError").textContent = err.message;
+        $("registerError").classList.remove("hidden");
       }
-    });
+    };
 
-    $("roomInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") $("quickAddBtn").click();
+    // Sidebar navigation
+    document.querySelectorAll(".cl-nav-item[data-view]").forEach((btn) => {
+      btn.onclick = () => switchView(btn.dataset.view);
     });
+    $("backToMonitorBtn").onclick = () => switchView("monitor");
+    $("openSidebarBtn").onclick = () => { $("clSidebar").classList.add("open"); $("sidebarBackdrop").classList.remove("hidden"); };
+    $("closeSidebarBtn").onclick = closeMobileSidebar;
+    $("sidebarBackdrop").onclick = closeMobileSidebar;
 
-    $("recentToggleBtn").addEventListener("click", (e) => {
+    // Logout & Theme
+    $("logoutBtn").onclick = async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      enterAuthScreen();
+      showToast("已退出登录");
+    };
+    $("themeBtn").onclick = async () => {
+      const next = state.config.theme === "dark" ? "light" : "dark";
+      try {
+        const res = await apiPost("/api/config", { theme: next });
+        state.config = res.config;
+        applyConfigUI();
+        drawLiveChart();
+        if (state.activeView === "history") drawHistoryChart();
+      } catch (_) {}
+    };
+
+    // Recent dropdown & quick add
+    $("recentToggleBtn").onclick = (e) => {
       e.stopPropagation();
       $("recentDropdown").classList.toggle("hidden");
-    });
+    };
     document.addEventListener("click", (e) => {
-      if (!e.target.closest(".room-input-wrap")) $("recentDropdown").classList.add("hidden");
+      if (!e.target.closest(".input-with-drop")) $("recentDropdown").classList.add("hidden");
     });
 
-    // Multi-Room Overview Toggle
-    $("overviewToggleBtn").addEventListener("click", () => {
-      state.overviewMode = !state.overviewMode;
-      $("overviewToggleBtn").classList.toggle("active", state.overviewMode);
-      $("overviewPanel").classList.toggle("hidden", !state.overviewMode);
-      $("detailStage").classList.toggle("hidden", state.overviewMode);
-      renderRoomTabs();
-      if (state.overviewMode) renderOverviewGrid();
-    });
-    $("closeOverviewBtn").addEventListener("click", () => {
-      state.overviewMode = false;
-      $("overviewToggleBtn").classList.remove("active");
-      $("overviewPanel").classList.add("hidden");
-      $("detailStage").classList.remove("hidden");
-      renderRoomTabs();
-    });
-
-    // Active Room Actions (Start/Stop, Record/Stop Record, Edit Schedule/Rules)
-    $("roomStartStopBtn").addEventListener("click", async () => {
-      if (!state.active) return;
-      const rid = state.active.live_id;
+    const quickAdd = async () => {
+      const raw = $("roomInput").value.trim();
+      if (!raw) { showToast("请先输入抖音直播间号或链接", "error"); return; }
       try {
-        if (state.active.running) {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(rid)}/stop`, { disarm_schedule: false });
-          state.active = res.room;
-          state.rooms = res.rooms || state.rooms;
-          showToast(`已停止监控 ${rid}`);
-        } else {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(rid)}/start`);
-          state.active = res.room;
-          state.rooms = res.rooms || state.rooms;
-          showToast(`已启动监控 ${rid}`, "success");
-        }
-        renderRoomTabs();
-        renderActiveRoom();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
+        const res = await apiPost("/api/rooms/add", { room: raw, auto_start: true });
+        $("roomInput").value = "";
+        state.rooms = res.rooms || [];
+        selectRoom(res.room.live_id);
+        showToast(`已添加并启动监控：${res.room.live_id}`, "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    $("quickAddBtn").onclick = quickAdd;
+    $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") quickAdd(); });
+    $("scheduleAddBtn").onclick = () => openRoomTaskModal(false);
+    $("roomEditTaskBtn").onclick = () => openRoomTaskModal(true);
 
-    $("roomRecordBtn").addEventListener("click", async () => {
-      if (!state.active) return;
-      const rid = state.active.live_id;
-      const isRec = Boolean(state.active.recording?.recording);
+    // Active room controls
+    $("roomStartStopBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      const running = Boolean(state.active?.running);
+      try {
+        if (running) {
+          await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/stop`, { disarm_schedule: false });
+          showToast("已停止当前监控");
+        } else {
+          await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/start`);
+          showToast("已启动直播间监控", "success");
+        }
+      } catch (err) { showToast(err.message, "error"); }
+    };
+
+    $("roomRecordBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      const isRec = Boolean(state.active?.recording?.recording);
       try {
         if (isRec) {
-          await apiPost(`/api/rooms/${encodeURIComponent(rid)}/record/stop`);
-          showToast("FFmpeg 录制已停止并保存", "success");
+          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/stop`);
+          if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
+          showToast("已停止并保存录制视频", "success");
         } else {
-          await apiPost(`/api/rooms/${encodeURIComponent(rid)}/record/start`, {});
-          showToast("FFmpeg 已开始无损录制当前直播", "success");
+          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/start`);
+          if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
+          showToast("已开始 FFmpeg 无损录制", "success");
         }
       } catch (err) {
         showToast(err.message, "error");
       }
-    });
+    };
 
-    $("roomEditTaskBtn").addEventListener("click", () => {
-      if (state.active) openRoomTaskModal(state.active);
-    });
-
-    // Schedule / Add Room Task Modal
-    $("scheduleAddBtn").addEventListener("click", () => openRoomTaskModal(null));
-    const closeTaskModal = () => $("roomTaskModal").classList.add("hidden");
-    $("closeRoomTaskModalBtn").addEventListener("click", closeTaskModal);
-    $("cancelRoomTaskBtn").addEventListener("click", closeTaskModal);
-    $("roomTaskModal").addEventListener("click", (e) => {
-      if (e.target === $("roomTaskModal")) closeTaskModal();
-    });
-    $("taskSchedEnabled").addEventListener("change", () => {
-      $("taskSchedFields").style.opacity = $("taskSchedEnabled").checked ? "1" : "0.5";
-    });
-    $("saveRoomTaskBtn").addEventListener("click", async () => {
+    // Room Task Modal
+    const closeTask = () => $("roomTaskModal").classList.add("hidden");
+    $("closeRoomTaskModalBtn").onclick = closeTask;
+    $("cancelRoomTaskBtn").onclick = closeTask;
+    $("saveRoomTaskBtn").onclick = async () => {
       const payload = {
-        room: $("taskRoomInput").value.trim(),
         alias: $("taskAliasInput").value.trim(),
         schedule_enabled: $("taskSchedEnabled").checked,
         schedule_start: $("taskSchedStart").value || "20:00",
         schedule_end: $("taskSchedEnd").value || "",
         schedule_daily: $("taskSchedDaily").checked,
-        offline_stop_minutes: Math.max(0, parseInt($("taskOfflineMin").value || "30", 10) || 0),
+        offline_stop_minutes: Number($("taskOfflineMin").value || 30),
         auto_record: $("taskAutoRecord").checked,
         record_quality: $("taskRecQuality").value,
         record_format: $("taskRecFormat").value,
       };
-      if (!state.editingRoomId && !payload.room) {
-        showToast("请输入直播间号或链接", "error");
-        return;
-      }
       try {
         if (state.editingRoomId) {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.editingRoomId)}/update`, payload);
-          state.active = res.room;
-          state.rooms = res.rooms || state.rooms;
-          renderRoomTabs();
-          renderActiveRoom();
-          showToast("房间监控与定时规则已更新", "success");
+          await apiPost(`/api/rooms/${encodeURIComponent(state.editingRoomId)}/update`, payload);
+          showToast("定时与录制规则已更新（后台自动运行）", "success");
         } else {
-          const res = await apiPost("/api/rooms/add", { ...payload, auto_start: !payload.schedule_enabled });
-          state.rooms = res.rooms || [];
-          $("roomInput").value = "";
+          const raw = $("taskRoomInput").value.trim();
+          if (!raw) { showToast("请输入直播间号或链接", "error"); return; }
+          const res = await apiPost("/api/rooms/add", { room: raw, auto_start: !payload.schedule_enabled, ...payload });
           selectRoom(res.room.live_id);
-          showToast(
-            payload.schedule_enabled
-              ? `已添加定时监控任务（${payload.schedule_start} 启动）`
-              : `已添加并启动监控 ${res.room.live_id}`,
-            "success"
-          );
+          showToast(payload.schedule_enabled ? "已创建定时监控任务（关闭网页照常运行）" : "已添加并启动监控", "success");
         }
-        closeTaskModal();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
+        closeTask();
+      } catch (err) { showToast(err.message, "error"); }
+    };
 
-    // FFmpeg Recorder Settings Modal
-    $("recorderCfgBtn").addEventListener("click", openRecorderModal);
-    const closeRecModal = () => $("recorderModal").classList.add("hidden");
-    $("closeRecorderModalBtn").addEventListener("click", closeRecModal);
-    $("recorderModal").addEventListener("click", (e) => {
-      if (e.target === $("recorderModal")) closeRecModal();
-    });
-    $("recheckFfmpegBtn").addEventListener("click", checkFfmpegUI);
-    $("openRecDirBtn").addEventListener("click", async () => {
-      try {
-        await apiPost("/api/recorder/open_dir");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-    $("pickFfmpegBtn").addEventListener("click", async () => {
-      if (window.pywebview?.api?.pick_ffmpeg_exe) {
-        const res = await window.pywebview.api.pick_ffmpeg_exe();
-        if (res?.ok) {
-          $("recFfmpegInput").value = res.path;
-          if (res.config) state.config = res.config;
-          await checkFfmpegUI();
-        }
-      } else {
-        showToast("文件选择弹窗仅在桌面端生效，可直接输入路径");
-      }
-    });
-    $("pickRecDirBtn").addEventListener("click", async () => {
-      if (window.pywebview?.api?.pick_recordings_folder) {
-        const res = await window.pywebview.api.pick_recordings_folder();
-        if (res?.ok) {
-          $("recSaveDirInput").value = res.path;
-          if (res.config) state.config = res.config;
-        }
-      } else {
-        showToast("目录选择弹窗仅在桌面端生效，可直接输入目录路径");
-      }
-    });
-    $("saveRecorderBtn").addEventListener("click", async () => {
-      try {
-        const res = await apiPost("/api/config", {
-          recorder: {
-            ffmpeg_path: $("recFfmpegInput").value.trim(),
-            save_dir: $("recSaveDirInput").value.trim(),
-            quality: $("recDefaultQuality").value,
-            format: $("recDefaultFormat").value,
-          },
-        });
-        state.config = res.config;
-        applyConfigUI();
-        closeRecModal();
-        showToast("FFmpeg 录制设置已保存", "success");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    // Independent Feature Switches
-    document.querySelectorAll("input[data-switch]").forEach((input) => {
-      input.addEventListener("change", async () => {
-        const key = input.dataset.switch;
-        const val = input.checked;
-        state.config.switches[key] = val;
-        applyConfigUI();
-        rebuildFeeds();
-        try {
-          await apiPost("/api/switches", { switches: { [key]: val } });
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      });
-    });
-
-    $("enableAllBtn").addEventListener("click", async () => {
-      const next = { chat: true, gift: true, like: true, member: true, fansclub: true, stats: true, social: true };
-      Object.assign(state.config.switches, next);
-      applyConfigUI();
-      rebuildFeeds();
-      await apiPost("/api/switches", { switches: next });
-      showToast("已开启全部监听开关", "success");
-    });
-
-    $("focusCoreBtn").addEventListener("click", async () => {
-      const next = { chat: true, gift: true, like: false, member: false, fansclub: true, stats: true, social: false };
-      Object.assign(state.config.switches, next);
-      applyConfigUI();
-      rebuildFeeds();
-      await apiPost("/api/switches", { switches: next });
-      showToast("已切换专注模式（弹幕 + 礼物 + 粉丝团 + 人数统计）");
-    });
-
-    document.querySelectorAll("input[data-option]").forEach((input) => {
-      input.addEventListener("change", async () => {
-        const key = input.dataset.option;
-        const val = input.checked;
-        state.config.options[key] = val;
-        applyConfigUI();
-        try {
-          await apiPost("/api/switches", { options: { [key]: val } });
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      });
-    });
-
-    // Filter tabs & search
-    $("filterTabs").querySelectorAll(".tab-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $("filterTabs").querySelectorAll(".tab-pill").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
+    // Live feed controls & Gift Focus sub-tabs
+    document.querySelectorAll("#filterTabs .tab-pill").forEach((btn) => {
+      btn.onclick = () => {
         state.activeTab = btn.dataset.tab;
+        document.querySelectorAll("#filterTabs .tab-pill").forEach((b) => b.classList.toggle("active", b === btn));
         rebuildFeeds();
-      });
+      };
+    });
+    document.querySelectorAll("#giftSubtabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.giftSubFilter = btn.dataset.giftSub || "all";
+        document.querySelectorAll("#giftSubtabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        rebuildFeeds();
+      };
     });
 
-    $("searchInput").addEventListener("input", (e) => {
-      state.searchKeyword = e.target.value;
-      rebuildFeeds();
-    });
+    // Collapsible Sidebar Switches & Live Trend Chart
+    $("toggleSidebarSwitchesBtn").onclick = () => {
+      state.sidebarSwitchesCollapsed = !state.sidebarSwitchesCollapsed;
+      $("sidebarSwitchesBody").classList.toggle("hidden", state.sidebarSwitchesCollapsed);
+      $("toggleSidebarSwitchesBtn").classList.toggle("collapsed", state.sidebarSwitchesCollapsed);
+    };
+    $("toggleTrendBtn").onclick = () => {
+      state.trendCollapsed = !state.trendCollapsed;
+      $("chartWell").classList.toggle("hidden", state.trendCollapsed);
+      $("toggleTrendBtn").textContent = state.trendCollapsed ? "展开 ▾" : "收起 ▴";
+      if (!state.trendCollapsed) drawLiveChart();
+    };
 
-    function setPaused(flag) {
-      state.paused = Boolean(flag);
-      $("pauseBtn").classList.toggle("active", state.paused);
+    // PK Dashboard controls
+    const togglePkTable = () => {
+      state.pkHistoryOpen = !state.pkHistoryOpen;
+      renderPkDashboard(state.active?.pk || null);
+    };
+    $("togglePkHistoryBtn").onclick = togglePkTable;
+    $("pkIdleStrip").onclick = togglePkTable;
+    $("resolvePkNamesBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      try {
+        showToast("正在联网补全 PK 对手真实抖音昵称...");
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/pk_resolve_names`);
+        if (res.pk && state.active) { state.active.pk = res.pk; renderPkDashboard(res.pk); }
+        showToast(res.resolved > 0 ? `已成功补全 ${res.resolved} 场 PK 对手真实昵称` : "所有 PK 对手昵称均已是最新", "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    $("exportPkBtn").onclick = () => {
+      if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
+      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_pk.csv`, "_blank");
+    };
+    $("clearPkBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      if (!confirm("确定清空当前直播间已记录的历史 PK 战绩吗？（正在进行中的 PK 不会受影响）")) return;
+      try {
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/pk_clear`);
+        if (state.active) state.active.pk = res.pk;
+        renderPkDashboard(res.pk);
+        showToast("已清空该房间的历史 PK 记录", "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    $("historyExportPkBtn").onclick = () => {
+      const lid = $("historyRoomSelect").value;
+      if (lid) window.open(`/api/rooms/${encodeURIComponent(lid)}/export_pk.csv`, "_blank");
+    };
+    $("historyResolvePkBtn").onclick = async () => {
+      const lid = $("historyRoomSelect").value;
+      if (!lid) return;
+      try {
+        showToast("正在联网补全该房间 PK 对手真实抖音昵称...");
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(lid)}/pk_resolve_names`);
+        showToast(res.resolved > 0 ? `已成功补全 ${res.resolved} 场对手真实昵称` : "所有 PK 对手昵称均已完整", "success");
+        await loadHistoryDetail();
+      } catch (err) { showToast(err.message, "error"); }
+    };
+
+    // E-Commerce (小黄车) Dashboard controls
+    $("toggleEcomListBtn").onclick = () => {
+      state.ecomListOpen = !state.ecomListOpen;
+      renderEcomDashboard(state.active?.ecom || null);
+    };
+    $("refreshEcomBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      try {
+        showToast("正在同步直播间小黄车商品与实时销量...");
+        const res = await apiGet(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/ecom?refresh=1`);
+        if (state.active && res.ecom) { state.active.ecom = res.ecom; renderEcomDashboard(res.ecom); }
+        showToast(`小黄车同步完成（共 ${res.ecom?.cart_total || 0} 件商品）`, "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    $("exportEcomBtn").onclick = () => {
+      if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
+      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ecom.csv`, "_blank");
+    };
+    $("clearEcomBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      if (!confirm("确定清空当前房间已记录的小黄车商品卖货记录吗？")) return;
+      try {
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/ecom_clear`);
+        if (state.active) state.active.ecom = res.ecom;
+        renderEcomDashboard(res.ecom);
+        showToast("已清空该房间小黄车记录", "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    $("historyExportEcomBtn").onclick = () => {
+      const lid = $("historyRoomSelect").value;
+      if (lid) window.open(`/api/rooms/${encodeURIComponent(lid)}/export_ecom.csv`, "_blank");
+    };
+    document.querySelectorAll("#ecomFilterTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.ecomFilter = btn.dataset.efilter || "all";
+        document.querySelectorAll("#ecomFilterTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        renderEcomDashboard(state.active?.ecom || null);
+      };
+    });
+    $("ecomSearchInput").oninput = () => {
+      state.ecomSearch = $("ecomSearchInput").value;
+      renderEcomDashboard(state.active?.ecom || null);
+    };
+    $("searchInput").oninput = () => { state.searchKeyword = $("searchInput").value; rebuildFeeds(); };
+    $("pauseBtn").onclick = () => {
+      state.paused = !state.paused;
       $("pauseBtn").textContent = state.paused ? "恢复滚动" : "暂停滚动";
       if (!state.paused) {
         state.unreadWhilePaused = 0;
         $("jumpBottomBtn").classList.add("hidden");
-        const feed = $("mainFeed");
-        feed.scrollTop = feed.scrollHeight;
+        $("mainFeed").scrollTop = $("mainFeed").scrollHeight;
       }
-    }
-    $("pauseBtn").addEventListener("click", () => setPaused(!state.paused));
-    $("jumpBottomBtn").addEventListener("click", () => setPaused(false));
-    $("mainFeed").addEventListener("scroll", () => {
-      const el = $("mainFeed");
-      const distBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distBottom > 48 && !state.paused) setPaused(true);
-      else if (distBottom <= 16 && state.paused) setPaused(false);
-    });
-
-    $("clearBtn").addEventListener("click", async () => {
-      state.events = [];
-      state.unreadWhilePaused = 0;
-      $("jumpBottomBtn").classList.add("hidden");
-      rebuildFeeds();
-      if (state.activeRoomId) {
-        try {
-          await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/clear`);
-        } catch (_) {}
-      }
-      showToast("已清空当前房间信息流");
-    });
-
-    $("exportBtn").addEventListener("click", async () => {
-      if (!state.activeRoomId) {
-        showToast("请先选择一个直播间", "error");
-        return;
-      }
-      if (window.pywebview?.api?.save_csv_dialog) {
-        const res = await window.pywebview.api.save_csv_dialog(state.activeRoomId);
-        if (res?.ok) showToast(`已导出 ${res.count} 条记录至 ${res.path}`, "success");
-        else if (!res?.cancelled) showToast(res?.error || "导出失败", "error");
-      } else {
-        window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export.csv`, "_blank");
-      }
-    });
-
-    // Zero-deadlock Win32 Async Window Pin (uses HTTP REST, NEVER blocks WebView2 UI thread!)
-    $("pinBtn").addEventListener("click", async () => {
-      const next = !state.pinned;
-      try {
-        const res = await apiPost("/api/window/pin", { enabled: next });
-        if (res.ok) {
-          state.pinned = next;
-          $("pinBtn").classList.toggle("active", state.pinned);
-          showToast(state.pinned ? "已开启窗口置顶" : "已取消窗口置顶");
-        } else {
-          showToast(res.error || "置顶仅在桌面窗口生效");
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    // Light / Dark Neumorphism Theme Toggle
-    $("themeBtn").addEventListener("click", async () => {
-      const next = state.config.theme === "dark" ? "light" : "dark";
-      state.config.theme = next;
-      applyTheme(next);
-      try {
-        await apiPost("/api/config", { theme: next });
-      } catch (_) {}
-    });
-
-    // Ranklist Modal
-    const openRankModal = async () => {
-      if (!state.activeRoomId) {
-        showToast("请先添加并选择一个直播间");
-        return;
-      }
-      $("rankModal").classList.remove("hidden");
-      await loadFullRanklist(true);
     };
-    $("openRankModalBtn").addEventListener("click", openRankModal);
-    $("kpiSoundwaveCard").addEventListener("click", openRankModal);
-    $("closeRankModalBtn").addEventListener("click", () => $("rankModal").classList.add("hidden"));
-    $("rankModal").addEventListener("click", (e) => {
-      if (e.target === $("rankModal")) $("rankModal").classList.add("hidden");
-    });
-    $("refreshRankBtn").addEventListener("click", async () => {
+    $("jumpBottomBtn").onclick = () => {
+      state.paused = false;
+      state.unreadWhilePaused = 0;
+      $("pauseBtn").textContent = "暂停滚动";
+      $("jumpBottomBtn").classList.add("hidden");
+      $("mainFeed").scrollTop = $("mainFeed").scrollHeight;
+    };
+    $("exportBtn").onclick = () => {
       if (!state.activeRoomId) return;
-      await loadFullRanklist(true);
-      showToast("已刷新直播间贡献榜", "success");
-    });
-    $("rankModalRefreshBtn").addEventListener("click", async () => {
-      await loadFullRanklist(true);
-      showToast("贡献榜与总音浪已刷新", "success");
-    });
-    $("rankSearchInput").addEventListener("input", (e) => {
-      state.rankSearch = e.target.value;
-      renderRankModalTable();
-    });
-    $("rankHiddenTip").addEventListener("click", openCookieModal);
-    $("rankUnlockCookieBtn").addEventListener("click", () => {
-      $("rankModal").classList.add("hidden");
-      openCookieModal();
-    });
-    $("exportRankCsvBtn").addEventListener("click", async () => {
+      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export.csv`, "_blank");
+    };
+    $("clearBtn").onclick = async () => {
       if (!state.activeRoomId) return;
-      if (window.pywebview?.api?.save_ranklist_csv_dialog) {
-        const res = await window.pywebview.api.save_ranklist_csv_dialog(state.activeRoomId);
-        if (res?.ok) showToast(`已导出 ${res.count} 位贡献榜用户至 ${res.path}`, "success");
-        else if (!res?.cancelled) showToast(res?.error || "导出失败", "error");
-      } else {
-        window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ranklist.csv`, "_blank");
-      }
-    });
+      await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/clear`);
+      state.events = [];
+      rebuildFeeds();
+    };
 
-    // Cookie Modal & Auto-Fetch
-    $("cookieBtn").addEventListener("click", openCookieModal);
-    const closeCookie = () => $("cookieModal").classList.add("hidden");
-    $("closeCookieModalBtn").addEventListener("click", closeCookie);
-    $("cookieModal").addEventListener("click", (e) => {
-      if (e.target === $("cookieModal")) closeCookie();
+    // Switches & Options
+    document.querySelectorAll("[data-switch]").forEach((el) => {
+      el.onchange = async () => {
+        const res = await apiPost("/api/switches", { switches: { [el.dataset.switch]: el.checked } });
+        state.config = res.config;
+        rebuildFeeds();
+      };
     });
-
-    $("autoLoginCookieBtn").addEventListener("click", async () => {
-      const rid = state.activeRoomId || $("roomInput").value.trim();
-      if (window.pywebview?.api?.auto_fetch_cookie_login) {
-        const res = await window.pywebview.api.auto_fetch_cookie_login(rid);
-        if (res?.ok) handleAutoCookieEvent({ status: "waiting" });
-        else showToast(res?.error || "无法打开内置登录窗口", "error");
-      } else {
-        showToast("内置登录窗口仅在桌面端生效，改用快速获取游客 Cookie...");
-        $("autoGuestCookieBtn").click();
-      }
-    });
-
-    $("captureNowCookieBtn").addEventListener("click", async () => {
-      if (window.pywebview?.api?.capture_login_window_now) {
-        const res = await window.pywebview.api.capture_login_window_now();
-        if (!res?.ok) showToast(res?.error || "提取失败", "error");
-      }
-    });
-
-    $("autoGuestCookieBtn").addEventListener("click", async () => {
-      const statusBox = $("autoCookieStatus");
-      statusBox.textContent = "正在直连 live.douyin.com 自动握手获取最新游客 Cookie...";
-      statusBox.classList.remove("hidden");
-      try {
-        const res = await apiPost("/api/auto_guest_cookie");
-        if (res.config) {
-          state.config = res.config;
-          applyConfigUI();
-          $("cookieTextarea").value = res.config.cookie || "";
-        }
-        statusBox.textContent = `已自动获取游客 Cookie（共 ${res.result?.token_count || 0} 个字段${res.result?.has_ttwid ? "，含 ttwid" : ""}）并保存！`;
-        showToast("已自动刷新游客 Cookie", "success");
-      } catch (err) {
-        statusBox.textContent = `获取失败：${err.message}`;
-        showToast(err.message, "error");
-      }
-    });
-
-    $("openDouyinWebBtn").addEventListener("click", () => {
-      const rid = state.activeRoomId || $("roomInput").value.trim();
-      if (window.pywebview?.api?.open_live_page) window.pywebview.api.open_live_page(rid);
-      else window.open("https://live.douyin.com/", "_blank");
-    });
-
-    $("testCookieBtn").addEventListener("click", async () => {
-      const ck = $("cookieTextarea").value.trim();
-      const diag = $("cookieDiag");
-      diag.classList.remove("hidden", "ok", "warn");
-      diag.textContent = "正在检测 Cookie 凭证与 live.douyin.com 连通性...";
-      try {
-        const res = await apiPost("/api/validate_cookie", { cookie: ck, test_network: true });
-        const r = res.result;
-        diag.classList.add(r.ok ? "ok" : "warn");
-        diag.innerHTML = `
-          <div><strong>解析结果：</strong>共 ${r.token_count} 个字段 · ${escapeHtml((r.details || []).join("；"))}</div>
-          <div><strong>网络握手：</strong>${escapeHtml(r.network_msg || "未测试")}</div>
-        `;
-      } catch (err) {
-        diag.classList.add("warn");
-        diag.textContent = `检测失败：${err.message}`;
-      }
-    });
-
-    $("saveCookieBtn").addEventListener("click", async () => {
-      const ck = $("cookieTextarea").value.trim();
-      try {
-        const res = await apiPost("/api/config", { cookie: ck });
+    document.querySelectorAll("[data-option]").forEach((el) => {
+      el.onchange = async () => {
+        const res = await apiPost("/api/switches", { options: { [el.dataset.option]: el.checked } });
         state.config = res.config;
         applyConfigUI();
-        closeCookie();
-        showToast(ck ? "Cookie 已保存并同步至全部监控房间" : "已清空本地 Cookie", "success");
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      };
     });
+    $("enableAllBtn").onclick = async () => {
+      const res = await apiPost("/api/switches", { switches: { chat: true, gift: true, like: true, member: true, fansclub: true, pk: true, ecom: true, stats: true, social: true } });
+      state.config = res.config;
+      applyConfigUI();
+      rebuildFeeds();
+    };
+    $("focusCoreBtn").onclick = async () => {
+      const res = await apiPost("/api/switches", { switches: { chat: true, gift: true, like: false, member: false, fansclub: true, pk: true, ecom: true, stats: true, social: false } });
+      state.config = res.config;
+      applyConfigUI();
+      rebuildFeeds();
+    };
 
-    // Chart hover tooltip & resize redraw
-    const canvas = $("trendCanvas");
-    const tooltip = $("chartTooltip");
-    canvas.addEventListener("mousemove", (e) => {
-      const pts = state.active?.stats?.trend || [];
-      if (pts.length < 2) return;
-      const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const padL = 48;
-      const padR = 44;
-      const plotW = Math.max(10, rect.width - padL - padR);
-      const ratio = Math.max(0, Math.min(1, (x - padL) / plotW));
-      const idx = Math.round(ratio * (pts.length - 1));
-      state.chartHoverIdx = idx;
-      drawTrendChart();
+    // Ranklist modal
+    const openRank = () => { $("rankModal").classList.remove("hidden"); loadFullRanklist(false); };
+    $("kpiSoundwaveCard").onclick = openRank;
+    $("openRankModalBtn").onclick = openRank;
+    $("refreshRankBtn").onclick = () => loadFullRanklist(true);
+    $("rankModalRefreshBtn").onclick = () => loadFullRanklist(true);
+    $("closeRankModalBtn").onclick = () => $("rankModal").classList.add("hidden");
+    $("rankSearchInput").oninput = () => { state.rankSearch = $("rankSearchInput").value; renderRankModalTable(); };
+    $("exportRankCsvBtn").onclick = () => {
+      if (state.activeRoomId) window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ranklist.csv`, "_blank");
+    };
+    const openCookieModal = () => {
+      $("cookieTextarea").value = state.config.cookie || "";
+      $("cookieDiag").classList.add("hidden");
+      $("autoCookieStatus").classList.add("hidden");
+      $("cookieModal").classList.remove("hidden");
+      closeMobileSidebar();
+    };
+    $("rankHiddenTip").onclick = openCookieModal;
+    $("ecomLoginTip").onclick = openCookieModal;
+    $("rankUnlockCookieBtn").onclick = () => { $("rankModal").classList.add("hidden"); openCookieModal(); };
+    $("cookieBtn").onclick = openCookieModal;
+    $("closeCookieModalBtn").onclick = () => $("cookieModal").classList.add("hidden");
+    $("openDouyinWebBtn").onclick = () => window.open("https://live.douyin.com/", "_blank");
+    $("autoGuestCookieBtn").onclick = async () => {
+      $("autoCookieStatus").textContent = "正在直连 live.douyin.com 获取游客 Cookie...";
+      $("autoCookieStatus").classList.remove("hidden");
+      try {
+        const res = await apiPost("/api/auto_guest_cookie");
+        if (res.config) { state.config = res.config; applyConfigUI(); $("cookieTextarea").value = res.config.cookie || ""; }
+        $("autoCookieStatus").textContent = `已成功获取并保存游客 Cookie（${res.result?.token_count || 0} 个字段）`;
+        showToast("已刷新游客 Cookie", "success");
+      } catch (err) { $("autoCookieStatus").textContent = err.message; }
+    };
+    $("testCookieBtn").onclick = async () => {
+      $("cookieDiag").textContent = "正在解析并检测登录态与连通性...";
+      $("cookieDiag").classList.remove("hidden");
+      try {
+        const res = await apiPost("/api/validate_cookie", { cookie: $("cookieTextarea").value.trim(), test_network: true });
+        const r = res.result || {};
+        if (r.normalized_cookie) $("cookieTextarea").value = r.normalized_cookie;
+        $("cookieDiag").textContent = r.message || (r.ok ? "Cookie 检测通过" : "Cookie 检测异常");
+      } catch (err) { $("cookieDiag").textContent = err.message; }
+    };
+    $("saveCookieBtn").onclick = async () => {
+      try {
+        const res = await apiPost("/api/config", { cookie: $("cookieTextarea").value.trim() });
+        state.config = res.config;
+        applyConfigUI();
+        const diag = res.cookie_diag || {};
+        if (res.config?.cookie) $("cookieTextarea").value = res.config.cookie;
+        if (diag.has_login) {
+          $("cookieModal").classList.add("hidden");
+          showToast("✅ 已识别完整登录态 Cookie，正在刷新解锁贡献榜...", "success");
+          if (state.activeRoomId) setTimeout(() => loadFullRanklist(true), 800);
+        } else {
+          $("cookieDiag").textContent = diag.message || "已保存，但未检测到 sessionid 登录态（请用 F12 复制为 cURL 粘贴）";
+          $("cookieDiag").classList.remove("hidden");
+          showToast("已保存，但缺少登录态 sessionid（仍无法解锁隐藏贡献分）", "error");
+        }
+      } catch (err) { showToast(err.message, "error"); }
+    };
 
-      const p = pts[idx];
-      tooltip.innerHTML = `
-        <div><strong>${escapeHtml(p.label)}</strong></div>
-        <div>在线：${formatCompact(p.viewers)} 人</div>
-        <div>弹幕：${Number(p.danmu_rate || 0).toFixed(1)} 条/分</div>
-      `;
-      tooltip.classList.remove("hidden");
-      const tipX = Math.min(rect.width - 135, Math.max(10, x + 12));
-      tooltip.style.left = `${tipX}px`;
-      tooltip.style.top = "8px";
+    // Recorder preferences modal
+    $("recorderCfgBtn").onclick = () => {
+      $("recDefaultQuality").value = state.config.recorder?.quality || "FULL_HD1";
+      $("recDefaultFormat").value = state.config.recorder?.format || "mp4";
+      $("recorderModal").classList.remove("hidden");
+      closeMobileSidebar();
+      checkFfmpegUI();
+    };
+    $("closeRecorderModalBtn").onclick = () => $("recorderModal").classList.add("hidden");
+    $("recheckFfmpegBtn").onclick = checkFfmpegUI;
+    $("saveRecorderBtn").onclick = async () => {
+      try {
+        const res = await apiPost("/api/config", {
+          recorder: { quality: $("recDefaultQuality").value, format: $("recDefaultFormat").value },
+        });
+        state.config = res.config;
+        applyConfigUI();
+        $("recorderModal").classList.add("hidden");
+        showToast("录制偏好已保存", "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+
+    // History view controls, Hamburger Drawer & Tabbed Analytics
+    $("historyDrawerToggle").onclick = () => setHistoryDrawer(!state.historyDrawerOpen);
+    document.querySelectorAll("#historySubtabs .tab-pill").forEach((btn) => {
+      btn.onclick = () => switchHistorySubtab(btn.dataset.htab);
     });
-    canvas.addEventListener("mouseleave", () => {
-      state.chartHoverIdx = -1;
-      tooltip.classList.add("hidden");
-      drawTrendChart();
+    $("historyRoomSelect").onchange = () => { renderHistoryRoomsTable(); loadHistoryDetail(); };
+    $("historyDaysSelect").onchange = loadHistoryRooms;
+    $("historyRefreshBtn").onclick = loadHistoryRooms;
+    $("historyExportBtn").onclick = () => {
+      const lid = $("historyRoomSelect").value;
+      const days = $("historyDaysSelect").value || "7";
+      if (lid) window.open(`/api/history/rooms/${encodeURIComponent(lid)}/export.csv?days=${days}`, "_blank");
+    };
+    $("historyDeleteCurrentBtn").onclick = () => {
+      const lid = $("historyRoomSelect").value;
+      if (!lid) return;
+      const r = state.historyRooms.find((x) => x.live_id === lid);
+      deleteRoomHistoryData(lid, r?.anchor_name || lid);
+    };
+    document.querySelectorAll("#historyRoomFilterTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.historyRoomFilter = btn.dataset.hfilter || "all";
+        document.querySelectorAll("#historyRoomFilterTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        renderHistoryRoomsTable();
+      };
     });
+    $("historyRoomSearch").oninput = () => {
+      state.historyRoomSearch = $("historyRoomSearch").value;
+      renderHistoryRoomsTable();
+    };
 
-    window.addEventListener("resize", () => requestAnimationFrame(drawTrendChart));
+    // Recordings view & video player
+    $("refreshRecordingsBtn").onclick = loadRecordings;
+    const closePlayer = () => {
+      const v = $("videoPlayerEl");
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+      $("videoPlayerModal").classList.add("hidden");
+    };
+    $("closePlayerModalBtn").onclick = closePlayer;
+
+    // Change password modal
+    const closePwd = () => $("passwordModal").classList.add("hidden");
+    $("changePwdBtn").onclick = () => {
+      $("oldPwdInput").value = "";
+      $("newPwdInput").value = "";
+      $("newPwdInput2").value = "";
+      $("passwordModal").classList.remove("hidden");
+      closeMobileSidebar();
+    };
+    $("closePasswordModalBtn").onclick = closePwd;
+    $("cancelPasswordBtn").onclick = closePwd;
+    $("savePasswordBtn").onclick = async () => {
+      const p1 = $("newPwdInput").value;
+      if (p1 !== $("newPwdInput2").value) { showToast("两次输入的新密码不一致", "error"); return; }
+      try {
+        await apiPost("/api/auth/password", { old_password: $("oldPwdInput").value, new_password: p1 });
+        closePwd();
+        showToast("密码修改成功", "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+
+    // Admin controls
+    $("adminRefreshBtn").onclick = loadAdminAll;
+    $("adminUserSearch").oninput = renderAdminUsers;
+    document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        const t = btn.dataset.adminTab;
+        document.querySelectorAll("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("adminUsersPanel").classList.toggle("hidden", t !== "users");
+        $("adminInvitesPanel").classList.toggle("hidden", t !== "invites");
+      };
+    });
+    $("createInvitesBtn").onclick = async () => {
+      try {
+        const res = await apiPost("/api/admin/invites/create", {
+          count: Number($("invCount").value || 1),
+          max_uses: Number($("invMaxUses").value || 1),
+          grant_tier: $("invGrantTier").value,
+          expires_days: Number($("invExpDays").value || 0),
+          note: $("invNote").value.trim(),
+        });
+        state.adminInvites = res.invites || [];
+        renderAdminInvites();
+        $("invNote").value = "";
+        showToast(`已成功生成 ${(res.created || []).length} 个邀请码`, "success");
+      } catch (err) { showToast(err.message, "error"); }
+    };
+
+    // Chart tooltips & resize
+    bindChartTooltip("chartWell", "chartTooltip", () => state.active?.stats?.trend || [], (p) =>
+      `时间：${p.label}<br/>在线：${Number(p.viewers || 0).toLocaleString("zh-CN")} 人<br/>弹幕：${p.danmu_rate} 条/分`
+    );
+    bindChartTooltip("historyChartWell", "historyTooltip", () => state.historyData?.points || [], (p) =>
+      `时间：${p.label}<br/>在线：${Number(p.viewers || 0).toLocaleString("zh-CN")} 人<br/>总音浪：${Number(p.soundwave || 0).toLocaleString("zh-CN")}<br/>送礼人数：${p.gifter_count} 人`
+    );
+    window.addEventListener("resize", () => {
+      if (state.activeView === "monitor") drawLiveChart();
+      if (state.activeView === "history") drawHistoryChart();
+    });
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
-    setupRightClickMenu();
-    bindUI();
-    connectWebSocket();
-  });
+  wireEvents();
+  bootstrapAuth();
 })();

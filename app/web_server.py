@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Local loopback HTTP + WebSocket server (aiohttp) for Multi-Room Douyin Live Pulse (v2.0.0).
+Multi-Tenant HTTP + WebSocket server (aiohttp) for Douyin Live Pulse Web Edition.
 Features:
-- Multi-room REST & active-room selective WS push (250ms batched feed, 800ms multi-room tick)
-- Zero-deadlock Win32 SWP_ASYNCWINDOWPOS window pin endpoint
-- Native Win32 UTF-16 clipboard read/write endpoint for bulletproof right-click Copy/Paste
-- FFmpeg recording control & folder/binary diagnostics
+- Invite-code user registration, PBKDF2-SHA256 login, HttpOnly DB sessions
+- Per-user strictly isolated MultiRoomManager, config, Cookie, recordings folder & WebSocket push
+- Background 24x7 scheduled monitoring & auto-recording (runs even when all browsers are closed)
+- Membership tier quotas (normal: max 1 saved recording, pro: 10, vip/admin: unlimited)
+- User recording management (list, online Range playback, download, delete)
+- 7-day live room monitoring analytics (time-series, daily rollup, sessions & CSV export)
+- Admin dashboard (user management, tier upgrades, enable/disable, password reset, invite codes)
 """
 
 from __future__ import annotations
@@ -13,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import csv
 import ctypes
-import ctypes.wintypes
 import io
 import json
 import os
@@ -25,14 +27,26 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+if sys.platform == "win32":
+    import ctypes.wintypes
+
 from aiohttp import WSMsgType, web
 from loguru import logger
 
 from app import APP_TITLE, APP_VERSION
-from app.config import ConfigManager
-from app.live_engine import MultiRoomManager, auto_fetch_guest_cookie, validate_cookie_string
-from app.paths import get_default_recordings_dir, get_resource_path
+from app.database import TIER_CONFIG, Database
+from app.live_engine import (
+    MultiRoomManager,
+    auto_fetch_guest_cookie,
+    lookup_douyin_user_profile,
+    normalize_cookie_input,
+    validate_cookie_string,
+)
+from app.paths import get_resource_path
 from app.recorder import check_ffmpeg_status
+from app.tenant_config import UserConfigManager
+
+SESSION_COOKIE_NAME = "pulse_session"
 
 
 def _find_free_port() -> int:
@@ -42,15 +56,13 @@ def _find_free_port() -> int:
 
 
 def win32_set_topmost(title: str, enabled: bool) -> dict[str, Any]:
-    """Zero-deadlock async Win32 TopMost toggle (never calls blocking WinForms Control.Invoke)."""
     if sys.platform != "win32":
-        return {"ok": False, "error": "Windows only"}
+        return {"ok": False, "error": "仅桌面端支持"}
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.FindWindowW(None, title)
         if not hwnd:
             return {"ok": False, "error": "未找到主窗口句柄"}
-        # SWP_NOSIZE(0x1) | SWP_NOMOVE(0x2) | SWP_NOACTIVATE(0x10) | SWP_ASYNCWINDOWPOS(0x4000)
         flags = 0x0001 | 0x0002 | 0x0010 | 0x4000
         insert_after = ctypes.wintypes.HWND(-1 if enabled else -2)
         ok = bool(user32.SetWindowPos(ctypes.wintypes.HWND(hwnd), insert_after, 0, 0, 0, 0, flags))
@@ -59,75 +71,61 @@ def win32_set_topmost(title: str, enabled: bool) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def win32_clipboard_read() -> str:
-    """Read UTF-16 text from Windows clipboard safely."""
-    if sys.platform != "win32":
-        return ""
-    CF_UNICODETEXT = 13
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    user32.GetClipboardData.restype = ctypes.c_void_p
-    if not user32.OpenClipboard(None):
-        return ""
-    try:
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        if not handle:
-            return ""
-        ptr = kernel32.GlobalLock(handle)
-        if not ptr:
-            return ""
-        try:
-            return ctypes.wstring_at(ptr)
-        finally:
-            kernel32.GlobalUnlock(handle)
-    finally:
-        user32.CloseClipboard()
+class UserTenant:
+    """Strictly isolated runtime state (config, monitors, WS clients, event buffers) for one user."""
 
+    def __init__(self, db: Database, user_id: int) -> None:
+        self.db = db
+        self.user_id = int(user_id)
+        self.config = UserConfigManager(db, self.user_id)
+        self.ws_clients: dict[web.WebSocketResponse, str] = {}
+        self.pending_by_room: dict[str, deque[dict[str, Any]]] = {}
+        self.pending_lock = threading.Lock()
+        self.rooms_dirty = False
 
-def win32_clipboard_write(text: str) -> bool:
-    """Write UTF-16 text to Windows clipboard safely."""
-    if sys.platform != "win32":
-        return False
-    CF_UNICODETEXT = 13
-    GMEM_MOVEABLE = 0x0002
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-    kernel32.GlobalAlloc.restype = ctypes.c_void_p
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-    user32.SetClipboardData.restype = ctypes.c_void_p
+        self.manager = MultiRoomManager(
+            config=self.config,
+            on_event=self._on_room_event,
+            on_status=self._on_room_status,
+            db=db,
+            user_id=self.user_id,
+        )
 
-    raw = (str(text or "") + "\0").encode("utf-16-le")
-    if not user32.OpenClipboard(None):
-        return False
-    try:
-        user32.EmptyClipboard()
-        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
-        if not hmem:
-            return False
-        ptr = kernel32.GlobalLock(hmem)
-        if not ptr:
-            return False
-        try:
-            ctypes.memmove(ptr, raw, len(raw))
-        finally:
-            kernel32.GlobalUnlock(hmem)
-        return bool(user32.SetClipboardData(CF_UNICODETEXT, hmem))
-    finally:
-        user32.CloseClipboard()
+    def _on_room_event(self, live_id: str, ev: dict[str, Any]) -> None:
+        with self.pending_lock:
+            q = self.pending_by_room.get(live_id)
+            if q is None:
+                q = deque(maxlen=600)
+                self.pending_by_room[live_id] = q
+            q.append(ev)
+
+    def _on_room_status(self, live_id: str, summary: dict[str, Any]) -> None:
+        with self.pending_lock:
+            self.rooms_dirty = True
+
+    def stop_all(self) -> None:
+        self.manager.stop_all()
+
+    async def broadcast_json(self, message: dict[str, Any]) -> None:
+        if not self.ws_clients:
+            return
+        text = json.dumps(message, ensure_ascii=False)
+        dead: list[web.WebSocketResponse] = []
+        for ws in list(self.ws_clients.keys()):
+            try:
+                await ws.send_str(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.pop(ws, None)
 
 
 class LocalAppServer:
-    """Runs an aiohttp server on 127.0.0.1:<port> coordinating multi-room telemetry & UI."""
+    """Multi-tenant aiohttp server coordinating isolated per-user monitors, DB, auth & UI."""
 
-    def __init__(self, config: ConfigManager | None = None, port: int = 0, window_title: str = APP_TITLE) -> None:
-        self.config = config or ConfigManager()
+    def __init__(self, config: Any = None, port: int = 0, window_title: str = APP_TITLE, db: Database | None = None) -> None:
+        self.db = db or Database()
+        self.bootstrap_info = self.db.ensure_default_admin()
         self.port = port or _find_free_port()
         self.window_title = window_title
 
@@ -137,64 +135,80 @@ class LocalAppServer:
         self._started = threading.Event()
         self._stop_requested = threading.Event()
 
-        # ws_client -> selected room_id
-        self._ws_clients: dict[web.WebSocketResponse, str] = {}
-        # per-room pending UI event queue
-        self._pending_by_room: dict[str, deque[dict[str, Any]]] = {}
-        self._pending_lock = threading.Lock()
-        self._rooms_dirty = False
+        self._tenants_lock = threading.RLock()
+        self._tenants: dict[int, UserTenant] = {}
 
-        self.manager = MultiRoomManager(
-            config=self.config,
-            on_event=self._on_room_event,
-            on_status=self._on_room_status,
-        )
+        # Restore all active users with saved rooms so scheduled & background monitors start on boot!
+        self._restore_background_tenants()
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/"
 
-    def _on_room_event(self, live_id: str, ev: dict[str, Any]) -> None:
-        with self._pending_lock:
-            q = self._pending_by_room.get(live_id)
-            if q is None:
-                q = deque(maxlen=600)
-                self._pending_by_room[live_id] = q
-            q.append(ev)
+    def _restore_background_tenants(self) -> None:
+        for uid in self.db.list_active_user_ids():
+            cfg = self.db.get_user_config(uid)
+            if cfg.get("saved_rooms"):
+                self.get_tenant(uid)
 
-    def _on_room_status(self, live_id: str, summary: dict[str, Any]) -> None:
-        with self._pending_lock:
-            self._rooms_dirty = True
+    def get_tenant(self, user_id: int) -> UserTenant:
+        uid = int(user_id)
+        with self._tenants_lock:
+            tenant = self._tenants.get(uid)
+            if tenant is None:
+                tenant = UserTenant(self.db, uid)
+                self._tenants[uid] = tenant
+            return tenant
+
+    async def teardown_tenant(self, user_id: int) -> None:
+        uid = int(user_id)
+        with self._tenants_lock:
+            tenant = self._tenants.pop(uid, None)
+        if tenant is None:
+            return
+        for ws in list(tenant.ws_clients.keys()):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        tenant.ws_clients.clear()
+        await asyncio.to_thread(tenant.stop_all)
 
     def start(self) -> str:
         self._started.clear()
         self._stop_requested.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="LocalAppServer", daemon=True)
+        self._thread = threading.Thread(target=self._run_loop, name="MultiTenantAppServer", daemon=True)
         self._thread.start()
-        if not self._started.wait(timeout=10.0):
-            raise RuntimeError("本地服务启动超时")
+        if not self._started.wait(timeout=15.0):
+            raise RuntimeError("Web 服务启动超时")
         return self.url
 
     def stop(self) -> None:
         self._stop_requested.set()
-        self.manager.stop_all()
+        with self._tenants_lock:
+            tenants = list(self._tenants.values())
+        for t in tenants:
+            try:
+                t.stop_all()
+            except Exception:
+                pass
         loop = self._loop
         if loop and loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.5)
+            self._thread.join(timeout=4.0)
 
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        def _ignore_win_reset(ev_loop, ctx):
+        def _ignore_reset(ev_loop, ctx):
             exc = ctx.get("exception")
             if isinstance(exc, ConnectionResetError):
                 return
             ev_loop.default_exception_handler(ctx)
 
-        loop.set_exception_handler(_ignore_win_reset)
+        loop.set_exception_handler(_ignore_reset)
         self._loop = loop
         try:
             loop.run_until_complete(self._start_aiohttp())
@@ -208,18 +222,27 @@ class LocalAppServer:
                 pass
             loop.run_until_complete(self._shutdown_aiohttp())
         except Exception as exc:
-            logger.error(f"本地服务线程异常: {exc}")
+            logger.error(f"Web 服务线程异常: {exc}")
             self._started.set()
         finally:
             loop.close()
 
     async def _start_aiohttp(self) -> None:
         app = web.Application()
+
+        # Public pages & Auth
         app.router.add_get("/", self._handle_index)
+        app.router.add_get("/api/auth/me", self._handle_auth_me)
+        app.router.add_post("/api/auth/login", self._handle_auth_login)
+        app.router.add_post("/api/auth/register", self._handle_auth_register)
+        app.router.add_post("/api/auth/logout", self._handle_auth_logout)
+        app.router.add_post("/api/auth/password", self._handle_auth_password)
+
+        # Real-time WebSocket & User State
         app.router.add_get("/ws", self._handle_ws)
         app.router.add_get("/api/state", self._handle_state)
 
-        # Multi-room management
+        # Multi-room management (strictly per-user isolated)
         app.router.add_get("/api/rooms", self._handle_list_rooms)
         app.router.add_post("/api/rooms/add", self._handle_add_room)
         app.router.add_post("/api/rooms/{live_id}/start", self._handle_room_start)
@@ -230,19 +253,51 @@ class LocalAppServer:
         app.router.add_post("/api/rooms/{live_id}/record/start", self._handle_record_start)
         app.router.add_post("/api/rooms/{live_id}/record/stop", self._handle_record_stop)
         app.router.add_get("/api/rooms/{live_id}/ranklist", self._handle_room_ranklist)
+        app.router.add_get("/api/rooms/{live_id}/pk_history", self._handle_room_pk_history)
+        app.router.add_post("/api/rooms/{live_id}/pk_clear", self._handle_room_pk_clear)
+        app.router.add_post("/api/rooms/{live_id}/pk_resolve_names", self._handle_room_pk_resolve_names)
+        app.router.add_delete("/api/pk_battles/{pk_id}", self._handle_pk_battle_delete)
+        app.router.add_get("/api/rooms/{live_id}/export_pk.csv", self._handle_export_pk_csv)
+        app.router.add_get("/api/rooms/{live_id}/ecom", self._handle_room_ecom)
+        app.router.add_post("/api/rooms/{live_id}/ecom_clear", self._handle_room_ecom_clear)
+        app.router.add_get("/api/rooms/{live_id}/export_ecom.csv", self._handle_export_ecom_csv)
         app.router.add_get("/api/rooms/{live_id}/export.csv", self._handle_export_csv)
         app.router.add_get("/api/rooms/{live_id}/export_ranklist.csv", self._handle_export_ranklist_csv)
 
-        # Global settings, Cookie, FFmpeg, Window Pin & Native Clipboard
+        # Per-user config, switches, Cookie, FFmpeg
         app.router.add_post("/api/switches", self._handle_switches)
         app.router.add_post("/api/config", self._handle_config)
         app.router.add_post("/api/validate_cookie", self._handle_validate_cookie)
         app.router.add_post("/api/auto_guest_cookie", self._handle_auto_guest_cookie)
         app.router.add_get("/api/ffmpeg/check", self._handle_ffmpeg_check)
-        app.router.add_post("/api/recorder/open_dir", self._handle_open_rec_dir)
-        app.router.add_post("/api/window/pin", self._handle_window_pin)
         app.router.add_get("/api/clipboard", self._handle_clipboard_read)
         app.router.add_post("/api/clipboard", self._handle_clipboard_write)
+
+        # Per-user Recordings Management (list, quota, stream, download, delete)
+        app.router.add_get("/api/recordings", self._handle_list_recordings)
+        app.router.add_get("/api/recordings/{rec_id}/download", self._handle_download_recording)
+        app.router.add_get("/api/recordings/{rec_id}/stream", self._handle_stream_recording)
+        app.router.add_delete("/api/recordings/{rec_id}", self._handle_delete_recording)
+
+        # 7-Day Monitoring History Analytics & Historical Room Management
+        app.router.add_get("/api/history/rooms", self._handle_history_rooms)
+        app.router.add_get("/api/history/rooms/{live_id}", self._handle_history_room_detail)
+        app.router.add_delete("/api/history/rooms/{live_id}", self._handle_history_room_delete)
+        app.router.add_delete("/api/history/sessions/{session_id}", self._handle_history_session_delete)
+        app.router.add_get("/api/history/rooms/{live_id}/export.csv", self._handle_history_export_csv)
+        app.router.add_delete("/api/recent_rooms/{live_id}", self._handle_recent_room_delete)
+        app.router.add_delete("/api/recent_rooms", self._handle_recent_rooms_clear)
+
+        # Admin Management (role == 'admin' strictly enforced)
+        app.router.add_get("/api/admin/overview", self._handle_admin_overview)
+        app.router.add_get("/api/admin/users", self._handle_admin_list_users)
+        app.router.add_post("/api/admin/users/{user_id}/update", self._handle_admin_update_user)
+        app.router.add_post("/api/admin/users/{user_id}/reset_password", self._handle_admin_reset_password)
+        app.router.add_delete("/api/admin/users/{user_id}", self._handle_admin_delete_user)
+        app.router.add_get("/api/admin/invites", self._handle_admin_list_invites)
+        app.router.add_post("/api/admin/invites/create", self._handle_admin_create_invites)
+        app.router.add_post("/api/admin/invites/{code_id}/toggle", self._handle_admin_toggle_invite)
+        app.router.add_delete("/api/admin/invites/{code_id}", self._handle_admin_delete_invite)
 
         frontend_dir = get_resource_path("frontend")
         assets_dir = get_resource_path("assets")
@@ -255,129 +310,251 @@ class LocalAppServer:
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", self.port)
         await site.start()
-        logger.info(f"Local UI server listening at {self.url}")
+        logger.info(f"Multi-tenant UI server listening at {self.url}")
 
     async def _shutdown_aiohttp(self) -> None:
-        for ws in list(self._ws_clients.keys()):
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        self._ws_clients.clear()
+        with self._tenants_lock:
+            tenants = list(self._tenants.values())
+        for t in tenants:
+            for ws in list(t.ws_clients.keys()):
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            t.ws_clients.clear()
         if self._runner:
             await self._runner.cleanup()
 
-    def notify_cookie_event(self, payload: dict[str, Any]) -> None:
-        loop = self._loop
-        if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self._broadcast_json({"kind": "cookie_auto", "data": payload}),
-                loop,
-            )
-
-    async def _broadcast_json(self, message: dict[str, Any]) -> None:
-        if not self._ws_clients:
-            return
-        text = json.dumps(message, ensure_ascii=False)
-        dead: list[web.WebSocketResponse] = []
-        for ws in list(self._ws_clients.keys()):
-            try:
-                await ws.send_str(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._ws_clients.pop(ws, None)
-
     async def _broadcast_loop(self) -> None:
-        """
-        Flush batched events every 250ms (max 50/batch ONLY for each client's active room)
-        and push compact multi-room tick + active full state every 800ms.
-        """
         last_tick_ts = 0.0
+        last_cleanup_ts = time.time()
         while not self._stop_requested.is_set():
             await asyncio.sleep(0.25)
-            if not self._ws_clients:
-                with self._pending_lock:
-                    self._pending_by_room.clear()
-                    self._rooms_dirty = False
-                continue
-
-            # Drain per-room pending event queues (capped at 50 per flush so UI never stalls!)
-            drained: dict[str, list[dict[str, Any]]] = {}
-            status_dirty = False
-            with self._pending_lock:
-                for lid, q in list(self._pending_by_room.items()):
-                    if not q:
-                        continue
-                    items = []
-                    while q and len(items) < 50:
-                        items.append(q.popleft())
-                    if len(q) > 200:
-                        # Under extreme 2M+ room bursts, drop stale oldest display items while stats remain 100% exact
-                        while len(q) > 80:
-                            q.popleft()
-                    if items:
-                        drained[lid] = items
-                status_dirty = self._rooms_dirty
-                self._rooms_dirty = False
-
-            # Send events only to clients viewing that room
-            if drained:
-                dead: list[web.WebSocketResponse] = []
-                for ws, active_rid in list(self._ws_clients.items()):
-                    batch = drained.get(active_rid)
-                    if not batch:
-                        continue
-                    try:
-                        await ws.send_str(json.dumps({"kind": "events", "room_id": active_rid, "data": batch}, ensure_ascii=False))
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    self._ws_clients.pop(ws, None)
-
             now = time.time()
-            if status_dirty or (now - last_tick_ts >= 0.8):
-                last_tick_ts = now
-                self.manager.sample_trends()
-                summaries = self.manager.get_all_summaries()
-                state_cache: dict[str, dict[str, Any] | None] = {}
-                dead = []
-                for ws, active_rid in list(self._ws_clients.items()):
-                    if active_rid not in state_cache:
-                        state_cache[active_rid] = self.manager.get_room_state(active_rid) if active_rid else None
-                    payload = {
-                        "kind": "tick",
-                        "data": {
-                            "rooms": summaries,
-                            "active_room_id": active_rid,
-                            "active": state_cache[active_rid],
-                        },
-                    }
-                    try:
-                        await ws.send_str(json.dumps(payload, ensure_ascii=False))
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    self._ws_clients.pop(ws, None)
+            # Daily retention cleanup (keep 30 days of snapshots)
+            if now - last_cleanup_ts >= 6 * 3600:
+                last_cleanup_ts = now
+                try:
+                    await asyncio.to_thread(self.db.cleanup_old_history, 30)
+                except Exception:
+                    pass
 
-    # ---------- HTTP & WS Handlers ----------
+            with self._tenants_lock:
+                tenants = list(self._tenants.values())
+
+            do_tick = (now - last_tick_ts) >= 0.8
+            if do_tick:
+                last_tick_ts = now
+
+            for t in tenants:
+                if not t.ws_clients:
+                    with t.pending_lock:
+                        t.pending_by_room.clear()
+                        t.rooms_dirty = False
+                    # Even without browser clients, keep sampling trend in memory for active rooms
+                    if do_tick:
+                        t.manager.sample_trends()
+                    continue
+
+                drained: dict[str, list[dict[str, Any]]] = {}
+                status_dirty = False
+                with t.pending_lock:
+                    for lid, q in list(t.pending_by_room.items()):
+                        if not q:
+                            continue
+                        items = []
+                        while q and len(items) < 50:
+                            items.append(q.popleft())
+                        if len(q) > 200:
+                            while len(q) > 80:
+                                q.popleft()
+                        if items:
+                            drained[lid] = items
+                    status_dirty = t.rooms_dirty
+                    t.rooms_dirty = False
+
+                if drained:
+                    dead: list[web.WebSocketResponse] = []
+                    for ws, active_rid in list(t.ws_clients.items()):
+                        batch = drained.get(active_rid)
+                        if not batch:
+                            continue
+                        try:
+                            await ws.send_str(json.dumps({"kind": "events", "room_id": active_rid, "data": batch}, ensure_ascii=False))
+                        except Exception:
+                            dead.append(ws)
+                    for ws in dead:
+                        t.ws_clients.pop(ws, None)
+
+                if status_dirty or do_tick:
+                    t.manager.sample_trends()
+                    summaries = t.manager.get_all_summaries()
+                    state_cache: dict[str, dict[str, Any] | None] = {}
+                    dead = []
+                    for ws, active_rid in list(t.ws_clients.items()):
+                        if active_rid not in state_cache:
+                            state_cache[active_rid] = t.manager.get_room_state(active_rid) if active_rid else None
+                        payload = {
+                            "kind": "tick",
+                            "data": {
+                                "rooms": summaries,
+                                "active_room_id": active_rid,
+                                "active": state_cache[active_rid],
+                            },
+                        }
+                        try:
+                            await ws.send_str(json.dumps(payload, ensure_ascii=False))
+                        except Exception:
+                            dead.append(ws)
+                    for ws in dead:
+                        t.ws_clients.pop(ws, None)
+
+    # ---------- Auth Helpers ----------
+
+    def _get_current_user(self, request: web.Request) -> dict[str, Any] | None:
+        token = request.cookies.get(SESSION_COOKIE_NAME) or ""
+        if not token:
+            auth_h = request.headers.get("Authorization", "")
+            if auth_h.startswith("Bearer "):
+                token = auth_h[7:].strip()
+        if not token:
+            return None
+        return self.db.get_session_user(token)
+
+    def _require_user(self, request: web.Request) -> tuple[dict[str, Any], UserTenant]:
+        user = self._get_current_user(request)
+        if not user:
+            raise web.HTTPUnauthorized(
+                text=json.dumps({"ok": False, "error": "请先登录账号", "auth_required": True}, ensure_ascii=False),
+                content_type="application/json",
+            )
+        return user, self.get_tenant(user["id"])
+
+    def _require_admin(self, request: web.Request) -> dict[str, Any]:
+        user, _ = self._require_user(request)
+        if user.get("role") != "admin":
+            raise web.HTTPForbidden(
+                text=json.dumps({"ok": False, "error": "需要管理员权限"}, ensure_ascii=False),
+                content_type="application/json",
+            )
+        return user
+
+    @staticmethod
+    def _set_session_cookie(resp: web.Response, request: web.Request, token: str) -> None:
+        is_https = request.headers.get("X-Forwarded-Proto", "").lower() == "https" or request.scheme == "https"
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            max_age=Database.SESSION_TTL_SEC,
+            httponly=True,
+            samesite="Lax",
+            secure=is_https,
+            path="/",
+        )
+
+    # ---------- Index & Auth Handlers ----------
 
     async def _handle_index(self, request: web.Request) -> web.StreamResponse:
         return web.FileResponse(get_resource_path("frontend", "index.html"))
 
+    async def _handle_auth_me(self, request: web.Request) -> web.Response:
+        user = self._get_current_user(request)
+        if not user:
+            return web.json_response({"ok": True, "authenticated": False, "user": None, "tiers": TIER_CONFIG})
+        quota = self.db.get_user_recording_quota(user["id"])
+        return web.json_response({
+            "ok": True,
+            "authenticated": True,
+            "user": user,
+            "quota": quota,
+            "tiers": TIER_CONFIG,
+        })
+
+    async def _handle_auth_login(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        try:
+            user = await asyncio.to_thread(self.db.authenticate, username, password)
+        except PermissionError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=403)
+        if not user:
+            return web.json_response({"ok": False, "error": "用户名或密码错误"}, status=401)
+        token = self.db.create_session(user["id"])
+        self.get_tenant(user["id"])
+        quota = self.db.get_user_recording_quota(user["id"])
+        resp = web.json_response({"ok": True, "user": user, "quota": quota})
+        self._set_session_cookie(resp, request, token)
+        return resp
+
+    async def _handle_auth_register(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        invite_code = str(body.get("invite_code") or "").strip()
+        try:
+            user = await asyncio.to_thread(self.db.register_with_invite, username, password, invite_code)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        token = self.db.create_session(user["id"])
+        self.get_tenant(user["id"])
+        quota = self.db.get_user_recording_quota(user["id"])
+        resp = web.json_response({"ok": True, "user": user, "quota": quota})
+        self._set_session_cookie(resp, request, token)
+        return resp
+
+    async def _handle_auth_logout(self, request: web.Request) -> web.Response:
+        token = request.cookies.get(SESSION_COOKIE_NAME) or ""
+        if token:
+            self.db.delete_session(token)
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    async def _handle_auth_password(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            await asyncio.to_thread(
+                self.db.change_password,
+                user["id"],
+                str(body.get("old_password") or ""),
+                str(body.get("new_password") or ""),
+            )
+            return web.json_response({"ok": True})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    # ---------- WebSocket & Room Handlers (Per-User Isolated) ----------
+
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        user = self._get_current_user(request)
+        if not user:
+            raise web.HTTPUnauthorized(text="Unauthorized")
+        tenant = self.get_tenant(user["id"])
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        active_rid = self.manager.get_first_room_id()
-        self._ws_clients[ws] = active_rid
+        active_rid = tenant.manager.get_first_room_id()
+        tenant.ws_clients[ws] = active_rid
         try:
-            sess = self.manager.get_room(active_rid) if active_rid else None
+            sess = tenant.manager.get_room(active_rid) if active_rid else None
             init_payload = {
                 "kind": "init",
                 "data": {
                     "app": {"title": APP_TITLE, "version": APP_VERSION},
-                    "config": self.config.public_snapshot(),
-                    "rooms": self.manager.get_all_summaries(),
+                    "user": user,
+                    "quota": self.db.get_user_recording_quota(user["id"]),
+                    "config": tenant.config.public_snapshot(),
+                    "rooms": tenant.manager.get_all_summaries(),
                     "active_room_id": active_rid,
                     "active": sess.get_state() if sess else None,
                     "history": sess.get_history(limit=250) if sess else [],
@@ -396,8 +573,8 @@ class LocalAppServer:
                         continue
                     if isinstance(cmd, dict) and cmd.get("action") == "select_room":
                         new_rid = str(cmd.get("room_id") or "").strip()
-                        self._ws_clients[ws] = new_rid
-                        sel_sess = self.manager.get_room(new_rid) if new_rid else None
+                        tenant.ws_clients[ws] = new_rid
+                        sel_sess = tenant.manager.get_room(new_rid) if new_rid else None
                         await ws.send_str(json.dumps({
                             "kind": "room_selected",
                             "data": {
@@ -409,25 +586,30 @@ class LocalAppServer:
                 elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
                     break
         finally:
-            self._ws_clients.pop(ws, None)
+            tenant.ws_clients.pop(ws, None)
         return ws
 
     async def _handle_state(self, request: web.Request) -> web.Response:
-        rid = str(request.query.get("room_id") or "").strip() or self.manager.get_first_room_id()
-        sess = self.manager.get_room(rid) if rid else None
+        user, tenant = self._require_user(request)
+        rid = str(request.query.get("room_id") or "").strip() or tenant.manager.get_first_room_id()
+        sess = tenant.manager.get_room(rid) if rid else None
         return web.json_response({
             "ok": True,
             "app": {"title": APP_TITLE, "version": APP_VERSION},
-            "config": self.config.public_snapshot(),
-            "rooms": self.manager.get_all_summaries(),
+            "user": user,
+            "quota": self.db.get_user_recording_quota(user["id"]),
+            "config": tenant.config.public_snapshot(),
+            "rooms": tenant.manager.get_all_summaries(),
             "active_room_id": rid,
             "active": sess.get_state() if sess else None,
         })
 
     async def _handle_list_rooms(self, request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "rooms": self.manager.get_all_summaries()})
+        _, tenant = self._require_user(request)
+        return web.json_response({"ok": True, "rooms": tenant.manager.get_all_summaries()})
 
     async def _handle_add_room(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         try:
             body = await request.json()
         except Exception:
@@ -444,26 +626,28 @@ class LocalAppServer:
             if k in body
         }
         try:
-            room_state = await asyncio.to_thread(self.manager.add_room, raw_room, task_patch, auto_start)
+            room_state = await asyncio.to_thread(tenant.manager.add_room, raw_room, task_patch, auto_start)
             return web.json_response({
                 "ok": True,
                 "room": room_state,
-                "rooms": self.manager.get_all_summaries(),
+                "rooms": tenant.manager.get_all_summaries(),
             })
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_room_start(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         st = await asyncio.to_thread(sess.start, True, False)
-        return web.json_response({"ok": True, "room": st, "rooms": self.manager.get_all_summaries()})
+        return web.json_response({"ok": True, "room": st, "rooms": tenant.manager.get_all_summaries()})
 
     async def _handle_room_stop(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         try:
@@ -472,11 +656,12 @@ class LocalAppServer:
             body = {}
         disarm = bool(body.get("disarm_schedule", True))
         st = await asyncio.to_thread(sess.stop, "已手动停止监控", "idle", disarm)
-        return web.json_response({"ok": True, "room": st, "rooms": self.manager.get_all_summaries()})
+        return web.json_response({"ok": True, "room": st, "rooms": tenant.manager.get_all_summaries()})
 
     async def _handle_room_update(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         try:
@@ -484,60 +669,283 @@ class LocalAppServer:
         except Exception:
             body = {}
         st = sess.update_task(body)
-        return web.json_response({"ok": True, "room": st, "rooms": self.manager.get_all_summaries()})
+        return web.json_response({"ok": True, "room": st, "rooms": tenant.manager.get_all_summaries()})
 
     async def _handle_room_remove(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        removed = await asyncio.to_thread(self.manager.remove_room, lid)
-        with self._pending_lock:
-            self._pending_by_room.pop(lid, None)
+        removed = await asyncio.to_thread(tenant.manager.remove_room, lid)
+        with tenant.pending_lock:
+            tenant.pending_by_room.pop(lid, None)
         return web.json_response({
             "ok": removed,
-            "rooms": self.manager.get_all_summaries(),
-            "next_room_id": self.manager.get_first_room_id(),
+            "rooms": tenant.manager.get_all_summaries(),
+            "next_room_id": tenant.manager.get_first_room_id(),
         })
 
     async def _handle_room_clear(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if sess:
             sess.clear_history()
         return web.json_response({"ok": True})
 
     async def _handle_record_start(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        res = await asyncio.to_thread(
-            sess.start_recording,
-            body.get("quality"),
-            body.get("format"),
-        )
+        res = await asyncio.to_thread(sess.start_recording, body.get("quality"), body.get("format"))
+        res["quota"] = self.db.get_user_recording_quota(user["id"])
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_record_stop(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         res = await asyncio.to_thread(sess.stop_recording)
+        res["quota"] = self.db.get_user_recording_quota(user["id"])
         return web.json_response(res)
 
     async def _handle_room_ranklist(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         refresh = request.query.get("refresh", "0") in ("1", "true", "yes")
         data = await asyncio.to_thread(sess.refresh_ranklist) if refresh else sess.stats.get_full_ranklist()
         return web.json_response({"ok": True, "ranklist": data})
 
+    async def _handle_room_pk_history(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        sess = tenant.manager.get_room(lid)
+        if sess:
+            return web.json_response({"ok": True, "pk": sess.pk.snapshot()})
+        matches = await asyncio.to_thread(self.db.get_room_pk_battles, user["id"], lid, 100)
+        wins = sum(1 for m in matches if m.get("status") == "finished" and m.get("result") == "win")
+        losses = sum(1 for m in matches if m.get("status") == "finished" and m.get("result") == "lose")
+        draws = sum(1 for m in matches if m.get("status") == "finished" and m.get("result") == "draw")
+        return web.json_response({
+            "ok": True,
+            "pk": {
+                "active": None,
+                "is_pk_active": False,
+                "matches": matches,
+                "total_matches": len(matches),
+                "wins": wins,
+                "losses": losses,
+                "draws": draws,
+            },
+        })
+
+    async def _handle_room_pk_clear(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        sess = tenant.manager.get_room(lid)
+        if sess:
+            deleted = await asyncio.to_thread(sess.pk.clear_history)
+            pk_snap = sess.pk.snapshot()
+        else:
+            deleted = await asyncio.to_thread(self.db.clear_room_pk_battles, user["id"], lid)
+            pk_snap = {"active": None, "is_pk_active": False, "matches": [], "total_matches": 0, "wins": 0, "losses": 0, "draws": 0}
+        return web.json_response({"ok": True, "deleted": deleted, "pk": pk_snap})
+
+    async def _handle_pk_battle_delete(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            pk_id = int(request.match_info["pk_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的 PK 记录 ID"}, status=400)
+        removed = await asyncio.to_thread(self.db.delete_pk_battle, user["id"], pk_id)
+        if not removed:
+            return web.json_response({"ok": False, "error": "未找到该 PK 记录"}, status=404)
+        sess = tenant.manager.get_room(removed["live_id"])
+        pk_snap = None
+        if sess is not None:
+            sess.pk.remove_match_by_battle_id(removed["battle_id"])
+            pk_snap = sess.pk.snapshot()
+        return web.json_response({"ok": True, "deleted": removed, "pk": pk_snap})
+
+    async def _handle_room_pk_resolve_names(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
+        sess = tenant.manager.get_room(lid)
+
+        def _do_resolve() -> int:
+            rows = self.db.get_room_pk_battles(user["id"], lid, limit=200)
+            resolved_cnt = 0
+            for r in rows:
+                parts = list(r.get("participants") or [])
+                changed = False
+                opp_names: list[str] = []
+                for p in parts:
+                    if not isinstance(p, dict) or p.get("is_self"):
+                        continue
+                    uid = str(p.get("uid") or "").strip()
+                    nick = str(p.get("nickname") or "").strip()
+                    if uid.isdigit() and (not nick or nick.startswith("主播#") or nick in ("未知对手", "等待识别对手")):
+                        prof = lookup_douyin_user_profile(uid, use_system_proxy=use_proxy)
+                        if prof.get("nickname"):
+                            p["nickname"] = prof["nickname"]
+                            if prof.get("display_id"):
+                                p["display_id"] = prof["display_id"]
+                            changed = True
+                            if sess is not None:
+                                sess.pk.register_anchor(uid=uid, nickname=prof["nickname"], display_id=prof.get("display_id", ""))
+                    if p.get("nickname"):
+                        opp_names.append(p["nickname"])
+                # Also handle rows where participants was empty but opponent_id is numeric
+                oid = str(r.get("opponent_id") or "").strip()
+                cur_oname = str(r.get("opponent_name") or "").strip()
+                new_oname = " / ".join(opp_names) if opp_names else cur_oname
+                if not changed and oid.isdigit() and (not cur_oname or cur_oname.startswith("主播#") or cur_oname in ("未知对手", "等待识别对手")):
+                    prof = lookup_douyin_user_profile(oid, use_system_proxy=use_proxy)
+                    if prof.get("nickname"):
+                        new_oname = prof["nickname"]
+                        changed = True
+                        if sess is not None:
+                            sess.pk.register_anchor(uid=oid, nickname=prof["nickname"], display_id=prof.get("display_id", ""))
+                if changed and new_oname:
+                    self.db.update_pk_battle_resolved_names(user["id"], lid, r["battle_id"], new_oname, parts if parts else None)
+                    resolved_cnt += 1
+            return resolved_cnt
+
+        cnt = await asyncio.to_thread(_do_resolve)
+        pk_snap = sess.pk.snapshot() if sess is not None else {
+            "active": None,
+            "is_pk_active": False,
+            "matches": self.db.get_room_pk_battles(user["id"], lid, limit=100),
+        }
+        return web.json_response({"ok": True, "resolved": cnt, "pk": pk_snap})
+
+    async def _handle_export_pk_csv(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        sess = tenant.manager.get_room(lid)
+        matches = sess.pk.snapshot().get("matches", []) if sess else await asyncio.to_thread(self.db.get_room_pk_battles, user["id"], lid, 300)
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow(["场次", "开始时间(北京时间)", "结束时间", "模式", "我方主播", "我方PK值", "对手主播", "对手PK值", "分差", "状态", "结果", "时长(秒)", "PK主题", "BattleID"])
+        st_map = {"active": "PK进行中", "punish": "惩罚阶段", "finished": "已结束"}
+        res_map = {"live": "进行中", "win": "胜", "lose": "负", "draw": "平"}
+        for m in matches:
+            writer.writerow([
+                f"#{m.get('match_no', '')}",
+                m.get("started_at", ""),
+                m.get("ended_at", "") or ("进行中" if m.get("status") != "finished" else ""),
+                m.get("mode_label", "1v1 PK"),
+                m.get("anchor_name", ""),
+                int(m.get("self_score") or 0),
+                m.get("opponent_name", ""),
+                int(m.get("opponent_score") or 0),
+                int(m.get("diff") or 0),
+                st_map.get(m.get("status", ""), m.get("status", "")),
+                res_map.get(m.get("result", ""), m.get("result", "")),
+                int(m.get("duration_sec") or 0),
+                m.get("theme", ""),
+                m.get("battle_id", ""),
+            ])
+        filename = f"douyin_pk_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        return web.Response(
+            text=buf.getvalue(),
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+
+    async def _handle_room_ecom(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        refresh = request.query.get("refresh", "0") in ("1", "true", "yes")
+        sess = tenant.manager.get_room(lid)
+        if sess:
+            data = await asyncio.to_thread(sess.refresh_ecom_cart, True) if refresh else sess.ecom.snapshot()
+            return web.json_response({"ok": True, "ecom": data})
+        rows = await asyncio.to_thread(self.db.get_room_ecom_products, user["id"], lid, 150)
+        return web.json_response({
+            "ok": True,
+            "ecom": {
+                "has_cart": bool(rows),
+                "cart_total": len(rows),
+                "tracked_count": len(rows),
+                "sold_out_count": sum(1 for x in rows if x.get("sold_out")),
+                "need_login_cookie": False,
+                "explaining": None,
+                "session_sales_units": sum(int(x.get("session_sales_delta") or 0) for x in rows),
+                "session_est_gmv": round(sum(float(x.get("session_gmv") or 0.0) for x in rows), 2),
+                "observed_total_sales": sum(int(x.get("sales_total") or 0) for x in rows),
+                "observed_total_gmv": round(sum(float(x.get("total_est_gmv") or 0.0) for x in rows), 2),
+                "order_event_count": 0,
+                "buy_intention_total": 0,
+                "shelf_top_metrics": [],
+                "last_sync_at": "",
+                "products": rows,
+            },
+        })
+
+    async def _handle_room_ecom_clear(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        sess = tenant.manager.get_room(lid)
+        if sess:
+            deleted = await asyncio.to_thread(sess.ecom.clear_history)
+            snap = sess.ecom.snapshot()
+        else:
+            deleted = await asyncio.to_thread(self.db.clear_room_ecom_products, user["id"], lid)
+            snap = {"has_cart": False, "cart_total": 0, "tracked_count": 0, "sold_out_count": 0, "products": [], "session_sales_units": 0, "session_est_gmv": 0.0, "observed_total_sales": 0, "observed_total_gmv": 0.0}
+        return web.json_response({"ok": True, "deleted": deleted, "ecom": snap})
+
+    async def _handle_export_ecom_csv(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        sess = tenant.manager.get_room(lid)
+        products = sess.ecom.snapshot().get("products", []) if sess else await asyncio.to_thread(self.db.get_room_ecom_products, user["id"], lid, 300)
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow(["橱窗序号", "商品标题", "核心卖点", "售价(元)", "原价(元)", "状态", "累计已售(件)", "本场新增销量(件)", "本场估算GMV(元)", "累计估算GMV(元)", "购买意向", "讲解次数", "最近更新", "商品PromotionID"])
+        for p in products:
+            st_lbl = "讲解中" if p.get("is_explaining") else ("已售罄" if p.get("sold_out") else "在售")
+            writer.writerow([
+                p.get("index", 0) or "-",
+                p.get("title", ""),
+                p.get("elastic_title", ""),
+                f"{float(p.get('price') or 0):.2f}",
+                f"{float(p.get('regular_price') or 0):.2f}",
+                st_lbl,
+                int(p.get("sales_total") or 0),
+                int(p.get("session_sales_delta") or 0),
+                f"{float(p.get('session_gmv') or 0):.2f}",
+                f"{float(p.get('total_est_gmv') or 0):.2f}",
+                int(p.get("buy_intention") or 0),
+                int(p.get("explain_count") or 0),
+                p.get("updated_at", ""),
+                p.get("promotion_id", ""),
+            ])
+        filename = f"douyin_ecom_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        return web.Response(
+            text=buf.getvalue(),
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+
     async def _handle_switches(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         try:
             body = await request.json()
         except Exception:
@@ -547,87 +955,515 @@ class LocalAppServer:
             patch["switches"] = body["switches"]
         if isinstance(body.get("options"), dict):
             patch["options"] = body["options"]
-        cfg = self.config.update(patch)
-        await self._broadcast_json({"kind": "config", "data": cfg})
+        cfg = tenant.config.update(patch)
+        await tenant.broadcast_json({"kind": "config", "data": cfg})
         return web.json_response({"ok": True, "config": cfg})
 
     async def _handle_config(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        cfg = self.config.update(body)
+        cookie_diag = None
         if "cookie" in body:
-            self.manager.reload_cookie(cfg.get("cookie") or "")
-        await self._broadcast_json({"kind": "config", "data": cfg})
-        return web.json_response({"ok": True, "config": cfg})
+            normalized = normalize_cookie_input(str(body.get("cookie") or ""))
+            body["cookie"] = normalized
+            cookie_diag = validate_cookie_string(normalized, test_network=False)
+        cfg = tenant.config.update(body)
+        if "cookie" in body:
+            tenant.manager.reload_cookie(cfg.get("cookie") or "")
+        await tenant.broadcast_json({"kind": "config", "data": cfg})
+        return web.json_response({"ok": True, "config": cfg, "cookie_diag": cookie_diag})
 
     async def _handle_validate_cookie(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        cookie_str = str(body.get("cookie") if body.get("cookie") is not None else self.config.get_cookie())
+        cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_cookie())
         test_network = bool(body.get("test_network", True))
-        use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
+        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
         result = await asyncio.to_thread(validate_cookie_string, cookie_str, test_network, use_proxy)
         return web.json_response({"ok": True, "result": result})
 
     async def _handle_auto_guest_cookie(self, request: web.Request) -> web.Response:
-        use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
+        _, tenant = self._require_user(request)
+        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
         try:
             res = await asyncio.to_thread(auto_fetch_guest_cookie, use_proxy)
             ck = res.get("cookie") or ""
             if ck:
-                cfg = self.config.update({"cookie": ck})
-                self.manager.reload_cookie(ck)
-                await self._broadcast_json({"kind": "config", "data": cfg})
+                cfg = tenant.config.update({"cookie": ck})
+                tenant.manager.reload_cookie(ck)
+                await tenant.broadcast_json({"kind": "config", "data": cfg})
             else:
-                cfg = self.config.public_snapshot()
+                cfg = tenant.config.public_snapshot()
             return web.json_response({"ok": True, "result": res, "config": cfg})
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     async def _handle_ffmpeg_check(self, request: web.Request) -> web.Response:
-        preferred = str(request.query.get("path") or self.config.get_recorder_config().get("ffmpeg_path") or "")
-        info = await asyncio.to_thread(check_ffmpeg_status, preferred)
+        self._require_user(request)
+        info = await asyncio.to_thread(check_ffmpeg_status, "")
         return web.json_response({"ok": True, "ffmpeg": info})
 
-    async def _handle_open_rec_dir(self, request: web.Request) -> web.Response:
-        save_dir = self.config.get_recorder_config().get("save_dir") or str(get_default_recordings_dir())
-        p = Path(save_dir)
-        p.mkdir(parents=True, exist_ok=True)
-        try:
-            if sys.platform == "win32":
-                os.startfile(str(p))
-            return web.json_response({"ok": True, "path": str(p)})
-        except Exception as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=500)
-
-    async def _handle_window_pin(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        enabled = bool(body.get("enabled", False))
-        res = win32_set_topmost(self.window_title, enabled)
-        return web.json_response(res)
-
     async def _handle_clipboard_read(self, request: web.Request) -> web.Response:
-        text = await asyncio.to_thread(win32_clipboard_read)
-        return web.json_response({"ok": True, "text": text})
+        return web.json_response({"ok": False, "error": "browser_clipboard"})
 
     async def _handle_clipboard_write(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": False, "error": "browser_clipboard"})
+
+    # ---------- User Recordings Management ----------
+
+    async def _handle_list_recordings(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        items = await asyncio.to_thread(self.db.sync_user_recordings, user["id"])
+        quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+        return web.json_response({"ok": True, "recordings": items, "quota": quota})
+
+    def _resolve_user_recording_file(self, user_id: int, rec_id_str: str) -> tuple[dict[str, Any], Path]:
+        try:
+            rec_id = int(rec_id_str)
+        except ValueError:
+            raise web.HTTPBadRequest(text="无效的录制 ID")
+        row = self.db.get_user_recording_row(user_id, rec_id)
+        if not row:
+            raise web.HTTPNotFound(text="录制文件不存在或无权访问")
+        rec_dir = self.db.get_user_recordings_dir(user_id)
+        target = Path(row["file_path"]).resolve()
+        if target.parent != rec_dir or not target.is_file():
+            raise web.HTTPNotFound(text="磁盘文件已不存在")
+        return row, target
+
+    @staticmethod
+    def _mime_for_video(fmt: str, filename: str) -> str:
+        ext = (fmt or Path(filename).suffix.lstrip(".")).lower()
+        if ext == "mp4":
+            return "video/mp4"
+        if ext == "ts":
+            return "video/mp2t"
+        if ext == "flv":
+            return "video/x-flv"
+        return "application/octet-stream"
+
+    async def _handle_download_recording(self, request: web.Request) -> web.StreamResponse:
+        user, _ = self._require_user(request)
+        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
+        from urllib.parse import quote
+        fname = row["filename"]
+        disp = f"attachment; filename*=UTF-8''{quote(fname)}"
+        mime = self._mime_for_video(row.get("fmt", ""), fname)
+        # Zero-copy kernel sendfile via Nginx X-Accel-Redirect (0% Python CPU while downloading!)
+        if request.headers.get("X-Accel-Supported") == "1":
+            internal_uri = f"/_internal_recordings/user_{user['id']}/{quote(target.name)}"
+            return web.Response(
+                status=200,
+                headers={
+                    "X-Accel-Redirect": internal_uri,
+                    "Content-Type": mime,
+                    "Content-Disposition": disp,
+                },
+            )
+        return web.FileResponse(target, headers={"Content-Disposition": disp, "Content-Type": mime})
+
+    async def _handle_stream_recording(self, request: web.Request) -> web.StreamResponse:
+        user, _ = self._require_user(request)
+        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
+        from urllib.parse import quote
+        mime = self._mime_for_video(row.get("fmt", ""), target.name)
+        if request.headers.get("X-Accel-Supported") == "1":
+            internal_uri = f"/_internal_recordings/user_{user['id']}/{quote(target.name)}"
+            return web.Response(
+                status=200,
+                headers={
+                    "X-Accel-Redirect": internal_uri,
+                    "Content-Type": mime,
+                    "Content-Disposition": "inline",
+                },
+            )
+        return web.FileResponse(target, headers={"Content-Type": mime})
+
+    async def _handle_delete_recording(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rec_id = int(request.match_info["rec_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
+        try:
+            res = await asyncio.to_thread(self.db.delete_user_recording, user["id"], rec_id)
+            quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+            return web.json_response({**res, "quota": quota})
+        except FileNotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    # ---------- 7-Day Monitoring History Analytics ----------
+
+    async def _handle_history_rooms(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        max_days = int(user["tier_limits"].get("history_days", 7))
+        try:
+            days = max(1, min(max_days, int(request.query.get("days") or 7)))
+        except ValueError:
+            days = 7
+        # Flush active running sessions first so the user sees up-to-the-minute data!
+        active_summaries = {r["live_id"]: r for r in tenant.manager.get_all_summaries()}
+        for lid, summ in active_summaries.items():
+            if summ.get("running"):
+                s = tenant.manager.get_room(lid)
+                if s:
+                    s._flush_history_to_db(write_snapshot=False, ended=False)
+
+        db_rooms = await asyncio.to_thread(self.db.get_user_all_history_rooms, user["id"], days)
+        saved_map = {r["live_id"]: r for r in tenant.config.get_saved_rooms() if r.get("live_id")}
+        recent_list = tenant.config.snapshot().get("recent_rooms") or []
+        recent_map = {r["live_id"]: r for r in recent_list if isinstance(r, dict) and r.get("live_id")}
+
+        by_id: dict[str, dict[str, Any]] = {}
+        for r in db_rooms:
+            lid = r["live_id"]
+            summ = active_summaries.get(lid) or {}
+            by_id[lid] = {
+                **r,
+                "is_saved": lid in saved_map,
+                "is_running": bool(summ.get("running", False)),
+                "status": summ.get("status", "history") if lid in saved_map else "history",
+                "in_recent": lid in recent_map,
+            }
+
+        # Merge recent historical rooms that might have been monitored earlier or have no DB rows yet
+        for r in recent_list:
+            lid = str(r.get("live_id") or "").strip()
+            if not lid:
+                continue
+            if lid not in by_id:
+                summ = active_summaries.get(lid) or {}
+                by_id[lid] = {
+                    "live_id": lid,
+                    "anchor_name": r.get("anchor_name") or f"直播间 {lid}",
+                    "room_title": r.get("room_title") or "",
+                    "session_count": 0,
+                    "total_sessions": 0,
+                    "snapshot_count": 0,
+                    "pk_count": 0,
+                    "pk_wins": 0,
+                    "pk_losses": 0,
+                    "pk_draws": 0,
+                    "pk_max_score": 0,
+                    "pk_total_score": 0,
+                    "max_peak_viewers": 0,
+                    "max_soundwave": 0,
+                    "sum_session_diamonds": 0,
+                    "total_session_diamonds": 0,
+                    "max_gifters": 0,
+                    "sum_chats": 0,
+                    "total_uptime_sec": 0,
+                    "last_ts": 0.0,
+                    "last_started_at": "历史记录",
+                    "has_history_data": False,
+                    "is_saved": lid in saved_map,
+                    "is_running": bool(summ.get("running", False)),
+                    "status": summ.get("status", "history") if lid in saved_map else "history",
+                    "in_recent": True,
+                }
+            else:
+                if by_id[lid]["anchor_name"].startswith("直播间 ") and r.get("anchor_name"):
+                    by_id[lid]["anchor_name"] = r["anchor_name"]
+
+        # Merge currently saved rooms
+        for lid, sr in saved_map.items():
+            if lid not in by_id:
+                summ = active_summaries.get(lid) or {}
+                by_id[lid] = {
+                    "live_id": lid,
+                    "anchor_name": sr.get("anchor_name") or sr.get("alias") or f"直播间 {lid}",
+                    "room_title": sr.get("room_title") or "",
+                    "session_count": 0,
+                    "total_sessions": 0,
+                    "snapshot_count": 0,
+                    "pk_count": 0,
+                    "pk_wins": 0,
+                    "pk_losses": 0,
+                    "pk_draws": 0,
+                    "pk_max_score": 0,
+                    "pk_total_score": 0,
+                    "max_peak_viewers": 0,
+                    "max_soundwave": 0,
+                    "sum_session_diamonds": 0,
+                    "total_session_diamonds": 0,
+                    "max_gifters": 0,
+                    "sum_chats": 0,
+                    "total_uptime_sec": 0,
+                    "last_ts": 0.0,
+                    "last_started_at": "暂无记录",
+                    "has_history_data": False,
+                    "is_saved": True,
+                    "is_running": bool(summ.get("running", False)),
+                    "status": summ.get("status", "idle"),
+                    "in_recent": lid in recent_map,
+                }
+
+        all_rooms = list(by_id.values())
+        all_rooms.sort(key=lambda x: (
+            0 if x["is_running"] else (1 if x["has_history_data"] else 2),
+            -float(x.get("last_ts") or 0.0),
+        ))
+        return web.json_response({"ok": True, "days": days, "rooms": all_rooms})
+
+    async def _handle_history_room_delete(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        if not lid:
+            return web.json_response({"ok": False, "error": "无效的房间号"}, status=400)
+        scope = str(request.query.get("scope") or "all").strip().lower()
+        days_arg: int | None = None
+        if scope == "window":
+            try:
+                days_arg = max(1, min(30, int(request.query.get("days") or 7)))
+            except ValueError:
+                days_arg = 7
+        remove_recent = request.query.get("remove_recent", "1") not in ("0", "false", "no")
+
+        # If this room is currently loaded in memory, reset its active DB session pointer & PK history cleanly
+        sess = tenant.manager.get_room(lid)
+        if sess is not None:
+            with sess._lock:
+                sess._db_session_id = None
+            if days_arg is None:
+                await asyncio.to_thread(sess.pk.clear_history)
+                await asyncio.to_thread(sess.ecom.clear_history)
+
+        deleted = await asyncio.to_thread(self.db.delete_room_history, user["id"], lid, days_arg)
+        removed_recent = False
+        if days_arg is None and remove_recent:
+            removed_recent = tenant.config.remove_recent_room(lid)
+            if removed_recent:
+                await tenant.broadcast_json({"kind": "config", "data": tenant.config.public_snapshot()})
+
+        return web.json_response({
+            "ok": True,
+            "live_id": lid,
+            "scope": scope,
+            "deleted": deleted,
+            "removed_recent": removed_recent,
+            "config": tenant.config.public_snapshot(),
+        })
+
+    async def _handle_history_session_delete(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            sid = int(request.match_info["session_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的场次 ID"}, status=400)
+        # Ensure any live session holding this sid resets it cleanly
+        for r in tenant.manager.get_all_summaries():
+            s = tenant.manager.get_room(r["live_id"])
+            if s is not None:
+                with s._lock:
+                    if s._db_session_id == sid:
+                        s._db_session_id = None
+        deleted = await asyncio.to_thread(self.db.delete_monitor_session, user["id"], sid)
+        return web.json_response({"ok": True, "session_id": sid, "deleted": deleted})
+
+    async def _handle_recent_room_delete(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        also_history = request.query.get("delete_history", "0") in ("1", "true", "yes")
+        removed = tenant.config.remove_recent_room(lid)
+        deleted = None
+        if also_history and lid:
+            sess = tenant.manager.get_room(lid)
+            if sess is not None:
+                with sess._lock:
+                    sess._db_session_id = None
+                await asyncio.to_thread(sess.pk.clear_history)
+            deleted = await asyncio.to_thread(self.db.delete_room_history, user["id"], lid, None)
+        cfg = tenant.config.public_snapshot()
+        await tenant.broadcast_json({"kind": "config", "data": cfg})
+        return web.json_response({"ok": True, "removed": removed, "deleted": deleted, "config": cfg})
+
+    async def _handle_recent_rooms_clear(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        cnt = tenant.config.clear_recent_rooms()
+        cfg = tenant.config.public_snapshot()
+        await tenant.broadcast_json({"kind": "config", "data": cfg})
+        return web.json_response({"ok": True, "cleared": cnt, "config": cfg})
+
+    async def _handle_history_room_detail(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = request.match_info["live_id"]
+        max_days = int(user["tier_limits"].get("history_days", 7))
+        try:
+            days = max(1, min(max_days, int(request.query.get("days") or 7)))
+        except ValueError:
+            days = 7
+        sess = tenant.manager.get_room(lid)
+        if sess and sess.get_summary().get("running"):
+            sess._flush_history_to_db(write_snapshot=False, ended=False)
+        data = await asyncio.to_thread(self.db.get_room_history, user["id"], lid, days)
+        return web.json_response({"ok": True, **data})
+
+    async def _handle_history_export_csv(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        lid = request.match_info["live_id"]
+        try:
+            days = max(1, min(30, int(request.query.get("days") or 7)))
+        except ValueError:
+            days = 7
+        data = await asyncio.to_thread(self.db.get_room_history, user["id"], lid, days)
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow(["日期", "监控场次", "最高在线", "峰值总音浪", "本场新增音浪", "估算新增流水(元)", "峰值送礼人数", "累计弹幕", "累计新增点赞", "监控时长(秒)"])
+        for d in data.get("daily") or []:
+            writer.writerow([
+                d["date"], d["sessions"], d["peak_viewers"], d["max_soundwave"],
+                d["session_diamonds"], f"{d['session_diamonds'] / 10.0:.1f}",
+                d["max_gifters"], d["chat_count"], d["session_likes"], d["uptime_sec"],
+            ])
+        filename = f"douyin_history_{lid}_{days}d.csv"
+        return web.Response(
+            text=buf.getvalue(),
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+
+    # ---------- Admin Management Handlers ----------
+
+    async def _handle_admin_overview(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        stats = await asyncio.to_thread(self.db.get_admin_stats)
+        active_monitors = 0
+        active_recordings = 0
+        with self._tenants_lock:
+            for t in self._tenants.values():
+                for r in t.manager.get_all_summaries():
+                    if r.get("running"):
+                        active_monitors += 1
+                    if (r.get("recording") or {}).get("recording"):
+                        active_recordings += 1
+        stats["active_monitors"] = active_monitors
+        stats["active_recordings"] = active_recordings
+        return web.json_response({"ok": True, "stats": stats, "tiers": TIER_CONFIG})
+
+    async def _handle_admin_list_users(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        users = await asyncio.to_thread(self.db.list_users_admin)
+        with self._tenants_lock:
+            for u in users:
+                t = self._tenants.get(u["id"])
+                running_cnt = 0
+                rec_cnt = 0
+                if t:
+                    for r in t.manager.get_all_summaries():
+                        if r.get("running"):
+                            running_cnt += 1
+                        if (r.get("recording") or {}).get("recording"):
+                            rec_cnt += 1
+                u["running_monitors"] = running_cnt
+                u["active_recordings"] = rec_cnt
+        return web.json_response({"ok": True, "users": users, "tiers": TIER_CONFIG})
+
+    async def _handle_admin_update_user(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            target_uid = int(request.match_info["user_id"])
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "参数无效"}, status=400)
+        try:
+            updated = await asyncio.to_thread(
+                self.db.admin_update_user,
+                target_uid,
+                body.get("tier"),
+                body.get("role"),
+                body.get("is_active") if "is_active" in body else None,
+                admin["id"],
+            )
+            if not updated["is_active"]:
+                await self.teardown_tenant(target_uid)
+            return web.json_response({"ok": True, "user": updated})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_admin_reset_password(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        try:
+            target_uid = int(request.match_info["user_id"])
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "参数无效"}, status=400)
+        try:
+            await asyncio.to_thread(self.db.admin_reset_password, target_uid, str(body.get("new_password") or ""))
+            return web.json_response({"ok": True})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_admin_delete_user(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            target_uid = int(request.match_info["user_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的用户 ID"}, status=400)
+        try:
+            await self.teardown_tenant(target_uid)
+            await asyncio.to_thread(self.db.admin_delete_user, target_uid, admin["id"])
+            return web.json_response({"ok": True})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_admin_list_invites(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        codes = await asyncio.to_thread(self.db.list_invite_codes)
+        return web.json_response({"ok": True, "invites": codes})
+
+    async def _handle_admin_create_invites(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        ok = await asyncio.to_thread(win32_clipboard_write, str(body.get("text") or ""))
-        return web.json_response({"ok": ok})
+        codes = await asyncio.to_thread(
+            self.db.create_invite_codes,
+            admin["id"],
+            int(body.get("count") or 1),
+            int(body.get("max_uses") or 1),
+            str(body.get("grant_tier") or "normal"),
+            str(body.get("note") or ""),
+            int(body.get("expires_days") or 0),
+        )
+        return web.json_response({"ok": True, "created": codes, "invites": self.db.list_invite_codes()})
+
+    async def _handle_admin_toggle_invite(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        try:
+            cid = int(request.match_info["code_id"])
+            body = await request.json()
+            item = await asyncio.to_thread(self.db.toggle_invite_code, cid, bool(body.get("is_active")))
+            return web.json_response({"ok": True, "invite": item})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_admin_delete_invite(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        try:
+            cid = int(request.match_info["code_id"])
+            await asyncio.to_thread(self.db.delete_invite_code, cid)
+            return web.json_response({"ok": True})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    # ---------- CSV Exports (Per-User Isolated) ----------
 
     async def _handle_export_csv(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         history = sess.get_history(limit=sess.MAX_HISTORY) if sess else []
         buf = io.StringIO()
         buf.write("\ufeff")
@@ -635,7 +1471,7 @@ class LocalAppServer:
         writer.writerow(["ID", "时间", "类型", "用户昵称", "财富等级", "粉丝团等级", "内容"])
         type_names = {
             "chat": "聊天弹幕", "gift": "礼物", "like": "点赞", "member": "进场",
-            "fansclub": "粉丝团", "stats": "观看统计", "social": "关注/分享", "system": "系统",
+            "fansclub": "粉丝团", "pk": "PK战况", "ecom": "小黄车", "stats": "观看统计", "social": "关注/分享", "system": "系统",
         }
         for ev in history:
             u = ev.get("user") or {}
@@ -655,18 +1491,20 @@ class LocalAppServer:
         )
 
     async def _handle_export_ranklist_csv(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
         lid = request.match_info["live_id"]
-        sess = self.manager.get_room(lid)
+        sess = tenant.manager.get_room(lid)
         rk = sess.stats.get_full_ranklist() if sess else {"items": []}
         buf = io.StringIO()
         buf.write("\ufeff")
         writer = csv.writer(buf)
-        writer.writerow(["排名", "抖音昵称", "抖音号", "用户ID", "财富等级", "贡献值(音浪)", "占比(%)", "估算流水(元)"])
+        writer.writerow(["排名", "抖音昵称", "抖音号", "用户ID", "财富等级", "贡献值(音浪)", "本场实时新增(音浪)", "占比(%)", "估算流水(元)"])
         for item in rk.get("items") or []:
             sc = int(item.get("score") or 0)
+            sd = int(item.get("session_diamonds") or 0)
             writer.writerow([
                 item.get("display_rank", ""), item.get("nickname", ""), item.get("display_id", ""),
-                item.get("user_id", ""), item.get("pay_level", 0), sc,
+                item.get("user_id", ""), item.get("pay_level", 0), sc, sd,
                 item.get("share_pct", 0.0), f"{sc / 10.0:.1f}",
             ])
         filename = f"douyin_ranklist_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"

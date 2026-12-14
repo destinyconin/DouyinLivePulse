@@ -19,6 +19,8 @@ DEFAULT_SWITCHES: dict[str, bool] = {
     "like": True,       # 点赞动态
     "member": True,     # 进场动态
     "fansclub": True,   # 粉丝团动态（总人数/入团/升级/点亮）
+    "pk": True,         # PK 战况与比分动态
+    "ecom": True,       # 直播小黄车卖货动态
     "stats": True,      # 当前观看人数 / 累计观看人数统计与看板
     "social": True,     # 关注 / 分享动态
 }
@@ -125,7 +127,7 @@ class ConfigManager:
             target["theme"] = "light"
         if isinstance(incoming.get("recent_rooms"), list):
             cleaned = []
-            for item in incoming["recent_rooms"][:15]:
+            for item in incoming["recent_rooms"][:50]:
                 if isinstance(item, dict) and item.get("live_id"):
                     cleaned.append({
                         "live_id": str(item["live_id"]),

@@ -1,31 +1,37 @@
-# 抖韵直播看板 · Douyin Live Pulse (v2.0.0)
+# 抖韵直播看板 · Douyin Live Pulse (v3.0.0)
 
-基于 `cv-cat/DouYin_Spider` 直播核心协议（纯 Python 签名 + Protobuf WebSocket）封装的轻量级 Windows 新拟态多房间直播监控与录制桌面应用。
+多租户云端版抖音直播实时监控、精准音浪与送礼人数统计、**实时 PK 战况与对手抖音昵称自动识别**、**直播小黄车卖货与估算 GMV 看板**、7 天历史数据分析与 24h 后台 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体）。
 
-## 核心能力（v2.0.0）
+## v3.0.0 核心能力
 
-- **多直播间并发监控**：支持同时添加与监控多个直播间，顶部多房间拟态标签栏实时呈现每个房间的在线人数、录制红点与倒计时，支持「单房详情」与「多房总览」一键切换。
-- **定时时段监控 + 下播超时自动停止**：每个房间可独立配置「定时开始/结束时段（支持跨午夜与每日循环）」以及「下播后 N 分钟（默认 30 分钟）仍未复播自动停止监控」，复播时无缝重连并自动开新分段续录。
-- **FFmpeg 零转码直播录制**：自动检测系统/自定义 `ffmpeg.exe`，采用 `-c copy` 原画/超清/高清/标清多路并发录制，默认使用防损坏分段式 MP4（同时支持 TS / FLV），优雅封包不损坏视频。
-- **200 万+ 超大房抗卡死与精准校准**：内置 18 秒无数据帧断线看门狗、节点切换自动重连、30 秒 REST 权威人数与总赞校准、前端 rAF 合并节流与高频点赞/进场 UI 聚合保护（后台全量计数精确不丢）。
-- **直播间贡献榜 + 总音浪反推 + 粉丝团全景**：自动拉取 Top 200 真实抖音昵称贡献榜（彻底过滤“热心观众”），按个人贡献值累加反推总音浪与估算流水；粉丝团同步解析总团员数、本场入团、升级、点亮与活跃团员去重统计。
-- **全功能独立开关 + 内置自动获取 Cookie + 右键粘贴菜单**：内置 Edge WebView2 网页登录自动捕获完整 Cookie（含 HttpOnly 登录态），修复窗口置顶卡死（纯 Win32 异步置顶），所有输入框均支持新拟态右键粘贴/复制/剪切菜单。
+- **多租户账号与邀请码注册体系（SQLite WAL 严格隔离）**
+  - 管理员专属邀请码发放（支持次数、有效期、赋予等级与备注），PBKDF2-SHA256 密码哈希 + `HttpOnly` 持久化会话；
+  - 会员等级配额（普通会员 1 录制 / 3 房间、专业会员 10 录制 / 10 房间、尊享会员 / 管理员无限），完整管理员控制台。
+- **直播小黄车卖货看板（实时商品橱窗 + 销量 + 估算 GMV）**
+  - 融合抖音直播间商品橱窗接口（真实售价 / 原价 / 库存 / 售罄状态）与实时讲解弹窗接口（`hot_atmosphere.sale_num` 真实累计已售件数）及全套电商 WebSocket 消息（`LiveShoppingMessage`、`ProductChangeMessage`、`LiveEcomMessage`、`VideoLiveGoodsOrderMessage`、`EcomBuyIntentionMessage`、`ShelfTradeDataMessage`）；
+  - 实时呈现正在讲解商品焦点卡、本场新增销量与估算 GMV、已捕捉累计 GMV、全量商品搜索筛选与 CSV 导出，并自动持久化至 `ecom_products` 表。
+- **实时 PK 战况看板（每场分开记录 + 自动识别对手真实抖音昵称）**
+  - 解析 `LinkMicBattle`、`LinkMicMethod`、`LinkMicArmies`、`LinkMicBattleFinish`、`LinkMicBattlePunish`、`LinkmicTeamfight`、`LinkmicUIMessage` 等全协议消息，兼容 1v1 / 2v2 团战 / 多人混战；
+  - 内置缓存的异步抖音用户信息解析器（自动将对手 `user_id` 反查为真实抖音昵称与抖音号），支持动态占比血条、倒计时、双方 MVP、每场独立入库归档、单条删除与 CSV 导出。
+- **精准音浪与送礼人数统计 + 云端 Cookie 智能解锁**
+  - 贡献榜 Top 200 与实时礼物连击高水位去重融合，彻底剔除 0 音浪观众；
+  - 支持直接整段粘贴浏览器 F12 `Copy as cURL (bash/cmd)`、Cookie-Editor JSON 或 Netscape cookies 自动提取包含 `HttpOnly` `sessionid` 的完整登录态。
+- **24h 后台定时监控录制 + 秒开播放 + Nginx 零拷贝下载**
+  - 服务端按北京时间后台定时启停与下播超时自动停止，关闭网页照常运行；
+  - FFmpeg `-c copy` 零转码录制并在停录时自动执行无损 `faststart` 重封装（彻底解决 MP4 播放转圈），支持 Nginx `X-Accel-Redirect` 零拷贝直出下载与在线 Range 拖动播放。
+- **近一周数据分析 & 折叠汉堡式历史房间管理**
+  - 顶部折叠汉堡框统一管理所有历史监控过的房间（含已移除房间），支持单独查看、一键重新监控与按房间/单场次永久删除数据；
+  - 统一标签页整合按日汇总、监控场次、PK 对阵战绩与小黄车卖货历史。
 
-## 源码运行
+## 云端 / 本地部署运行
 
-```powershell
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-python run_app.py
+python run_app.py --server-only --port 8090
 ```
 
-## 一键打包 `.exe` 与 `Setup.exe` 安装程序
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build\build_all.ps1
-```
-
-产物位置：
-- 绿色便携目录：`dist\DouyinLivePulse\DouyinLivePulse.exe`
-- Windows 安装程序：`release\DouyinLivePulse_Setup_v2.0.0.exe`
+启动后将自动初始化 `data/pulse.db` 与默认管理员账号（可通过环境变量 `PULSE_ADMIN_PASSWORD` 指定初始密码）。
 
 > **免责声明**：本工具仅用于学习、技术研究与个人直播间数据观测，请遵守相关法律法规及平台服务条款。

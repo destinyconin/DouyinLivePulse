@@ -1,0 +1,1642 @@
+# -*- coding: utf-8 -*-
+"""
+SQLite (WAL) database layer for Douyin Live Pulse Multi-Tenant Web Edition.
+Handles:
+- User accounts, PBKDF2-SHA256 password hashing, persistent DB sessions
+- Admin-only invite codes (single/multi-use, expiry, granted tier)
+- Membership tier quotas (normal: max 1 saved recording, pro: 10, vip/admin: unlimited)
+- Per-user isolated recordings metadata & disk cleanup
+- 7-day live room monitoring sessions & 1-minute time-series snapshots
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from loguru import logger
+
+from app.paths import get_bundle_root
+
+BJ_TZ = ZoneInfo("Asia/Shanghai")
+
+TIER_CONFIG: dict[str, dict[str, Any]] = {
+    "normal": {
+        "key": "normal",
+        "label": "普通会员",
+        "max_recordings": 1,
+        "max_rooms": 3,
+        "history_days": 7,
+        "desc": "最多保存 1 个录制视频（删旧录新）、同时监控 3 个直播间、查看近 7 天数据",
+    },
+    "pro": {
+        "key": "pro",
+        "label": "专业会员",
+        "max_recordings": 10,
+        "max_rooms": 10,
+        "history_days": 7,
+        "desc": "最多保存 10 个录制视频、同时监控 10 个直播间、查看近 7 天数据",
+    },
+    "vip": {
+        "key": "vip",
+        "label": "尊享会员",
+        "max_recordings": -1,
+        "max_rooms": -1,
+        "history_days": 30,
+        "desc": "不限录制视频保存数量、不限并发监控房间数、全功能开放",
+    },
+}
+
+
+def now_bj() -> datetime:
+    return datetime.now(BJ_TZ)
+
+
+def now_bj_str() -> str:
+    return now_bj().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000)
+    return f"pbkdf2_sha256$200000${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        parts = str(stored or "").split("$")
+        if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+            return False
+        iters = int(parts[1])
+        salt = parts[2]
+        expected = parts[3]
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iters)
+        return hmac.compare_digest(dk.hex(), expected)
+    except Exception:
+        return False
+
+
+def get_tier_info(tier: str, role: str = "user") -> dict[str, Any]:
+    if role == "admin":
+        return {
+            "key": "admin",
+            "label": "管理员",
+            "max_recordings": -1,
+            "max_rooms": -1,
+            "history_days": 30,
+            "desc": "系统管理员 · 不限录制与监控配额",
+        }
+    return dict(TIER_CONFIG.get(tier, TIER_CONFIG["normal"]))
+
+
+class Database:
+    """Thread-safe SQLite WAL database manager."""
+
+    SESSION_TTL_SEC = 14 * 86400
+
+    def __init__(self, db_path: Path | None = None, recordings_root: Path | None = None) -> None:
+        base_data = get_bundle_root() / "data"
+        base_data.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path or (base_data / "pulse.db")
+        self.recordings_root = recordings_root or (base_data / "recordings")
+        self.recordings_root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=20.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    tier TEXT NOT NULL DEFAULT 'normal',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    last_login_at REAL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+                CREATE TABLE IF NOT EXISTS invite_codes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    created_by INTEGER,
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    grant_tier TEXT NOT NULL DEFAULT 'normal',
+                    note TEXT NOT NULL DEFAULT '',
+                    expires_at REAL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    anchor_name TEXT NOT NULL DEFAULT '',
+                    filename TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    fmt TEXT NOT NULL DEFAULT 'mp4',
+                    quality TEXT NOT NULL DEFAULT '',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'recording',
+                    started_at REAL NOT NULL,
+                    ended_at REAL DEFAULT 0,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_rec_user_time ON recordings(user_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS monitor_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    anchor_name TEXT NOT NULL DEFAULT '',
+                    room_title TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL,
+                    ended_at REAL DEFAULT 0,
+                    peak_viewers INTEGER NOT NULL DEFAULT 0,
+                    total_viewers INTEGER NOT NULL DEFAULT 0,
+                    total_likes INTEGER NOT NULL DEFAULT 0,
+                    session_likes INTEGER NOT NULL DEFAULT 0,
+                    total_soundwave INTEGER NOT NULL DEFAULT 0,
+                    session_diamonds INTEGER NOT NULL DEFAULT 0,
+                    gifter_count INTEGER NOT NULL DEFAULT 0,
+                    session_gifter_count INTEGER NOT NULL DEFAULT 0,
+                    gift_units INTEGER NOT NULL DEFAULT 0,
+                    chat_count INTEGER NOT NULL DEFAULT 0,
+                    fansclub_count INTEGER NOT NULL DEFAULT 0,
+                    uptime_sec INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_msess_user_room ON monitor_sessions(user_id, live_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS monitor_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    session_id INTEGER,
+                    ts REAL NOT NULL,
+                    viewers INTEGER NOT NULL DEFAULT 0,
+                    total_viewers INTEGER NOT NULL DEFAULT 0,
+                    total_likes INTEGER NOT NULL DEFAULT 0,
+                    soundwave INTEGER NOT NULL DEFAULT 0,
+                    session_diamonds INTEGER NOT NULL DEFAULT 0,
+                    gifter_count INTEGER NOT NULL DEFAULT 0,
+                    danmu_rate REAL NOT NULL DEFAULT 0,
+                    gift_units INTEGER NOT NULL DEFAULT 0,
+                    chat_count INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_msnap_user_room_ts ON monitor_snapshots(user_id, live_id, ts);
+
+                CREATE TABLE IF NOT EXISTS pk_battles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    battle_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL DEFAULT '',
+                    mode_label TEXT NOT NULL DEFAULT '1v1 PK',
+                    theme TEXT NOT NULL DEFAULT '',
+                    anchor_id TEXT NOT NULL DEFAULT '',
+                    anchor_name TEXT NOT NULL DEFAULT '',
+                    opponent_id TEXT NOT NULL DEFAULT '',
+                    opponent_name TEXT NOT NULL DEFAULT '',
+                    self_score INTEGER NOT NULL DEFAULT 0,
+                    opponent_score INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    result TEXT NOT NULL DEFAULT 'live',
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    started_at REAL NOT NULL,
+                    ended_at REAL DEFAULT 0,
+                    participants_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    UNIQUE(user_id, live_id, battle_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pk_user_room_time ON pk_battles(user_id, live_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS ecom_products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    promotion_id TEXT NOT NULL,
+                    product_id TEXT NOT NULL DEFAULT '',
+                    cart_index INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '',
+                    elastic_title TEXT NOT NULL DEFAULT '',
+                    cover TEXT NOT NULL DEFAULT '',
+                    price REAL NOT NULL DEFAULT 0,
+                    regular_price REAL NOT NULL DEFAULT 0,
+                    price_header TEXT NOT NULL DEFAULT '',
+                    in_stock INTEGER NOT NULL DEFAULT 1,
+                    sales_total INTEGER NOT NULL DEFAULT 0,
+                    session_sales INTEGER NOT NULL DEFAULT 0,
+                    session_gmv REAL NOT NULL DEFAULT 0,
+                    buy_intention INTEGER NOT NULL DEFAULT 0,
+                    explain_count INTEGER NOT NULL DEFAULT 0,
+                    detail_url TEXT NOT NULL DEFAULT '',
+                    first_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    UNIQUE(user_id, live_id, promotion_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ecom_user_room_time ON ecom_products(user_id, live_id, updated_at DESC);
+                """
+            )
+            # Mark any leftover 'recording' rows from an unclean previous crash as completed/failed cleanly
+            rows = conn.execute("SELECT id, file_path, started_at FROM recordings WHERE status='recording'").fetchall()
+            now = time.time()
+            for r in rows:
+                p = Path(r["file_path"])
+                if p.is_file() and p.stat().st_size > 0:
+                    sz = p.stat().st_size
+                    dur = max(1, int(p.stat().st_mtime - float(r["started_at"] or now)))
+                    conn.execute(
+                        "UPDATE recordings SET status='completed', size_bytes=?, duration_sec=?, ended_at=? WHERE id=?",
+                        (sz, dur, p.stat().st_mtime, r["id"]),
+                    )
+                else:
+                    conn.execute("DELETE FROM recordings WHERE id=?", (r["id"],))
+            # Finalize any stale active PK battles left over from an earlier shutdown
+            stale_pks = conn.execute(
+                "SELECT id, self_score, opponent_score, started_at, updated_at FROM pk_battles WHERE status IN ('active', 'punish') AND updated_at < ?",
+                (now - 600,),
+            ).fetchall()
+            for pr in stale_pks:
+                ss = int(pr["self_score"] or 0)
+                os_ = int(pr["opponent_score"] or 0)
+                res = "win" if ss > os_ else ("lose" if ss < os_ else "draw")
+                end_ts = float(pr["updated_at"] or now)
+                dur_s = max(0, int(end_ts - float(pr["started_at"] or end_ts)))
+                conn.execute(
+                    "UPDATE pk_battles SET status='finished', result=?, ended_at=?, duration_sec=CASE WHEN duration_sec>0 THEN duration_sec ELSE ? END WHERE id=?",
+                    (res, end_ts, dur_s, pr["id"]),
+                )
+            conn.commit()
+
+    def get_user_recordings_dir(self, user_id: int) -> Path:
+        d = (self.recordings_root / f"user_{int(user_id)}").resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def ensure_default_admin(self, password: str | None = None) -> dict[str, Any] | None:
+        """Create initial admin account + 3 invite codes if no admin exists yet."""
+        with self._lock, self._connect() as conn:
+            existing = conn.execute("SELECT id, username FROM users WHERE role='admin' LIMIT 1").fetchone()
+            if existing:
+                return None
+            pw = password or os.environ.get("PULSE_ADMIN_PASSWORD") or secrets.token_urlsafe(10)
+            now = time.time()
+            cur = conn.execute(
+                "INSERT INTO users(username, password_hash, role, tier, is_active, config_json, created_at) "
+                "VALUES(?, ?, 'admin', 'vip', 1, '{}', ?)",
+                ("admin", hash_password(pw), now),
+            )
+            admin_id = int(cur.lastrowid)
+            codes: list[str] = []
+            for _ in range(3):
+                code = "PULSE-" + secrets.token_hex(4).upper()
+                conn.execute(
+                    "INSERT INTO invite_codes(code, created_by, max_uses, used_count, grant_tier, note, expires_at, is_active, created_at) "
+                    "VALUES(?, ?, 1, 0, 'normal', '初始邀请码', 0, 1, ?)",
+                    (code, admin_id, now),
+                )
+                codes.append(code)
+            conn.commit()
+            self.get_user_recordings_dir(admin_id)
+            logger.info(f"初始化默认管理员账号: admin (id={admin_id})，并生成 {len(codes)} 个初始邀请码")
+            return {"username": "admin", "password": pw, "invite_codes": codes}
+
+    # ---------- User & Session Auth ----------
+
+    def _row_to_user_public(self, row: sqlite3.Row) -> dict[str, Any]:
+        tier_info = get_tier_info(row["tier"], row["role"])
+        return {
+            "id": int(row["id"]),
+            "username": row["username"],
+            "role": row["role"],
+            "tier": row["tier"],
+            "tier_label": tier_info["label"],
+            "tier_limits": tier_info,
+            "is_active": bool(row["is_active"]),
+            "created_at": datetime.fromtimestamp(row["created_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M"),
+            "last_login_at": (
+                datetime.fromtimestamp(row["last_login_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M")
+                if row["last_login_at"]
+                else "从未登录"
+            ),
+        }
+
+    def register_with_invite(self, username: str, password: str, invite_code: str) -> dict[str, Any]:
+        uname = str(username or "").strip()
+        pw = str(password or "")
+        code = str(invite_code or "").strip().upper()
+        if len(uname) < 2 or len(uname) > 32:
+            raise ValueError("用户名长度需在 2~32 个字符之间")
+        if any(c in uname for c in " \t\r\n/\\"):
+            raise ValueError("用户名不能包含空格或斜杠")
+        if len(pw) < 6 or len(pw) > 128:
+            raise ValueError("密码长度需在 6~128 位之间")
+        if not code:
+            raise ValueError("请输入管理员发放的邀请码")
+
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            inv = conn.execute(
+                "SELECT * FROM invite_codes WHERE UPPER(code)=? LIMIT 1", (code,)
+            ).fetchone()
+            if not inv or not inv["is_active"]:
+                raise ValueError("邀请码无效或已停用")
+            if inv["expires_at"] and float(inv["expires_at"]) > 0 and now > float(inv["expires_at"]):
+                raise ValueError("该邀请码已过期")
+            if int(inv["max_uses"]) > 0 and int(inv["used_count"]) >= int(inv["max_uses"]):
+                raise ValueError("该邀请码已达最大使用次数")
+
+            dup = conn.execute("SELECT id FROM users WHERE username=? LIMIT 1", (uname,)).fetchone()
+            if dup:
+                raise ValueError("该用户名已被注册")
+
+            grant_tier = inv["grant_tier"] if inv["grant_tier"] in TIER_CONFIG else "normal"
+            cur = conn.execute(
+                "INSERT INTO users(username, password_hash, role, tier, is_active, config_json, created_at, last_login_at) "
+                "VALUES(?, ?, 'user', ?, 1, '{}', ?, ?)",
+                (uname, hash_password(pw), grant_tier, now, now),
+            )
+            uid = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE invite_codes SET used_count = used_count + 1 WHERE id=?",
+                (inv["id"],),
+            )
+            conn.commit()
+            self.get_user_recordings_dir(uid)
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            return self._row_to_user_public(row)
+
+    def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
+        uname = str(username or "").strip()
+        if not uname or not password:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=? LIMIT 1", (uname,)).fetchone()
+            if not row:
+                return None
+            if not verify_password(password, row["password_hash"]):
+                return None
+            if not row["is_active"]:
+                raise PermissionError("该账号已被管理员禁用")
+            now = time.time()
+            conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (now, row["id"]))
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+            return self._row_to_user_public(row)
+
+    def create_session(self, user_id: int) -> str:
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        exp = now + self.SESSION_TTL_SEC
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions(token, user_id, created_at, expires_at) VALUES(?, ?, ?, ?)",
+                (token, int(user_id), now, exp),
+            )
+            conn.commit()
+        return token
+
+    def get_session_user(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT u.* FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token = ? AND s.expires_at > ?
+                LIMIT 1
+                """,
+                (token, now),
+            ).fetchone()
+            if not row or not row["is_active"]:
+                return None
+            return self._row_to_user_public(row)
+
+    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=? LIMIT 1", (int(user_id),)).fetchone()
+            return self._row_to_user_public(row) if row else None
+
+    def delete_session(self, token: str) -> None:
+        if not token:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+            conn.commit()
+
+    def change_password(self, user_id: int, old_password: str, new_password: str) -> None:
+        if len(str(new_password or "")) < 6:
+            raise ValueError("新密码长度至少 6 位")
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id=?", (int(user_id),)).fetchone()
+            if not row or not verify_password(old_password, row["password_hash"]):
+                raise ValueError("原密码不正确")
+            conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), int(user_id)))
+            conn.commit()
+
+    # ---------- User Config Persistence ----------
+
+    def get_user_config(self, user_id: int) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT config_json FROM users WHERE id=?", (int(user_id),)).fetchone()
+            if not row or not row["config_json"]:
+                return {}
+            try:
+                val = json.loads(row["config_json"])
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+    def save_user_config(self, user_id: int, cfg: dict[str, Any]) -> None:
+        payload = json.dumps(cfg, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE users SET config_json=? WHERE id=?", (payload, int(user_id)))
+            conn.commit()
+
+    def list_active_user_ids(self) -> list[int]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT id FROM users WHERE is_active=1 ORDER BY id ASC").fetchall()
+            return [int(r["id"]) for r in rows]
+
+    # ---------- Recording Quota & Management ----------
+
+    def sync_user_recordings(self, user_id: int) -> list[dict[str, Any]]:
+        """Return user's recordings list, keeping live sizes updated & pruning vanished files."""
+        uid = int(user_id)
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recordings WHERE user_id=? ORDER BY started_at DESC",
+                (uid,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            removed_ids: list[int] = []
+            for r in rows:
+                p = Path(r["file_path"])
+                status = r["status"]
+                size_bytes = int(r["size_bytes"] or 0)
+                dur = int(r["duration_sec"] or 0)
+                if status == "recording":
+                    if p.is_file():
+                        size_bytes = p.stat().st_size
+                    dur = max(0, int(now - float(r["started_at"] or now)))
+                else:
+                    if not p.is_file() or p.stat().st_size <= 0:
+                        removed_ids.append(int(r["id"]))
+                        continue
+                    size_bytes = p.stat().st_size
+                    if size_bytes != int(r["size_bytes"] or 0):
+                        conn.execute("UPDATE recordings SET size_bytes=? WHERE id=?", (size_bytes, r["id"]))
+                result.append({
+                    "id": int(r["id"]),
+                    "user_id": uid,
+                    "live_id": r["live_id"],
+                    "anchor_name": r["anchor_name"] or f"直播间 {r['live_id']}",
+                    "filename": r["filename"],
+                    "format": r["fmt"],
+                    "quality": r["quality"],
+                    "size_bytes": size_bytes,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2),
+                    "duration_sec": dur,
+                    "status": status,
+                    "started_at": datetime.fromtimestamp(r["started_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                    "ended_at": (
+                        datetime.fromtimestamp(r["ended_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                        if r["ended_at"]
+                        else ""
+                    ),
+                })
+            if removed_ids:
+                conn.executemany("DELETE FROM recordings WHERE id=?", [(i,) for i in removed_ids])
+            conn.commit()
+            return result
+
+    def get_user_recording_quota(self, user_id: int) -> dict[str, Any]:
+        user = self.get_user_by_id(user_id)
+        if not user:
+            return {"allowed": False, "used": 0, "limit": 0, "tier_label": "未知", "error": "用户不存在"}
+        recs = self.sync_user_recordings(user_id)
+        used = len(recs)
+        limit = int(user["tier_limits"]["max_recordings"])
+        allowed = (limit < 0) or (used < limit)
+        err = ""
+        if not allowed:
+            err = f"{user['tier_label']}最多仅可保存 {limit} 个录制视频（当前已有 {used} 个），请先在「我的录制」中删除旧视频后再录制。"
+        return {
+            "allowed": allowed,
+            "used": used,
+            "limit": limit,
+            "unlimited": limit < 0,
+            "tier": user["tier"],
+            "tier_label": user["tier_label"],
+            "total_bytes": sum(int(x["size_bytes"] or 0) for x in recs),
+            "error": err,
+        }
+
+    def create_recording_record(
+        self,
+        user_id: int,
+        live_id: str,
+        anchor_name: str,
+        file_path: str,
+        fmt: str,
+        quality: str,
+    ) -> int:
+        p = Path(file_path)
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO recordings(user_id, live_id, anchor_name, filename, file_path, fmt, quality, size_bytes, duration_sec, status, started_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, 0, 0, 'recording', ?)",
+                (int(user_id), str(live_id), str(anchor_name or ""), p.name, str(p), str(fmt or "mp4"), str(quality or ""), now),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def finish_recording_record(
+        self,
+        rec_id: int,
+        size_bytes: int,
+        duration_sec: int,
+        file_path: str = "",
+    ) -> None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if size_bytes <= 0:
+                conn.execute("DELETE FROM recordings WHERE id=?", (int(rec_id),))
+            else:
+                conn.execute(
+                    "UPDATE recordings SET status='completed', size_bytes=?, duration_sec=?, ended_at=? WHERE id=?",
+                    (int(size_bytes), max(1, int(duration_sec or 0)), now, int(rec_id)),
+                )
+            conn.commit()
+
+    def get_user_recording_row(self, user_id: int, rec_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM recordings WHERE id=? AND user_id=? LIMIT 1",
+                (int(rec_id), int(user_id)),
+            ).fetchone()
+            return dict(r) if r else None
+
+    def delete_user_recording(self, user_id: int, rec_id: int) -> dict[str, Any]:
+        uid = int(user_id)
+        rec_dir = self.get_user_recordings_dir(uid)
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM recordings WHERE id=? AND user_id=? LIMIT 1",
+                (int(rec_id), uid),
+            ).fetchone()
+            if not r:
+                raise FileNotFoundError("未找到该录制文件或无权删除")
+            if r["status"] == "recording":
+                raise RuntimeError("该视频正在录制中，请先停止对应直播间的录制后再删除")
+            p = Path(r["file_path"]).resolve()
+            # Security: ensure target lies strictly inside user's isolated recordings folder
+            if p.parent == rec_dir and p.is_file():
+                try:
+                    p.unlink()
+                except OSError as exc:
+                    raise RuntimeError(f"删除磁盘文件失败: {exc}") from exc
+            conn.execute("DELETE FROM recordings WHERE id=? AND user_id=?", (int(rec_id), uid))
+            conn.commit()
+            return {"ok": True, "deleted_id": int(rec_id), "filename": r["filename"]}
+
+    # ---------- 7-Day Monitoring History & Analytics ----------
+
+    def start_monitor_session(self, user_id: int, live_id: str, anchor_name: str = "", room_title: str = "") -> int:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO monitor_sessions(user_id, live_id, anchor_name, room_title, started_at) VALUES(?, ?, ?, ?, ?)",
+                (int(user_id), str(live_id), str(anchor_name or ""), str(room_title or ""), now),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def record_monitor_tick(
+        self,
+        user_id: int,
+        live_id: str,
+        session_id: int | None,
+        snap: dict[str, Any],
+        anchor_name: str = "",
+        room_title: str = "",
+        write_snapshot: bool = True,
+        ended: bool = False,
+    ) -> None:
+        now = time.time()
+        uid = int(user_id)
+        lid = str(live_id)
+        cur_v = int(snap.get("current_viewers") or 0)
+        peak_v = int(snap.get("peak_viewers") or cur_v)
+        tot_v = int(snap.get("total_viewers") or 0)
+        tot_l = int(snap.get("total_likes") or 0)
+        sess_l = int(snap.get("session_likes") or 0)
+        sw = int(snap.get("inferred_total_soundwave") or 0)
+        sess_d = int(snap.get("total_diamonds") or 0)
+        g_cnt = int(snap.get("gifter_count") or 0)
+        sg_cnt = int(snap.get("session_gifter_count") or 0)
+        g_units = int(snap.get("gift_units") or 0)
+        chat_c = int(snap.get("chat_count") or 0)
+        fc_c = int(snap.get("fansclub_count") or 0)
+        up_s = int(snap.get("uptime_sec") or 0)
+        d_rate = float(snap.get("danmu_per_min") or 0.0)
+
+        with self._lock, self._connect() as conn:
+            if session_id:
+                conn.execute(
+                    """
+                    UPDATE monitor_sessions SET
+                        anchor_name = CASE WHEN ? != '' THEN ? ELSE anchor_name END,
+                        room_title = CASE WHEN ? != '' THEN ? ELSE room_title END,
+                        peak_viewers = MAX(peak_viewers, ?),
+                        total_viewers = MAX(total_viewers, ?),
+                        total_likes = MAX(total_likes, ?),
+                        session_likes = MAX(session_likes, ?),
+                        total_soundwave = MAX(total_soundwave, ?),
+                        session_diamonds = MAX(session_diamonds, ?),
+                        gifter_count = MAX(gifter_count, ?),
+                        session_gifter_count = MAX(session_gifter_count, ?),
+                        gift_units = MAX(gift_units, ?),
+                        chat_count = MAX(chat_count, ?),
+                        fansclub_count = MAX(fansclub_count, ?),
+                        uptime_sec = MAX(uptime_sec, ?),
+                        ended_at = CASE WHEN ? THEN ? ELSE ended_at END
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (
+                        anchor_name, anchor_name, room_title, room_title,
+                        peak_v, tot_v, tot_l, sess_l, sw, sess_d, g_cnt, sg_cnt,
+                        g_units, chat_c, fc_c, up_s, 1 if ended else 0, now,
+                        int(session_id), uid,
+                    ),
+                )
+            if write_snapshot and (cur_v > 0 or sw > 0 or chat_c > 0 or g_units > 0):
+                conn.execute(
+                    """
+                    INSERT INTO monitor_snapshots(
+                        user_id, live_id, session_id, ts, viewers, total_viewers, total_likes,
+                        soundwave, session_diamonds, gifter_count, danmu_rate, gift_units, chat_count
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (uid, lid, session_id, now, cur_v, tot_v, tot_l, sw, sess_d, g_cnt, d_rate, g_units, chat_c),
+                )
+            conn.commit()
+
+    def cleanup_old_history(self, keep_days: int = 30) -> None:
+        cutoff = time.time() - keep_days * 86400
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM monitor_snapshots WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM monitor_sessions WHERE started_at < ?", (cutoff,))
+            conn.execute("DELETE FROM pk_battles WHERE started_at < ?", (cutoff,))
+            conn.execute("DELETE FROM ecom_products WHERE updated_at < ?", (cutoff,))
+            conn.commit()
+
+    # ---------- Live E-Commerce (小黄车) Persistence ----------
+
+    def upsert_ecom_products_batch(self, user_id: int, live_id: str, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        if not lid:
+            return
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            for it in items:
+                pid = str(it.get("promotion_id") or "").strip()
+                if not pid:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO ecom_products(
+                        user_id, live_id, promotion_id, product_id, cart_index, title, elastic_title, cover,
+                        price, regular_price, price_header, in_stock, sales_total, session_sales, session_gmv,
+                        buy_intention, explain_count, detail_url, first_seen_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, live_id, promotion_id) DO UPDATE SET
+                        product_id = CASE WHEN excluded.product_id != '' THEN excluded.product_id ELSE ecom_products.product_id END,
+                        cart_index = CASE WHEN excluded.cart_index > 0 THEN excluded.cart_index ELSE ecom_products.cart_index END,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE ecom_products.title END,
+                        elastic_title = CASE WHEN excluded.elastic_title != '' THEN excluded.elastic_title ELSE ecom_products.elastic_title END,
+                        cover = CASE WHEN excluded.cover != '' THEN excluded.cover ELSE ecom_products.cover END,
+                        price = CASE WHEN excluded.price > 0 THEN excluded.price ELSE ecom_products.price END,
+                        regular_price = CASE WHEN excluded.regular_price > 0 THEN excluded.regular_price ELSE ecom_products.regular_price END,
+                        price_header = CASE WHEN excluded.price_header != '' THEN excluded.price_header ELSE ecom_products.price_header END,
+                        in_stock = excluded.in_stock,
+                        sales_total = MAX(ecom_products.sales_total, excluded.sales_total),
+                        session_sales = MAX(ecom_products.session_sales, excluded.session_sales),
+                        session_gmv = MAX(ecom_products.session_gmv, excluded.session_gmv),
+                        buy_intention = MAX(ecom_products.buy_intention, excluded.buy_intention),
+                        explain_count = MAX(ecom_products.explain_count, excluded.explain_count),
+                        detail_url = CASE WHEN excluded.detail_url != '' THEN excluded.detail_url ELSE ecom_products.detail_url END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        uid, lid, pid,
+                        str(it.get("product_id") or ""),
+                        int(it.get("index") or 0),
+                        str(it.get("title") or ""),
+                        str(it.get("elastic_title") or ""),
+                        str(it.get("cover") or ""),
+                        float(it.get("price") or 0.0),
+                        float(it.get("regular_price") or 0.0),
+                        str(it.get("price_header") or ""),
+                        1 if it.get("in_stock", True) else 0,
+                        max(0, int(it.get("sales_total") or 0)),
+                        max(0, int(it.get("session_sales_delta") or 0)),
+                        max(0.0, float(it.get("session_gmv") or 0.0)),
+                        max(0, int(it.get("buy_intention") or 0)),
+                        max(0, int(it.get("explain_count") or 0)),
+                        str(it.get("detail_url") or ""),
+                        float(it.get("first_seen_ts") or now),
+                        now,
+                    ),
+                )
+            conn.commit()
+
+    def get_room_ecom_products(
+        self,
+        user_id: int,
+        live_id: str,
+        limit: int = 120,
+        days: int | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        lim = max(1, min(500, int(limit or 120)))
+        with self._lock, self._connect() as conn:
+            if days is not None:
+                since = time.time() - max(1, min(30, int(days))) * 86400
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=? AND live_id=? AND updated_at >= ?
+                    ORDER BY session_gmv DESC, sales_total DESC, CASE WHEN cart_index > 0 THEN cart_index ELSE 99999 END ASC
+                    LIMIT ?
+                    """,
+                    (uid, lid, since, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=? AND live_id=?
+                    ORDER BY session_gmv DESC, sales_total DESC, CASE WHEN cart_index > 0 THEN cart_index ELSE 99999 END ASC
+                    LIMIT ?
+                    """,
+                    (uid, lid, lim),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            price = round(float(r["price"] or 0.0), 2)
+            sales_tot = int(r["sales_total"] or 0)
+            sess_sales = int(r["session_sales"] or 0)
+            sess_gmv = round(float(r["session_gmv"] or 0.0), 2)
+            if sess_gmv <= 0 and sess_sales > 0 and price > 0:
+                sess_gmv = round(sess_sales * price, 2)
+            tot_gmv = round(sales_tot * price, 2) if sales_tot > 0 and price > 0 else 0.0
+            upd_ts = float(r["updated_at"] or 0.0)
+            out.append({
+                "id": int(r["id"]),
+                "promotion_id": r["promotion_id"],
+                "product_id": r["product_id"] or "",
+                "index": int(r["cart_index"] or 0),
+                "title": r["title"] or f"商品#{r['promotion_id'][-4:]}",
+                "elastic_title": r["elastic_title"] or "",
+                "cover": r["cover"] or "",
+                "price": price,
+                "regular_price": round(float(r["regular_price"] or 0.0), 2),
+                "price_header": r["price_header"] or "",
+                "in_stock": bool(r["in_stock"]),
+                "sold_out": not bool(r["in_stock"]),
+                "is_explaining": False,
+                "sales_total": sales_tot,
+                "session_sales_delta": sess_sales,
+                "session_gmv": sess_gmv,
+                "total_est_gmv": tot_gmv,
+                "buy_intention": int(r["buy_intention"] or 0),
+                "explain_count": int(r["explain_count"] or 0),
+                "detail_url": r["detail_url"] or "",
+                "first_seen_ts": float(r["first_seen_at"] or upd_ts),
+                "updated_at": datetime.fromtimestamp(upd_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if upd_ts > 0 else "",
+            })
+        return out
+
+    def clear_room_ecom_products(self, user_id: int, live_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM ecom_products WHERE user_id=? AND live_id=?",
+                (int(user_id), str(live_id).strip()),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    # ---------- PK Battle Persistence ----------
+
+    def upsert_pk_battle(self, user_id: int, live_id: str, rec: dict[str, Any]) -> None:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        bid = str(rec.get("battle_id") or "").strip()
+        if not lid or not bid:
+            return
+        now = time.time()
+        started_at = float(rec.get("started_at_ts") or now)
+        ended_at = float(rec.get("ended_at_ts") or 0.0)
+        parts_json = json.dumps(rec.get("participants") or [], ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pk_battles(
+                    user_id, live_id, battle_id, channel_id, mode_label, theme,
+                    anchor_id, anchor_name, opponent_id, opponent_name,
+                    self_score, opponent_score, status, result, duration_sec,
+                    started_at, ended_at, participants_json, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, live_id, battle_id) DO UPDATE SET
+                    channel_id = CASE WHEN excluded.channel_id != '' THEN excluded.channel_id ELSE pk_battles.channel_id END,
+                    mode_label = CASE WHEN excluded.mode_label != '' THEN excluded.mode_label ELSE pk_battles.mode_label END,
+                    theme = CASE WHEN excluded.theme != '' THEN excluded.theme ELSE pk_battles.theme END,
+                    anchor_id = CASE WHEN excluded.anchor_id != '' THEN excluded.anchor_id ELSE pk_battles.anchor_id END,
+                    anchor_name = CASE WHEN excluded.anchor_name != '' THEN excluded.anchor_name ELSE pk_battles.anchor_name END,
+                    opponent_id = CASE WHEN excluded.opponent_id != '' THEN excluded.opponent_id ELSE pk_battles.opponent_id END,
+                    opponent_name = CASE
+                        WHEN excluded.opponent_name != '' AND excluded.opponent_name NOT IN ('等待识别对手', '未知对手') AND excluded.opponent_name NOT LIKE '主播#%'
+                        THEN excluded.opponent_name
+                        WHEN pk_battles.opponent_name IN ('', '等待识别对手', '未知对手')
+                        THEN excluded.opponent_name
+                        ELSE pk_battles.opponent_name
+                    END,
+                    self_score = MAX(pk_battles.self_score, excluded.self_score),
+                    opponent_score = MAX(pk_battles.opponent_score, excluded.opponent_score),
+                    status = excluded.status,
+                    result = excluded.result,
+                    duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE pk_battles.duration_sec END,
+                    started_at = CASE WHEN excluded.started_at > 0 AND excluded.started_at < pk_battles.started_at THEN excluded.started_at ELSE pk_battles.started_at END,
+                    ended_at = CASE WHEN excluded.ended_at > 0 THEN excluded.ended_at ELSE pk_battles.ended_at END,
+                    participants_json = CASE WHEN excluded.participants_json != '[]' THEN excluded.participants_json ELSE pk_battles.participants_json END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    uid, lid, bid,
+                    str(rec.get("channel_id") or ""),
+                    str(rec.get("mode_label") or "1v1 PK"),
+                    str(rec.get("theme") or ""),
+                    str(rec.get("anchor_id") or ""),
+                    str(rec.get("anchor_name") or ""),
+                    str(rec.get("opponent_id") or ""),
+                    str(rec.get("opponent_name") or "等待识别对手"),
+                    max(0, int(rec.get("self_score") or 0)),
+                    max(0, int(rec.get("opponent_score") or 0)),
+                    str(rec.get("status") or "active"),
+                    str(rec.get("result") or "live"),
+                    max(0, int(rec.get("duration_sec") or 0)),
+                    started_at,
+                    ended_at,
+                    parts_json,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM pk_battles WHERE user_id=? AND live_id=? AND battle_id=? LIMIT 1",
+                (uid, lid, bid),
+            ).fetchone()
+            conn.commit()
+            return int(row["id"]) if row else 0
+
+    def get_room_pk_battles(
+        self,
+        user_id: int,
+        live_id: str,
+        limit: int = 100,
+        days: int | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        lim = max(1, min(500, int(limit or 100)))
+        with self._lock, self._connect() as conn:
+            if days is not None:
+                since = time.time() - max(1, min(30, int(days))) * 86400
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pk_battles
+                    WHERE user_id=? AND live_id=? AND started_at >= ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, lid, since, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pk_battles
+                    WHERE user_id=? AND live_id=?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, lid, lim),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        total = len(rows)
+        for idx, r in enumerate(rows):
+            st_ts = float(r["started_at"] or 0.0)
+            en_ts = float(r["ended_at"] or 0.0)
+            try:
+                parts = json.loads(r["participants_json"] or "[]")
+                if not isinstance(parts, list):
+                    parts = []
+            except Exception:
+                parts = []
+            ss = int(r["self_score"] or 0)
+            os_ = int(r["opponent_score"] or 0)
+            dur = int(r["duration_sec"] or 0)
+            if dur <= 0 and en_ts > st_ts > 0:
+                dur = int(en_ts - st_ts)
+            out.append({
+                "id": int(r["id"]),
+                "match_no": total - idx,
+                "battle_id": r["battle_id"],
+                "channel_id": r["channel_id"] or "",
+                "mode_label": r["mode_label"] or "1v1 PK",
+                "theme": r["theme"] or "",
+                "anchor_id": r["anchor_id"] or "",
+                "anchor_name": r["anchor_name"] or f"直播间 {lid}",
+                "opponent_id": r["opponent_id"] or "",
+                "opponent_name": r["opponent_name"] or "未知对手",
+                "self_score": ss,
+                "opponent_score": os_,
+                "diff": ss - os_,
+                "status": r["status"] or "finished",
+                "result": r["result"] or ("win" if ss > os_ else ("lose" if ss < os_ else "draw")),
+                "duration_sec": dur,
+                "started_at_ts": st_ts,
+                "ended_at_ts": en_ts,
+                "started_at": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+                "started_at_short": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if st_ts > 0 else "",
+                "ended_at": datetime.fromtimestamp(en_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if en_ts > 0 else "",
+                "participants": parts,
+            })
+        return out
+
+    def clear_room_pk_battles(self, user_id: int, live_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM pk_battles WHERE user_id=? AND live_id=?",
+                (int(user_id), str(live_id).strip()),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def delete_pk_battle(self, user_id: int, pk_id: int) -> dict[str, Any] | None:
+        uid = int(user_id)
+        pid = int(pk_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, live_id, battle_id FROM pk_battles WHERE id=? AND user_id=? LIMIT 1",
+                (pid, uid),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM pk_battles WHERE id=? AND user_id=?", (pid, uid))
+            conn.commit()
+            return {"id": int(row["id"]), "live_id": str(row["live_id"]), "battle_id": str(row["battle_id"])}
+
+    def update_pk_battle_resolved_names(
+        self,
+        user_id: int,
+        live_id: str,
+        battle_id: str,
+        opponent_name: str,
+        participants: list[dict[str, Any]] | None = None,
+    ) -> None:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        bid = str(battle_id).strip()
+        if not lid or not bid or not opponent_name:
+            return
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if participants is not None:
+                conn.execute(
+                    "UPDATE pk_battles SET opponent_name=?, participants_json=?, updated_at=? WHERE user_id=? AND live_id=? AND battle_id=?",
+                    (opponent_name, json.dumps(participants, ensure_ascii=False), now, uid, lid, bid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE pk_battles SET opponent_name=?, updated_at=? WHERE user_id=? AND live_id=? AND battle_id=?",
+                    (opponent_name, now, uid, lid, bid),
+                )
+            conn.commit()
+
+    def get_user_all_history_rooms(self, user_id: int, days: int = 7) -> list[dict[str, Any]]:
+        """Return every room this user has ever monitored across sessions, snapshots & PK battles."""
+        uid = int(user_id)
+        since = time.time() - max(1, min(30, int(days))) * 86400
+        with self._lock, self._connect() as conn:
+            sess_rows = conn.execute(
+                """
+                SELECT live_id,
+                       MAX(anchor_name) AS anchor_name,
+                       MAX(room_title) AS room_title,
+                       COUNT(*) AS total_sessions,
+                       SUM(CASE WHEN started_at >= ? THEN 1 ELSE 0 END) AS window_sessions,
+                       MAX(peak_viewers) AS max_peak_viewers,
+                       MAX(total_soundwave) AS max_soundwave,
+                       SUM(CASE WHEN started_at >= ? THEN session_diamonds ELSE 0 END) AS window_diamonds,
+                       SUM(session_diamonds) AS total_diamonds,
+                       MAX(gifter_count) AS max_gifters,
+                       SUM(chat_count) AS sum_chats,
+                       SUM(uptime_sec) AS total_uptime_sec,
+                       MAX(started_at) AS last_started_at
+                FROM monitor_sessions
+                WHERE user_id = ?
+                GROUP BY live_id
+                """,
+                (since, since, uid),
+            ).fetchall()
+
+            snap_rows = conn.execute(
+                """
+                SELECT live_id, COUNT(*) AS snap_cnt, MAX(ts) AS last_ts
+                FROM monitor_snapshots
+                WHERE user_id = ?
+                GROUP BY live_id
+                """,
+                (uid,),
+            ).fetchall()
+
+            pk_rows = conn.execute(
+                """
+                SELECT live_id,
+                       MAX(anchor_name) AS anchor_name,
+                       COUNT(*) AS pk_cnt,
+                       SUM(CASE WHEN result='win' AND status='finished' THEN 1 ELSE 0 END) AS pk_wins,
+                       SUM(CASE WHEN result='lose' AND status='finished' THEN 1 ELSE 0 END) AS pk_losses,
+                       SUM(CASE WHEN result='draw' AND status='finished' THEN 1 ELSE 0 END) AS pk_draws,
+                       MAX(self_score) AS pk_max_score,
+                       SUM(self_score) AS pk_total_score,
+                       MAX(started_at) AS last_ts
+                FROM pk_battles
+                WHERE user_id = ?
+                GROUP BY live_id
+                """,
+                (uid,),
+            ).fetchall()
+
+        merged: dict[str, dict[str, Any]] = {}
+        for r in sess_rows:
+            lid = str(r["live_id"])
+            last_ts = float(r["last_started_at"] or 0.0)
+            merged[lid] = {
+                "live_id": lid,
+                "anchor_name": r["anchor_name"] or f"直播间 {lid}",
+                "room_title": r["room_title"] or "",
+                "session_count": int(r["window_sessions"] or 0),
+                "total_sessions": int(r["total_sessions"] or 0),
+                "snapshot_count": 0,
+                "pk_count": 0,
+                "pk_wins": 0,
+                "pk_losses": 0,
+                "pk_draws": 0,
+                "pk_max_score": 0,
+                "pk_total_score": 0,
+                "max_peak_viewers": int(r["max_peak_viewers"] or 0),
+                "max_soundwave": int(r["max_soundwave"] or 0),
+                "sum_session_diamonds": int(r["window_diamonds"] or 0),
+                "total_session_diamonds": int(r["total_diamonds"] or 0),
+                "max_gifters": int(r["max_gifters"] or 0),
+                "sum_chats": int(r["sum_chats"] or 0),
+                "total_uptime_sec": int(r["total_uptime_sec"] or 0),
+                "last_ts": last_ts,
+                "last_started_at": datetime.fromtimestamp(last_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M") if last_ts > 0 else "暂无记录",
+                "has_history_data": True,
+            }
+
+        for r in snap_rows:
+            lid = str(r["live_id"])
+            cnt = int(r["snap_cnt"] or 0)
+            ts = float(r["last_ts"] or 0.0)
+            if lid not in merged:
+                merged[lid] = {
+                    "live_id": lid,
+                    "anchor_name": f"直播间 {lid}",
+                    "room_title": "",
+                    "session_count": 0,
+                    "total_sessions": 0,
+                    "snapshot_count": cnt,
+                    "pk_count": 0,
+                    "pk_wins": 0,
+                    "pk_losses": 0,
+                    "pk_draws": 0,
+                    "pk_max_score": 0,
+                    "pk_total_score": 0,
+                    "max_peak_viewers": 0,
+                    "max_soundwave": 0,
+                    "sum_session_diamonds": 0,
+                    "total_session_diamonds": 0,
+                    "max_gifters": 0,
+                    "sum_chats": 0,
+                    "total_uptime_sec": 0,
+                    "last_ts": ts,
+                    "last_started_at": datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M") if ts > 0 else "暂无记录",
+                    "has_history_data": True,
+                }
+            else:
+                merged[lid]["snapshot_count"] = cnt
+                if ts > merged[lid]["last_ts"]:
+                    merged[lid]["last_ts"] = ts
+                    merged[lid]["last_started_at"] = datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
+        for r in pk_rows:
+            lid = str(r["live_id"])
+            cnt = int(r["pk_cnt"] or 0)
+            wins = int(r["pk_wins"] or 0)
+            losses = int(r["pk_losses"] or 0)
+            draws = int(r["pk_draws"] or 0)
+            pmax = int(r["pk_max_score"] or 0)
+            ptot = int(r["pk_total_score"] or 0)
+            ts = float(r["last_ts"] or 0.0)
+            if lid not in merged:
+                merged[lid] = {
+                    "live_id": lid,
+                    "anchor_name": r["anchor_name"] or f"直播间 {lid}",
+                    "room_title": "",
+                    "session_count": 0,
+                    "total_sessions": 0,
+                    "snapshot_count": 0,
+                    "pk_count": cnt,
+                    "pk_wins": wins,
+                    "pk_losses": losses,
+                    "pk_draws": draws,
+                    "pk_max_score": pmax,
+                    "pk_total_score": ptot,
+                    "max_peak_viewers": 0,
+                    "max_soundwave": 0,
+                    "sum_session_diamonds": 0,
+                    "total_session_diamonds": 0,
+                    "max_gifters": 0,
+                    "sum_chats": 0,
+                    "total_uptime_sec": 0,
+                    "last_ts": ts,
+                    "last_started_at": datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M") if ts > 0 else "暂无记录",
+                    "has_history_data": True,
+                }
+            else:
+                merged[lid]["pk_count"] = cnt
+                merged[lid]["pk_wins"] = wins
+                merged[lid]["pk_losses"] = losses
+                merged[lid]["pk_draws"] = draws
+                merged[lid]["pk_max_score"] = pmax
+                merged[lid]["pk_total_score"] = ptot
+                if r["anchor_name"] and merged[lid]["anchor_name"].startswith("直播间 "):
+                    merged[lid]["anchor_name"] = r["anchor_name"]
+                if ts > merged[lid]["last_ts"]:
+                    merged[lid]["last_ts"] = ts
+                    merged[lid]["last_started_at"] = datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
+        out = list(merged.values())
+        out.sort(key=lambda x: -float(x.get("last_ts") or 0.0))
+        return out
+
+    def delete_room_history(self, user_id: int, live_id: str, days: int | None = None) -> dict[str, int]:
+        """Delete monitoring sessions, snapshots, and PK battles for a specific room of a user."""
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        if not lid:
+            return {"sessions": 0, "snapshots": 0, "pk_battles": 0}
+        with self._lock, self._connect() as conn:
+            if days is not None and int(days) > 0:
+                since = time.time() - max(1, min(30, int(days))) * 86400
+                c1 = conn.execute(
+                    "DELETE FROM monitor_snapshots WHERE user_id=? AND live_id=? AND ts >= ?",
+                    (uid, lid, since),
+                ).rowcount
+                c2 = conn.execute(
+                    "DELETE FROM monitor_sessions WHERE user_id=? AND live_id=? AND started_at >= ?",
+                    (uid, lid, since),
+                ).rowcount
+                c3 = conn.execute(
+                    "DELETE FROM pk_battles WHERE user_id=? AND live_id=? AND started_at >= ?",
+                    (uid, lid, since),
+                ).rowcount
+                c4 = conn.execute(
+                    "DELETE FROM ecom_products WHERE user_id=? AND live_id=? AND updated_at >= ?",
+                    (uid, lid, since),
+                ).rowcount
+            else:
+                c1 = conn.execute(
+                    "DELETE FROM monitor_snapshots WHERE user_id=? AND live_id=?",
+                    (uid, lid),
+                ).rowcount
+                c2 = conn.execute(
+                    "DELETE FROM monitor_sessions WHERE user_id=? AND live_id=?",
+                    (uid, lid),
+                ).rowcount
+                c3 = conn.execute(
+                    "DELETE FROM pk_battles WHERE user_id=? AND live_id=?",
+                    (uid, lid),
+                ).rowcount
+                c4 = conn.execute(
+                    "DELETE FROM ecom_products WHERE user_id=? AND live_id=?",
+                    (uid, lid),
+                ).rowcount
+            conn.commit()
+        return {
+            "snapshots": int(c1 or 0),
+            "sessions": int(c2 or 0),
+            "pk_battles": int(c3 or 0),
+            "ecom_products": int(c4 or 0),
+        }
+
+    def delete_monitor_session(self, user_id: int, session_id: int) -> dict[str, int]:
+        """Delete a single monitoring session and its linked snapshots."""
+        uid = int(user_id)
+        sid = int(session_id)
+        with self._lock, self._connect() as conn:
+            c1 = conn.execute(
+                "DELETE FROM monitor_snapshots WHERE user_id=? AND session_id=?",
+                (uid, sid),
+            ).rowcount
+            c2 = conn.execute(
+                "DELETE FROM monitor_sessions WHERE user_id=? AND id=?",
+                (uid, sid),
+            ).rowcount
+            conn.commit()
+        return {"snapshots": int(c1 or 0), "sessions": int(c2 or 0)}
+
+    def get_user_history_rooms(self, user_id: int, days: int = 7) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        since = time.time() - max(1, min(30, int(days))) * 86400
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT live_id,
+                       MAX(anchor_name) AS anchor_name,
+                       COUNT(*) AS session_count,
+                       MAX(peak_viewers) AS max_peak_viewers,
+                       MAX(total_soundwave) AS max_soundwave,
+                       SUM(session_diamonds) AS sum_session_diamonds,
+                       MAX(gifter_count) AS max_gifters,
+                       SUM(chat_count) AS sum_chats,
+                       SUM(uptime_sec) AS total_uptime_sec,
+                       MAX(started_at) AS last_started_at
+                FROM monitor_sessions
+                WHERE user_id = ? AND started_at >= ?
+                GROUP BY live_id
+                ORDER BY last_started_at DESC
+                """,
+                (uid, since),
+            ).fetchall()
+            out = []
+            for r in rows:
+                out.append({
+                    "live_id": r["live_id"],
+                    "anchor_name": r["anchor_name"] or f"直播间 {r['live_id']}",
+                    "session_count": int(r["session_count"] or 0),
+                    "max_peak_viewers": int(r["max_peak_viewers"] or 0),
+                    "max_soundwave": int(r["max_soundwave"] or 0),
+                    "sum_session_diamonds": int(r["sum_session_diamonds"] or 0),
+                    "max_gifters": int(r["max_gifters"] or 0),
+                    "sum_chats": int(r["sum_chats"] or 0),
+                    "total_uptime_sec": int(r["total_uptime_sec"] or 0),
+                    "last_started_at": datetime.fromtimestamp(r["last_started_at"], BJ_TZ).strftime("%m-%d %H:%M"),
+                })
+            return out
+
+    def get_room_history(self, user_id: int, live_id: str, days: int = 7) -> dict[str, Any]:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        d_clamped = max(1, min(30, int(days)))
+        since = time.time() - d_clamped * 86400
+        with self._lock, self._connect() as conn:
+            sess_rows = conn.execute(
+                """
+                SELECT * FROM monitor_sessions
+                WHERE user_id=? AND live_id=? AND started_at >= ?
+                ORDER BY started_at DESC
+                """,
+                (uid, lid, since),
+            ).fetchall()
+            snap_rows = conn.execute(
+                """
+                SELECT ts, viewers, total_viewers, total_likes, soundwave, session_diamonds,
+                       gifter_count, danmu_rate, gift_units, chat_count
+                FROM monitor_snapshots
+                WHERE user_id=? AND live_id=? AND ts >= ?
+                ORDER BY ts ASC
+                """,
+                (uid, lid, since),
+            ).fetchall()
+
+        # Downsample timeline to at most 240 points for crisp, fast chart rendering
+        snaps = [dict(r) for r in snap_rows]
+        if len(snaps) > 240:
+            step = max(1, len(snaps) // 240)
+            snaps = snaps[::step]
+        points = [
+            {
+                "ts": int(p["ts"] * 1000),
+                "label": datetime.fromtimestamp(p["ts"], BJ_TZ).strftime("%m-%d %H:%M"),
+                "viewers": int(p["viewers"] or 0),
+                "soundwave": int(p["soundwave"] or 0),
+                "session_diamonds": int(p["session_diamonds"] or 0),
+                "gifter_count": int(p["gifter_count"] or 0),
+                "danmu_rate": round(float(p["danmu_rate"] or 0.0), 1),
+            }
+            for p in snaps
+        ]
+
+        # Build daily aggregation (Beijing calendar dates over the requested window)
+        daily_map: dict[str, dict[str, Any]] = {}
+        today = now_bj().date()
+        for offset in range(d_clamped - 1, -1, -1):
+            day_str = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
+            daily_map[day_str] = {
+                "date": day_str,
+                "sessions": 0,
+                "peak_viewers": 0,
+                "max_soundwave": 0,
+                "session_diamonds": 0,
+                "max_gifters": 0,
+                "chat_count": 0,
+                "session_likes": 0,
+                "uptime_sec": 0,
+            }
+
+        sessions_out = []
+        anchor_name = f"直播间 {lid}"
+        for r in sess_rows:
+            if r["anchor_name"] and anchor_name.startswith("直播间 "):
+                anchor_name = r["anchor_name"]
+            st_dt = datetime.fromtimestamp(r["started_at"], BJ_TZ)
+            day_str = st_dt.strftime("%Y-%m-%d")
+            if day_str in daily_map:
+                dm = daily_map[day_str]
+                dm["sessions"] += 1
+                dm["peak_viewers"] = max(dm["peak_viewers"], int(r["peak_viewers"] or 0))
+                dm["max_soundwave"] = max(dm["max_soundwave"], int(r["total_soundwave"] or 0))
+                dm["session_diamonds"] += int(r["session_diamonds"] or 0)
+                dm["max_gifters"] = max(dm["max_gifters"], int(r["gifter_count"] or 0))
+                dm["chat_count"] += int(r["chat_count"] or 0)
+                dm["session_likes"] += int(r["session_likes"] or 0)
+                dm["uptime_sec"] += int(r["uptime_sec"] or 0)
+            sessions_out.append({
+                "id": int(r["id"]),
+                "anchor_name": r["anchor_name"] or anchor_name,
+                "room_title": r["room_title"] or "",
+                "started_at": st_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "ended_at": (
+                    datetime.fromtimestamp(r["ended_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                    if r["ended_at"]
+                    else "进行中"
+                ),
+                "peak_viewers": int(r["peak_viewers"] or 0),
+                "total_viewers": int(r["total_viewers"] or 0),
+                "total_soundwave": int(r["total_soundwave"] or 0),
+                "session_diamonds": int(r["session_diamonds"] or 0),
+                "gifter_count": int(r["gifter_count"] or 0),
+                "session_gifter_count": int(r["session_gifter_count"] or 0),
+                "chat_count": int(r["chat_count"] or 0),
+                "session_likes": int(r["session_likes"] or 0),
+                "uptime_sec": int(r["uptime_sec"] or 0),
+            })
+
+        summary = {
+            "live_id": lid,
+            "anchor_name": anchor_name,
+            "days": d_clamped,
+            "session_count": len(sessions_out),
+            "peak_viewers": max((s["peak_viewers"] for s in sessions_out), default=0),
+            "total_session_diamonds": sum(s["session_diamonds"] for s in sessions_out),
+            "max_soundwave": max((s["total_soundwave"] for s in sessions_out), default=0),
+            "max_gifters": max((s["gifter_count"] for s in sessions_out), default=0),
+            "total_chats": sum(s["chat_count"] for s in sessions_out),
+            "total_uptime_sec": sum(s["uptime_sec"] for s in sessions_out),
+        }
+        pk_rows = self.get_room_pk_battles(uid, lid, limit=200, days=d_clamped)
+        pk_finished = [p for p in pk_rows if p.get("status") == "finished"]
+        pk_wins = sum(1 for p in pk_finished if p.get("result") == "win")
+        pk_losses = sum(1 for p in pk_finished if p.get("result") == "lose")
+        pk_draws = sum(1 for p in pk_finished if p.get("result") == "draw")
+        summary["pk_count"] = len(pk_rows)
+        summary["pk_wins"] = pk_wins
+        summary["pk_losses"] = pk_losses
+        summary["pk_draws"] = pk_draws
+        summary["pk_win_rate"] = round((pk_wins / len(pk_finished)) * 100.0, 1) if pk_finished else 0.0
+        summary["pk_max_self_score"] = max((int(p.get("self_score") or 0) for p in pk_rows), default=0)
+        summary["pk_total_self_score"] = sum(int(p.get("self_score") or 0) for p in pk_rows)
+        summary["pk_total_opp_score"] = sum(int(p.get("opponent_score") or 0) for p in pk_rows)
+        ecom_rows = self.get_room_ecom_products(uid, lid, limit=150, days=d_clamped)
+        summary["ecom_product_count"] = len(ecom_rows)
+        summary["ecom_session_sales"] = sum(int(p.get("session_sales_delta") or 0) for p in ecom_rows)
+        summary["ecom_session_gmv"] = round(sum(float(p.get("session_gmv") or 0.0) for p in ecom_rows), 2)
+        summary["ecom_total_sales"] = sum(int(p.get("sales_total") or 0) for p in ecom_rows)
+        summary["ecom_total_gmv"] = round(sum(float(p.get("total_est_gmv") or 0.0) for p in ecom_rows), 2)
+        return {
+            "summary": summary,
+            "points": points,
+            "daily": list(daily_map.values()),
+            "sessions": sessions_out,
+            "pk_battles": pk_rows,
+            "ecom_products": ecom_rows,
+        }
+
+    # ---------- Admin Management ----------
+
+    def list_users_admin(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            users = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+            out = []
+            for u in users:
+                uid = int(u["id"])
+                pub = self._row_to_user_public(u)
+                rec_stats = conn.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sz FROM recordings WHERE user_id=?",
+                    (uid,),
+                ).fetchone()
+                try:
+                    cfg = json.loads(u["config_json"] or "{}")
+                    saved_rooms_cnt = len(cfg.get("saved_rooms") or [])
+                except Exception:
+                    saved_rooms_cnt = 0
+                pub["recording_count"] = int(rec_stats["cnt"] or 0)
+                pub["storage_mb"] = round(int(rec_stats["sz"] or 0) / (1024 * 1024), 2)
+                pub["saved_rooms_count"] = saved_rooms_cnt
+                out.append(pub)
+            return out
+
+    def admin_update_user(
+        self,
+        target_user_id: int,
+        tier: str | None = None,
+        role: str | None = None,
+        is_active: bool | None = None,
+        actor_id: int = 0,
+    ) -> dict[str, Any]:
+        uid = int(target_user_id)
+        if uid == int(actor_id) and (is_active is False or role == "user"):
+            raise ValueError("不能禁用或降级当前正在使用的管理员账号")
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not row:
+                raise ValueError("用户不存在")
+            new_tier = tier if tier in TIER_CONFIG else row["tier"]
+            new_role = role if role in ("admin", "user") else row["role"]
+            new_active = int(bool(is_active)) if is_active is not None else int(row["is_active"])
+            conn.execute(
+                "UPDATE users SET tier=?, role=?, is_active=? WHERE id=?",
+                (new_tier, new_role, new_active, uid),
+            )
+            if not new_active:
+                conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            conn.commit()
+            updated = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            return self._row_to_user_public(updated)
+
+    def admin_reset_password(self, target_user_id: int, new_password: str) -> None:
+        if len(str(new_password or "")) < 6:
+            raise ValueError("新密码长度至少 6 位")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash=? WHERE id=?",
+                (hash_password(new_password), int(target_user_id)),
+            )
+            if cur.rowcount == 0:
+                raise ValueError("用户不存在")
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (int(target_user_id),))
+            conn.commit()
+
+    def admin_delete_user(self, target_user_id: int, actor_id: int) -> None:
+        uid = int(target_user_id)
+        if uid == int(actor_id):
+            raise ValueError("不能删除当前管理员自身账号")
+        rec_dir = self.recordings_root / f"user_{uid}"
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM users WHERE id=?", (uid,))
+            if cur.rowcount == 0:
+                raise ValueError("用户不存在")
+            conn.commit()
+        if rec_dir.is_dir():
+            shutil.rmtree(rec_dir, ignore_errors=True)
+
+    def create_invite_codes(
+        self,
+        created_by: int,
+        count: int = 1,
+        max_uses: int = 1,
+        grant_tier: str = "normal",
+        note: str = "",
+        expires_days: int = 0,
+    ) -> list[dict[str, Any]]:
+        n = max(1, min(20, int(count or 1)))
+        mu = max(1, min(9999, int(max_uses or 1)))
+        tier = grant_tier if grant_tier in TIER_CONFIG else "normal"
+        now = time.time()
+        exp = (now + int(expires_days) * 86400) if int(expires_days or 0) > 0 else 0
+        created: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            for _ in range(n):
+                code = "PULSE-" + secrets.token_hex(4).upper()
+                cur = conn.execute(
+                    "INSERT INTO invite_codes(code, created_by, max_uses, used_count, grant_tier, note, expires_at, is_active, created_at) "
+                    "VALUES(?, ?, ?, 0, ?, ?, ?, 1, ?)",
+                    (code, int(created_by), mu, tier, str(note or "").strip()[:60], exp, now),
+                )
+                row = conn.execute("SELECT * FROM invite_codes WHERE id=?", (cur.lastrowid,)).fetchone()
+                created.append(self._row_to_invite(row))
+            conn.commit()
+        return created
+
+    def _row_to_invite(self, r: sqlite3.Row) -> dict[str, Any]:
+        exp = float(r["expires_at"] or 0)
+        return {
+            "id": int(r["id"]),
+            "code": r["code"],
+            "max_uses": int(r["max_uses"]),
+            "used_count": int(r["used_count"]),
+            "grant_tier": r["grant_tier"],
+            "grant_tier_label": TIER_CONFIG.get(r["grant_tier"], TIER_CONFIG["normal"])["label"],
+            "note": r["note"],
+            "is_active": bool(r["is_active"]),
+            "expired": bool(exp > 0 and time.time() > exp),
+            "expires_at": datetime.fromtimestamp(exp, BJ_TZ).strftime("%Y-%m-%d %H:%M") if exp > 0 else "永久有效",
+            "created_at": datetime.fromtimestamp(r["created_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M"),
+        }
+
+    def list_invite_codes(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM invite_codes ORDER BY id DESC").fetchall()
+            return [self._row_to_invite(r) for r in rows]
+
+    def toggle_invite_code(self, code_id: int, is_active: bool) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE invite_codes SET is_active=? WHERE id=?", (int(bool(is_active)), int(code_id)))
+            conn.commit()
+            row = conn.execute("SELECT * FROM invite_codes WHERE id=?", (int(code_id),)).fetchone()
+            if not row:
+                raise ValueError("邀请码不存在")
+            return self._row_to_invite(row)
+
+    def delete_invite_code(self, code_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM invite_codes WHERE id=?", (int(code_id),))
+            conn.commit()
+
+    def get_admin_stats(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            u_tot = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            u_act = int(conn.execute("SELECT COUNT(*) FROM users WHERE is_active=1").fetchone()[0])
+            inv_act = int(conn.execute("SELECT COUNT(*) FROM invite_codes WHERE is_active=1 AND (max_uses <= 0 OR used_count < max_uses)").fetchone()[0])
+            rec_row = conn.execute("SELECT COUNT(*) AS c, COALESCE(SUM(size_bytes), 0) AS s FROM recordings").fetchone()
+            snap_cnt = int(conn.execute("SELECT COUNT(*) FROM monitor_snapshots").fetchone()[0])
+            return {
+                "total_users": u_tot,
+                "active_users": u_act,
+                "available_invites": inv_act,
+                "total_recordings": int(rec_row["c"] or 0),
+                "total_storage_mb": round(int(rec_row["s"] or 0) / (1024 * 1024), 2),
+                "total_snapshots": snap_cnt,
+            }

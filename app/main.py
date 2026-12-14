@@ -328,11 +328,25 @@ def main(argv: list[str] | None = None) -> int:
     url = server.start()
 
     if args.server_only:
+        import signal
+        import time
+
+        stop_evt = False
+
+        def _on_signal(signum, _frame):
+            nonlocal stop_evt
+            logger.info(f"收到停止信号 ({signum})，正在优雅保存历史数据与录制文件...")
+            stop_evt = True
+
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+        if getattr(server, "bootstrap_info", None):
+            bi = server.bootstrap_info
+            logger.info(f"初始管理员账号: {bi['username']} | 密码: {bi['password']} | 初始邀请码: {', '.join(bi['invite_codes'])}")
         logger.info(f"Running in server-only mode: {url} (Press Ctrl+C to stop)")
         try:
-            while True:
-                import time
-                time.sleep(1)
+            while not stop_evt:
+                time.sleep(0.5)
         except KeyboardInterrupt:
             pass
         finally:

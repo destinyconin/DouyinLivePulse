@@ -4,783 +4,1050 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>抖韵直播看板 · Douyin Live Pulse</title>
-  <link rel="icon" type="image/png" href="/assets/icon.png" />
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Command Header (Demo mode removed; multi-room + schedule + FFmpeg added) -->
-    <header class="neu-card top-bar">
-      <div class="brand">
-        <div class="brand-logo neu-inset-circle">
-          <img src="/assets/icon.png" alt="logo" />
+  <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
+  <div class="auth-overlay" id="authOverlay">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="claude-mark">
+          <img src="/assets/logo.svg" alt="logo" />
         </div>
-        <div class="brand-text">
-          <div class="brand-title-row">
-            <h1>抖韵直播看板</h1>
-            <span class="version-pill" id="appVersion">v2.0.0</span>
-          </div>
-          <div class="status-line">
-            <span class="status-dot" id="statusDot"></span>
-            <span id="statusText" title="等待添加直播间">等待添加直播间</span>
-          </div>
-        </div>
+        <h1>抖韵直播看板</h1>
+        <p class="auth-subtitle">多房间抖音直播实时监控 · 精准音浪与送礼统计 · 24h 后台定时录制</p>
       </div>
 
-      <div class="connect-group">
-        <div class="room-input-wrap neu-inset">
-          <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="11" cy="11" r="7"></circle>
-            <path d="M20 20l-3.5-3.5"></path>
-          </svg>
-          <input
-            id="roomInput"
-            type="text"
-            placeholder="输入直播间号 / live.douyin.com 链接 / 分享口令（支持右键粘贴）..."
-            autocomplete="off"
-          />
-          <button class="icon-mini-btn" id="recentToggleBtn" title="最近监控的直播间" aria-label="最近记录">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="6 9 12 15 18 9"></polyline>
-            </svg>
-          </button>
-          <div class="recent-dropdown neu-card hidden" id="recentDropdown"></div>
-        </div>
-
-        <button class="neu-btn neu-btn-primary" id="quickAddBtn" title="立即添加并启动该直播间监控（不影响其他已在监控的房间）">
-          <span class="btn-dot"></span>
-          <span>添加监控</span>
-        </button>
-
-        <button class="neu-btn neu-btn-sm" id="scheduleAddBtn" title="配置定时时段监控、下播30分钟自动停止与自动录制">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="9"></circle>
-            <polyline points="12 7 12 12 15 14"></polyline>
-          </svg>
-          <span>定时/录制</span>
-        </button>
+      <div class="auth-tabs">
+        <button class="auth-tab active" id="tabLogin" data-auth-tab="login">登录账号</button>
+        <button class="auth-tab" id="tabRegister" data-auth-tab="register">邀请码注册</button>
       </div>
 
-      <div class="header-actions">
-        <button class="neu-btn neu-btn-sm" id="recorderCfgBtn" title="FFmpeg 录制路径、画质与保存目录设置">
-          <span class="led-dot" id="ffmpegLed"></span>
-          <span>录制设置</span>
-        </button>
-        <button class="neu-btn neu-btn-sm" id="cookieBtn" title="自动获取与配置抖音 Cookie">
-          <span class="led-dot" id="cookieLed"></span>
-          <span>Cookie</span>
-        </button>
-        <button class="neu-icon-btn" id="pinBtn" title="窗口置顶（Win32异步置顶）" aria-label="窗口置顶">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 17v5"></path>
-            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1h1V4H7v2h1a1 1 0 0 1 1 1z"></path>
-          </svg>
-        </button>
-        <button class="neu-icon-btn" id="themeBtn" title="切换明 / 暗拟态主题" aria-label="切换主题">
-          <svg id="themeIconSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="5"></circle>
-            <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"></path>
-          </svg>
-          <svg id="themeIconMoon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-          </svg>
-        </button>
+      <form id="loginForm" class="auth-form">
+        <label class="field">
+          <span>用户名</span>
+          <input id="loginUsername" type="text" placeholder="请输入用户名" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input id="loginPassword" type="password" placeholder="请输入密码" autocomplete="current-password" required />
+        </label>
+        <div class="auth-error hidden" id="loginError"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="loginSubmitBtn">进入工作台</button>
+      </form>
+
+      <form id="registerForm" class="auth-form hidden">
+        <label class="field">
+          <span>邀请码（仅管理员发放）</span>
+          <input id="regInviteCode" type="text" placeholder="例如：PULSE-XXXXXXXX" autocomplete="off" required />
+        </label>
+        <label class="field">
+          <span>用户名</span>
+          <input id="regUsername" type="text" placeholder="2~32位字母/数字/中文" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>设置密码</span>
+          <input id="regPassword" type="password" placeholder="至少 6 位密码" autocomplete="new-password" required />
+        </label>
+        <label class="field">
+          <span>确认密码</span>
+          <input id="regPassword2" type="password" placeholder="再次输入密码" autocomplete="new-password" required />
+        </label>
+        <div class="auth-error hidden" id="registerError"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="registerSubmitBtn">使用邀请码注册</button>
+      </form>
+
+      <div class="auth-foot">
+        <span>数据独立隔离 · 关掉网页后台依然定时监控与录制</span>
       </div>
-    </header>
-
-    <!-- Multi-Room Tab Bar -->
-    <nav class="neu-card room-tabs-bar" id="roomTabsBar">
-      <div class="room-tabs-scroll" id="roomTabsList">
-        <div class="room-tabs-empty">暂未添加直播间，可在上方输入房间号点击「添加监控」或「定时/录制」同时监控多个直播间</div>
-      </div>
-      <div class="room-tabs-right">
-        <span class="rooms-count-pill neu-inset" id="roomsSummaryPill">0 房间</span>
-        <button class="neu-btn neu-btn-xs" id="overviewToggleBtn" title="同时浏览全部监控中直播间的实时数据概览">多房总览</button>
-      </div>
-    </nav>
-
-    <!-- Main Body Workspace -->
-    <div class="workspace">
-      <!-- Left Sidebar: Active Room Controls, Switches & Contributor Leaderboard -->
-      <aside class="sidebar">
-        <!-- Active Room Control Card -->
-        <section class="neu-card room-card" id="roomCard">
-          <div class="room-card-top">
-            <span class="room-badge" id="roomBadge">未选择</span>
-            <span class="room-uptime" id="roomUptime">00:00:00</span>
-          </div>
-          <div class="room-anchor" id="roomAnchor">请先添加直播间</div>
-          <div class="room-title" id="roomTitle">支持多直播间并发监控、定时时段、下播30分钟自动停止与 FFmpeg 录制</div>
-          <div class="room-rule-line hidden" id="roomRuleLine"></div>
-          <div class="room-actions-row">
-            <button class="micro-pill primary-pill" id="roomStartStopBtn" disabled>启动</button>
-            <button class="micro-pill rec-pill" id="roomRecordBtn" disabled title="使用 FFmpeg 无损录制当前直播流">录制</button>
-            <button class="micro-pill" id="roomEditTaskBtn" disabled title="修改本房间定时时段、下播超时与自动录制">定时/规则</button>
-          </div>
-        </section>
-
-        <!-- Feature Switches Card -->
-        <section class="neu-card panel-section">
-          <div class="section-head compact-head">
-            <h2>功能独立开关</h2>
-            <div class="quick-switch-actions">
-              <button class="micro-pill" id="enableAllBtn">全开</button>
-              <button class="micro-pill" id="focusCoreBtn">专注</button>
-            </div>
-          </div>
-
-          <div class="switch-list" id="switchList">
-            <div class="switch-row" data-key="chat">
-              <div class="switch-meta">
-                <span class="switch-led led-chat"></span>
-                <div>
-                  <div class="switch-name">聊天弹幕</div>
-                  <div class="switch-sub">文字 / 表情 / 飘屏</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-chat">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="chat" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="gift">
-              <div class="switch-meta">
-                <span class="switch-led led-gift"></span>
-                <div>
-                  <div class="switch-name">礼物动态</div>
-                  <div class="switch-sub">连击去重与音浪统计</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-gift">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="gift" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="like">
-              <div class="switch-meta">
-                <span class="switch-led led-like"></span>
-                <div>
-                  <div class="switch-name">点赞动态</div>
-                  <div class="switch-sub">增量聚合与权威总赞</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-like">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="like" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="member">
-              <div class="switch-meta">
-                <span class="switch-led led-member"></span>
-                <div>
-                  <div class="switch-name">进场动态</div>
-                  <div class="switch-sub">观众进入与等级标识</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-member">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="member" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="fansclub">
-              <div class="switch-meta">
-                <span class="switch-led led-fansclub"></span>
-                <div>
-                  <div class="switch-name">粉丝团动态</div>
-                  <div class="switch-sub" id="fansSubLine">入团 0 · 升级 0 · 点亮 0</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-fansclub">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="fansclub" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="stats">
-              <div class="switch-meta">
-                <span class="switch-led led-stats"></span>
-                <div>
-                  <div class="switch-name">观看人数统计</div>
-                  <div class="switch-sub">在线 / 累计与趋势看板</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-stats">ON</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="stats" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="switch-row" data-key="social">
-              <div class="switch-meta">
-                <span class="switch-led led-social"></span>
-                <div>
-                  <div class="switch-name">关注与分享</div>
-                  <div class="switch-sub">新增关注 / 分享播报</div>
-                </div>
-              </div>
-              <div class="switch-right">
-                <span class="count-chip" id="cnt-social">0</span>
-                <label class="neu-toggle">
-                  <input type="checkbox" data-switch="social" checked />
-                  <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-                </label>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Collector Options Card -->
-        <section class="neu-card panel-section compact-section">
-          <div class="section-head compact-head">
-            <h2>运行与显示选项</h2>
-          </div>
-          <div class="option-grid">
-            <div class="option-cell" title="关闭对应开关时，在底层直接跳过 Protobuf 解析以节省 CPU">
-              <span>底层省流</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" data-option="deep_mute" />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </div>
-            <div class="option-cell" title="断线或节点切换时自动重连">
-              <span>自动重连</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" data-option="auto_reconnect" checked />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </div>
-            <div class="option-cell" title="在右侧独立固定高价值礼物与粉丝团动态栏">
-              <span>双栏礼物</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" data-option="split_panel" checked />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </div>
-            <div class="option-cell" title="缩小弹幕行间距，同屏显示更多条消息">
-              <span>紧凑行距</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" data-option="compact_rows" />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </div>
-            <div class="option-cell option-span-2" title="默认直连国内抖音节点（推荐）；仅在无法直连时再开启系统代理">
-              <span>使用系统代理（默认直连防超时）</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" data-option="use_system_proxy" />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </div>
-          </div>
-        </section>
-
-        <!-- Contributor Ranklist Card (Real Douyin Nicknames + Inferred Soundwave) -->
-        <section class="neu-card panel-section gifter-section">
-          <div class="section-head compact-head">
-            <div class="head-with-badge">
-              <h2>直播间贡献榜</h2>
-              <span class="mini-count-pill" id="rankCountBadge">0人</span>
-            </div>
-            <div class="quick-switch-actions">
-              <button class="micro-pill" id="refreshRankBtn" title="立即刷新贡献榜">刷新</button>
-              <button class="micro-pill" id="openRankModalBtn" title="查看全部上榜用户与总音浪反推明细">明细</button>
-            </div>
-          </div>
-          <div class="rank-hidden-tip hidden" id="rankHiddenTip" title="点击立即自动获取登录 Cookie">
-            <span>当前隐藏贡献分 · 点此自动获取 Cookie 解锁</span>
-          </div>
-          <div class="gifter-list" id="gifterList">
-            <div class="empty-mini">连接直播间后自动获取真实贡献榜</div>
-          </div>
-        </section>
-      </aside>
-
-      <!-- Main Stage: Single Room Detail OR Multi-Room Overview -->
-      <main class="main-stage">
-        <!-- Multi-Room Overview Grid (toggled via "多房总览") -->
-        <section class="neu-card overview-panel hidden" id="overviewPanel">
-          <div class="overview-head">
-            <div>
-              <h3>多直播间并发监控总览</h3>
-              <span class="chart-sub">所有已添加房间均在后台独立采集、计时与录制，点击任意卡片进入详情视图</span>
-            </div>
-            <button class="neu-btn neu-btn-xs" id="closeOverviewBtn">返回单房详情</button>
-          </div>
-          <div class="overview-grid" id="overviewGrid"></div>
-        </section>
-
-        <!-- Single-Room Detail Stage -->
-        <div class="detail-stage" id="detailStage">
-          <!-- Enhanced 6-KPI Stats Dashboard (controlled by `stats` switch) -->
-          <section class="dashboard-block" id="dashboardBlock">
-            <div class="kpi-grid">
-              <div class="neu-card kpi-card kpi-blue">
-                <div class="kpi-head">
-                  <span class="kpi-label">当前观看人数</span>
-                  <span class="kpi-dot dot-blue"></span>
-                </div>
-                <div class="kpi-value" id="kpiCurrentViewers">0</div>
-                <div class="kpi-foot">
-                  <span>峰值在线</span>
-                  <strong id="kpiPeakViewers">0</strong>
-                </div>
-              </div>
-
-              <div class="neu-card kpi-card kpi-indigo">
-                <div class="kpi-head">
-                  <span class="kpi-label">累计观看人数</span>
-                  <span class="kpi-dot dot-indigo"></span>
-                </div>
-                <div class="kpi-value" id="kpiTotalViewers">0</div>
-                <div class="kpi-foot">
-                  <span id="kpiTotalExactLabel">本场新增</span>
-                  <strong id="kpiMemberCount">+0</strong>
-                </div>
-              </div>
-
-              <div class="neu-card kpi-card kpi-amber kpi-clickable" id="kpiSoundwaveCard" title="点击查看直播间贡献榜与总音浪反推明细">
-                <div class="kpi-head">
-                  <span class="kpi-label">反推总音浪</span>
-                  <span class="kpi-dot dot-amber"></span>
-                </div>
-                <div class="kpi-value" id="kpiDiamonds">0</div>
-                <div class="kpi-foot">
-                  <span id="kpiSoundwaveSubLabel">估算流水</span>
-                  <strong id="kpiGiftUnits">¥0.0</strong>
-                </div>
-              </div>
-
-              <div class="neu-card kpi-card kpi-violet">
-                <div class="kpi-head">
-                  <span class="kpi-label" id="kpiFansLabel">粉丝团全景</span>
-                  <span class="kpi-dot dot-violet"></span>
-                </div>
-                <div class="kpi-value" id="kpiFansMain">0</div>
-                <div class="kpi-foot">
-                  <span id="kpiFansBreakdown">入0 · 升0 · 亮0</span>
-                  <strong id="kpiFansActive">活0</strong>
-                </div>
-              </div>
-
-              <div class="neu-card kpi-card kpi-cyan">
-                <div class="kpi-head">
-                  <span class="kpi-label">实时弹幕速率</span>
-                  <span class="kpi-dot dot-cyan"></span>
-                </div>
-                <div class="kpi-value"><span id="kpiDanmuRate">0.0</span><small> 条/分</small></div>
-                <div class="kpi-foot">
-                  <span>本场弹幕</span>
-                  <strong id="kpiChatCount">0 条</strong>
-                </div>
-              </div>
-
-              <div class="neu-card kpi-card kpi-rose">
-                <div class="kpi-head">
-                  <span class="kpi-label">直播间总点赞</span>
-                  <span class="kpi-dot dot-rose"></span>
-                </div>
-                <div class="kpi-value" id="kpiTotalLikes">0</div>
-                <div class="kpi-foot">
-                  <span>权威新增</span>
-                  <strong id="kpiSessionLikes">+0</strong>
-                </div>
-              </div>
-            </div>
-
-            <!-- Dual-Track Live Trend Chart -->
-            <div class="neu-card chart-card">
-              <div class="chart-header">
-                <div class="chart-title-wrap">
-                  <h3>实时热度趋势曲线</h3>
-                  <span class="chart-sub" id="chartSub">每 2 秒自动采样在线人数与弹幕频率（大房 30s 权威校准防偏差）</span>
-                </div>
-                <div class="chart-legend">
-                  <span class="legend-item"><i class="lg-dot lg-blue"></i>在线人数</span>
-                  <span class="legend-item"><i class="lg-dot lg-cyan"></i>弹幕速率 (条/分)</span>
-                  <span class="rec-live-pill hidden" id="recStatusPill">● REC 00:00:00 · 0 MB</span>
-                  <span class="throughput-pill neu-inset" id="throughputPill">0.0 msg/s</span>
-                </div>
-              </div>
-              <div class="chart-well neu-inset" id="chartWell">
-                <canvas id="trendCanvas"></canvas>
-                <div class="chart-tooltip hidden" id="chartTooltip"></div>
-              </div>
-            </div>
-          </section>
-
-          <div class="stats-muted-banner neu-inset hidden" id="statsMutedBanner">
-            <span>「观看人数统计」开关已关闭，顶部数据看板与趋势图已折叠（可在左侧随时重新开启）。</span>
-          </div>
-
-          <!-- Live Event Feed Section -->
-          <section class="neu-card stream-card">
-            <div class="stream-toolbar">
-              <div class="filter-tabs" id="filterTabs">
-                <button class="tab-pill active" data-tab="all">综合流</button>
-                <button class="tab-pill" data-tab="chat">弹幕</button>
-                <button class="tab-pill" data-tab="gift">礼物</button>
-                <button class="tab-pill" data-tab="fansclub">粉丝团</button>
-                <button class="tab-pill" data-tab="member">进场</button>
-                <button class="tab-pill" data-tab="like">点赞</button>
-              </div>
-
-              <div class="toolbar-right">
-                <div class="search-mini neu-inset">
-                  <input id="searchInput" type="text" placeholder="筛选关键词 / 昵称..." autocomplete="off" />
-                </div>
-                <button class="neu-btn neu-btn-xs" id="pauseBtn" title="暂停自动滚屏">暂停滚动</button>
-                <button class="neu-btn neu-btn-xs" id="exportBtn" title="导出当前房间记录为 CSV 表格">导出 CSV</button>
-                <button class="neu-btn neu-btn-xs" id="clearBtn" title="清空当前房间屏幕记录">清空</button>
-              </div>
-            </div>
-
-            <div class="stream-panes" id="streamPanes">
-              <!-- Primary Live Stream Well -->
-              <div class="stream-pane main-pane neu-inset">
-                <div class="feed-list" id="mainFeed">
-                  <div class="empty-state" id="emptyState">
-                    <div class="empty-orb neu-card">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
-                        <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                        <line x1="12" y1="19" x2="12" y2="22"></line>
-                      </svg>
-                    </div>
-                    <h4>多直播间监控与录制已就绪</h4>
-                    <p>在顶部输入直播间号点击「添加监控」立即开始，或点击「定时/录制」设置定时时段、下播 30 分钟自动停止与 FFmpeg 自动录制。</p>
-                  </div>
-                </div>
-                <button class="new-msg-pill neu-btn hidden" id="jumpBottomBtn">有 0 条新消息 ↓</button>
-              </div>
-
-              <!-- Secondary Highlight Stream (Gifts & Fansclub) -->
-              <div class="stream-pane highlight-pane neu-inset" id="highlightPane">
-                <div class="pane-subhead">
-                  <span class="pane-dot"></span>
-                  <span>高价值焦点 · 礼物 &amp; 粉丝团</span>
-                </div>
-                <div class="feed-list" id="highlightFeed">
-                  <div class="empty-mini centered">收到礼物或粉丝团动态时将在此独立固定展示</div>
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-      </main>
     </div>
   </div>
 
-  <!-- Add / Edit Room Task Modal (Schedule + 30min Offline Auto-Stop + FFmpeg Auto-Record) -->
-  <div class="modal-backdrop hidden" id="roomTaskModal">
-    <div class="neu-card modal-box">
-      <div class="modal-head">
-        <div>
-          <h3 id="roomTaskModalTitle">添加直播间监控任务</h3>
-          <p class="modal-desc">支持多房间并发监控、定时时段启停、下播超时自动停止及 FFmpeg 自动无损录制。</p>
+  <!-- Main Multi-Tenant Workspace (Claude AI Style) -->
+  <div class="claude-app hidden" id="appShell">
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
+    <!-- Left Navigation Sidebar -->
+    <aside class="cl-sidebar" id="clSidebar">
+      <div class="cl-sidebar-top">
+        <div class="cl-brand">
+          <img src="/assets/logo.svg" alt="logo" class="cl-brand-icon" />
+          <div class="cl-brand-text">
+            <span class="cl-brand-title">抖韵看板</span>
+            <span class="cl-brand-ver" id="appVersion">v2.0</span>
+          </div>
         </div>
-        <button class="neu-icon-btn" id="closeRoomTaskModalBtn" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
+        <button class="icon-btn mobile-close-btn" id="closeSidebarBtn" aria-label="关闭导航">✕</button>
       </div>
 
-      <div class="modal-body form-stack">
-        <div class="form-row-2">
-          <label class="form-field">
-            <span>直播间号 / 链接</span>
-            <input id="taskRoomInput" class="neu-input neu-inset" type="text" placeholder="纯数字房间号或 live.douyin.com 链接" />
-          </label>
-          <label class="form-field">
-            <span>备注别名（可选）</span>
-            <input id="taskAliasInput" class="neu-input neu-inset" type="text" placeholder="如：主号直播间" />
-          </label>
+      <nav class="cl-nav">
+        <div class="nav-group-label">工作区</div>
+        <button class="cl-nav-item active" data-view="monitor">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span>实时监控</span>
+          <span class="nav-badge" id="navRoomsBadge">0</span>
+        </button>
+        <button class="cl-nav-item" data-view="overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>多房总览</span>
+        </button>
+        <button class="cl-nav-item" data-view="history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
+          <span>近一周数据</span>
+        </button>
+        <button class="cl-nav-item" data-view="recordings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
+          <span>我的录制</span>
+          <span class="nav-badge" id="navQuotaBadge">0/1</span>
+        </button>
+        <button class="cl-nav-item hidden" id="navAdminBtn" data-view="admin">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l8 4v6c0 5-3.5 9.5-8 10-4.5-.5-8-5-8-10V6l8-4z"/></svg>
+          <span>系统管理</span>
+        </button>
+
+        <div class="nav-group-label" style="margin-top:16px">配置与工具</div>
+        <button class="cl-nav-item" id="cookieBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="9" r="1"/><circle cx="14" cy="15" r="1"/><circle cx="9" cy="15" r="1"/></svg>
+          <span>抖音 Cookie</span>
+          <span class="status-dot-sm" id="cookieLed"></span>
+        </button>
+        <button class="cl-nav-item" id="recorderCfgBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          <span>录制偏好</span>
+          <span class="status-dot-sm" id="ffmpegLed"></span>
+        </button>
+        <button class="cl-nav-item" id="changePwdBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>修改密码</span>
+        </button>
+
+        <!-- Feature Switches & Options (collapsible inside Left Workspace Sidebar) -->
+        <div class="nav-group-row" style="margin-top:14px">
+          <button class="nav-collapse-btn" id="toggleSidebarSwitchesBtn" type="button">
+            <span>采集开关与选项</span>
+            <span class="chev" id="sidebarSwChev">▾</span>
+          </button>
+          <div class="sidebar-sw-actions">
+            <button class="btn btn-ghost btn-xxs" id="enableAllBtn">全开</button>
+            <button class="btn btn-ghost btn-xxs" id="focusCoreBtn">专注</button>
+          </div>
+        </div>
+        <div class="sidebar-switches-card" id="sidebarSwitchesBody">
+          <div class="switch-list sidebar-switch-list" id="switchList">
+            <div class="switch-row"><span>聊天弹幕 <em id="cnt-chat">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="chat" checked /><span></span></label></div>
+            <div class="switch-row"><span>礼物动态 <em id="cnt-gift">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="gift" checked /><span></span></label></div>
+            <div class="switch-row"><span>点赞动态 <em id="cnt-like">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="like" checked /><span></span></label></div>
+            <div class="switch-row"><span>进场动态 <em id="cnt-member">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="member" checked /><span></span></label></div>
+            <div class="switch-row"><span>粉丝团 <em id="cnt-fansclub">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="fansclub" checked /><span></span></label></div>
+            <div class="switch-row"><span>PK 战况 <em id="cnt-pk">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="pk" checked /><span></span></label></div>
+            <div class="switch-row"><span>小黄车卖货 <em id="cnt-ecom">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="ecom" checked /><span></span></label></div>
+            <div class="switch-row"><span>关注与分享 <em id="cnt-social">0</em></span><label class="cl-toggle"><input type="checkbox" data-switch="social" checked /><span></span></label></div>
+          </div>
+          <div class="divider" style="margin:9px 0"></div>
+          <div class="option-grid sidebar-option-grid">
+            <label class="opt-row"><span>自动重连</span><input type="checkbox" data-option="auto_reconnect" checked /></label>
+            <label class="opt-row"><span>底层省流</span><input type="checkbox" data-option="deep_mute" /></label>
+            <label class="opt-row"><span>紧凑行距</span><input type="checkbox" data-option="compact_rows" /></label>
+          </div>
+        </div>
+      </nav>
+
+      <div class="cl-sidebar-foot">
+        <div class="user-card">
+          <div class="user-avatar" id="userAvatar">U</div>
+          <div class="user-meta">
+            <div class="user-name" id="userNameDisplay">-</div>
+            <span class="tier-pill" id="userTierBadge">普通会员</span>
+          </div>
+        </div>
+        <div class="sidebar-foot-actions">
+          <button class="btn btn-ghost btn-xs" id="themeBtn" title="切换明 / 暗主题">☀ 主题</button>
+          <button class="btn btn-ghost btn-xs" id="logoutBtn">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Right Workspace -->
+    <div class="cl-main">
+      <!-- Top Bar -->
+      <header class="cl-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu-btn" id="openSidebarBtn" aria-label="打开菜单">☰</button>
+          <div class="topbar-status">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">服务已就绪</span>
+          </div>
         </div>
 
-        <div class="form-card neu-inset">
-          <div class="form-card-head">
-            <span>开启定时时段监控</span>
-            <label class="neu-toggle neu-toggle-sm">
-              <input type="checkbox" id="taskSchedEnabled" />
-              <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-            </label>
+        <div class="topbar-add-bar">
+          <div class="input-with-drop">
+            <input id="roomInput" type="text" placeholder="输入抖音直播间号 / 链接 / 分享口令..." autocomplete="off" />
+            <button class="icon-mini" id="recentToggleBtn" title="最近监控过的直播间">▾</button>
+            <div class="recent-dropdown hidden" id="recentDropdown"></div>
           </div>
-          <div class="form-row-3" id="taskSchedFields">
-            <label class="form-field">
-              <span>开始时间 (HH:MM)</span>
-              <input id="taskSchedStart" class="neu-input neu-inset" type="time" value="20:00" />
-            </label>
-            <label class="form-field">
-              <span>结束时间（留空不限）</span>
-              <input id="taskSchedEnd" class="neu-input neu-inset" type="time" value="" />
-            </label>
-            <label class="form-field form-check-inline">
-              <span>每日循环</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" id="taskSchedDaily" checked />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
-            </label>
+          <button class="btn btn-primary btn-sm" id="quickAddBtn">添加监控</button>
+          <button class="btn btn-secondary btn-sm" id="scheduleAddBtn">定时 / 录制</button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: Real-Time Monitor -->
+      <div class="view-pane" id="viewMonitor">
+        <!-- Multi-Room Tabs Strip -->
+        <div class="room-tabs-strip">
+          <div class="room-tabs-scroll" id="roomTabsList">
+            <div class="room-tabs-empty">暂未添加直播间 · 在上方输入房间号点击「添加监控」或「定时 / 录制」</div>
+          </div>
+          <span class="pill-muted" id="roomsSummaryPill">0 房间</span>
+        </div>
+
+        <!-- Active Room Header Card -->
+        <section class="cl-card room-banner">
+          <div class="room-banner-left">
+            <div class="room-banner-meta">
+              <span class="badge badge-neutral" id="roomBadge">未选择</span>
+              <span class="mono-text" id="roomUptime">00:00:00</span>
+              <span class="rec-live-pill hidden" id="recStatusPill">● REC 00:00:00 · 0 MB</span>
+              <span class="pill-muted" id="throughputPill">0.0 msg/s</span>
+            </div>
+            <h2 class="room-banner-anchor" id="roomAnchor">请先添加或选择一个直播间</h2>
+            <p class="room-banner-sub" id="roomTitle">支持多房间后台 24 小时并发监控、定时启停、精准音浪与送礼人数统计及 FFmpeg 无损录制</p>
+            <div class="room-rule-line hidden" id="roomRuleLine"></div>
+          </div>
+          <div class="room-banner-actions">
+            <button class="btn btn-primary btn-sm" id="roomStartStopBtn" disabled>启动监控</button>
+            <button class="btn btn-outline-danger btn-sm" id="roomRecordBtn" disabled>开始录制</button>
+            <button class="btn btn-secondary btn-sm" id="roomEditTaskBtn" disabled>定时 / 规则</button>
+          </div>
+        </section>
+
+        <!-- 6-KPI Grid -->
+        <section id="dashboardBlock">
+          <div class="kpi-grid">
+            <div class="cl-card kpi-card">
+              <div class="kpi-top"><span class="kpi-label">当前在线人数</span><span class="kpi-dot dot-blue"></span></div>
+              <div class="kpi-value" id="kpiCurrentViewers">0</div>
+              <div class="kpi-foot"><span>峰值在线</span><strong id="kpiPeakViewers">0</strong></div>
+            </div>
+
+            <div class="cl-card kpi-card">
+              <div class="kpi-top"><span class="kpi-label">累计观看人数</span><span class="kpi-dot dot-indigo"></span></div>
+              <div class="kpi-value" id="kpiTotalViewers">0</div>
+              <div class="kpi-foot"><span id="kpiTotalExactLabel">本场新增</span><strong id="kpiMemberCount">+0</strong></div>
+            </div>
+
+            <div class="cl-card kpi-card kpi-clickable kpi-accent" id="kpiSoundwaveCard" title="点击查看贡献榜与精准音浪/送礼人数明细">
+              <div class="kpi-top"><span class="kpi-label">精准总音浪</span><span class="kpi-dot dot-terracotta"></span></div>
+              <div class="kpi-value" id="kpiDiamonds">0</div>
+              <div class="kpi-foot"><span id="kpiSoundwaveSubLabel">送礼 0 人</span><strong id="kpiGiftUnits">¥0.0</strong></div>
+            </div>
+
+            <div class="cl-card kpi-card">
+              <div class="kpi-top"><span class="kpi-label" id="kpiFansLabel">粉丝团全景</span><span class="kpi-dot dot-violet"></span></div>
+              <div class="kpi-value" id="kpiFansMain">0</div>
+              <div class="kpi-foot"><span id="kpiFansBreakdown">入0·升0·亮0</span><strong id="kpiFansActive">活0</strong></div>
+            </div>
+
+            <div class="cl-card kpi-card">
+              <div class="kpi-top"><span class="kpi-label">实时弹幕速率</span><span class="kpi-dot dot-teal"></span></div>
+              <div class="kpi-value"><span id="kpiDanmuRate">0.0</span><small> 条/分</small></div>
+              <div class="kpi-foot"><span>本场弹幕</span><strong id="kpiChatCount">0 条</strong></div>
+            </div>
+
+            <div class="cl-card kpi-card">
+              <div class="kpi-top"><span class="kpi-label">直播间总点赞</span><span class="kpi-dot dot-rose"></span></div>
+              <div class="kpi-value" id="kpiTotalLikes">0</div>
+              <div class="kpi-foot"><span>权威新增</span><strong id="kpiSessionLikes">+0</strong></div>
+            </div>
+          </div>
+
+          <!-- Real-Time Dual-Track Trend Chart (Collapsible) -->
+          <div class="cl-card chart-card" id="liveTrendCard">
+            <div class="section-head" style="margin-bottom:8px">
+              <div class="head-inline">
+                <h3>实时热度趋势</h3>
+                <span class="sub-text">2s 采样在线与弹幕速率 · 每分钟沉淀入库</span>
+              </div>
+              <div class="head-actions">
+                <div class="chart-legend">
+                  <span><i class="lg-dot dot-terracotta"></i>在线人数</span>
+                  <span><i class="lg-dot dot-teal"></i>弹幕速率 (条/分)</span>
+                </div>
+                <button class="btn btn-ghost btn-xxs" id="toggleTrendBtn">收起 ▴</button>
+              </div>
+            </div>
+            <div class="chart-well" id="chartWell">
+              <canvas id="trendCanvas"></canvas>
+              <div class="chart-tooltip hidden" id="chartTooltip"></div>
+            </div>
+          </div>
+
+          <!-- Real-Time PK Battle Dashboard (Smart Auto-Expand on Live PK + Collapsible History) -->
+          <div class="cl-card pk-card" id="pkDashboardCard">
+            <div class="section-head" style="margin-bottom:8px">
+              <div class="head-inline">
+                <h3>⚔ 实时 PK 战况看板</h3>
+                <span class="badge badge-neutral" id="pkStatusBadge">空闲待战</span>
+                <span class="pill-muted" id="pkSummaryPill">共 0 场 · 0胜 0负 0平</span>
+              </div>
+              <div class="head-actions">
+                <button class="btn btn-secondary btn-xs" id="togglePkHistoryBtn">展开记录 ▾</button>
+                <button class="btn btn-ghost btn-xs" id="resolvePkNamesBtn" title="自动联网补全历史 PK 中显示为 主播#xxxx 的真实抖音昵称">补全昵称</button>
+                <button class="btn btn-ghost btn-xs" id="exportPkBtn">导出 CSV</button>
+                <button class="btn btn-ghost btn-xs" id="clearPkBtn">清空</button>
+              </div>
+            </div>
+
+            <!-- Live PK Scoreboard & Animated Blood Bar -->
+            <div class="pk-live-arena hidden" id="pkLiveArena">
+              <div class="pk-arena-meta">
+                <span class="badge badge-warm" id="pkArenaMode">1v1 PK</span>
+                <span class="sub-text" id="pkArenaStart">开始时间：--:--:--</span>
+                <span class="mono-text pk-arena-timer" id="pkArenaTimer">00:00</span>
+                <span class="pk-diff-pill" id="pkArenaDiff">势均力敌</span>
+              </div>
+              <div class="pk-scoreboard">
+                <div class="pk-side pk-side-self">
+                  <div class="pk-side-tag">我方</div>
+                  <div class="pk-side-name" id="pkSelfName">-</div>
+                  <div class="pk-side-score" id="pkSelfScore">0</div>
+                  <div class="pk-side-mvp hidden" id="pkSelfMvp"></div>
+                </div>
+                <div class="pk-vs-emblem">VS</div>
+                <div class="pk-side pk-side-opp">
+                  <div class="pk-side-tag">对手</div>
+                  <div class="pk-side-name" id="pkOppName">-</div>
+                  <div class="pk-side-score" id="pkOppScore">0</div>
+                  <div class="pk-side-mvp hidden" id="pkOppMvp"></div>
+                </div>
+              </div>
+              <div class="pk-bloodbar-wrap">
+                <div class="pk-bloodbar">
+                  <div class="pk-bar-self" id="pkBarSelf" style="width:50%"></div>
+                  <div class="pk-bar-opp" id="pkBarOpp" style="width:50%"></div>
+                </div>
+                <div class="pk-bar-labels">
+                  <span id="pkBarSelfPct">50.0%</span>
+                  <span id="pkBarTheme" class="sub-text"></span>
+                  <span id="pkBarOppPct">50.0%</span>
+                </div>
+              </div>
+              <div class="pk-multi-chips hidden" id="pkMultiChips"></div>
+            </div>
+
+            <!-- Compact Idle Summary Bar (Click to Expand Per-Match Table) -->
+            <div class="pk-idle-strip" id="pkIdleStrip">
+              <span id="pkIdleText">当前暂无进行中的 PK · 开打 PK 时自动识别对手真实抖音昵称、实时比分与开始时间，并每场独立归档。</span>
+            </div>
+
+            <!-- Per-Match PK History Table (Collapsible when Idle) -->
+            <div class="pk-history-wrap hidden" id="pkHistoryWrap">
+              <div class="table-scroll" style="max-height:240px">
+                <table class="cl-table pk-table">
+                  <thead>
+                    <tr>
+                      <th>场次</th>
+                      <th>开始时间</th>
+                      <th>对阵对手（真实抖音名）</th>
+                      <th style="text-align:right">我方 PK 值</th>
+                      <th style="text-align:right">对手 PK 值</th>
+                      <th style="text-align:right">分差</th>
+                      <th>结果 / 状态</th>
+                      <th style="text-align:right">时长</th>
+                      <th style="text-align:right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pkHistoryBody">
+                    <tr><td colspan="9" class="empty-mini">暂无 PK 场次记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real-Time E-Commerce (小黄车) Sales Dashboard -->
+          <div class="cl-card ecom-card" id="ecomDashboardCard">
+            <div class="section-head" style="margin-bottom:8px">
+              <div class="head-inline">
+                <h3>🛒 直播小黄车卖货看板</h3>
+                <span class="badge badge-neutral" id="ecomStatusBadge">未挂小黄车</span>
+                <span class="pill-muted" id="ecomSummaryPill">0 商品 · 本场估算 ¥0</span>
+              </div>
+              <div class="head-actions">
+                <button class="btn btn-secondary btn-xs" id="toggleEcomListBtn">展开商品橱窗 ▾</button>
+                <button class="btn btn-ghost btn-xs" id="refreshEcomBtn">刷新橱窗</button>
+                <button class="btn btn-ghost btn-xs" id="exportEcomBtn">导出 CSV</button>
+                <button class="btn btn-ghost btn-xs" id="clearEcomBtn">清空</button>
+              </div>
+            </div>
+
+            <div class="inline-notice hidden" id="ecomLoginTip">当前未登录 Cookie · 点此配置登录态 Cookie 以解锁完整小黄车商品橱窗、实时售价与销量估算</div>
+
+            <!-- Currently Explaining Product Spotlight -->
+            <div class="ecom-explain-box hidden" id="ecomExplainBox">
+              <img class="ecom-cover-lg" id="ecomExplainCover" src="" alt="" />
+              <div class="ecom-explain-info">
+                <div class="ecom-explain-meta">
+                  <span class="badge badge-danger">● 正在讲解</span>
+                  <span class="pill-muted" id="ecomExplainIndex">#1</span>
+                  <span class="badge badge-warm hidden" id="ecomExplainHeader"></span>
+                  <a class="btn btn-ghost btn-xxs hidden" id="ecomExplainLink" target="_blank" rel="noopener">查看商品 ↗</a>
+                </div>
+                <div class="ecom-explain-title" id="ecomExplainTitle">-</div>
+                <div class="sub-text" id="ecomExplainElastic"></div>
+              </div>
+              <div class="ecom-explain-nums">
+                <div class="ecom-price-row">
+                  <strong class="ecom-price" id="ecomExplainPrice">¥0.00</strong>
+                  <span class="ecom-reg-price hidden" id="ecomExplainRegPrice"></span>
+                </div>
+                <div class="ecom-sales-pills">
+                  <span class="badge badge-warm" id="ecomExplainSales">已售 0 件</span>
+                  <span class="badge badge-success" id="ecomExplainDelta">本场 +0 件</span>
+                  <span class="pill-muted" id="ecomExplainGmv">本场约 ¥0</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4-Stat Ecom Strip (shown when room has shopping cart) -->
+            <div class="pk-stats-strip hidden" id="ecomKpiStrip" style="margin-bottom:0;margin-top:8px">
+              <div class="pk-stat-box"><span>小黄车挂车商品</span><strong id="ecomKpiTotal">0 件</strong></div>
+              <div class="pk-stat-box"><span>本场新增销量</span><strong class="pk-diff-pos" id="ecomKpiSessionSales">+0 件</strong></div>
+              <div class="pk-stat-box"><span>本场估算 GMV</span><strong class="text-accent" id="ecomKpiSessionGmv">¥0.0</strong></div>
+              <div class="pk-stat-box"><span>已捕捉累计销量 / GMV</span><strong id="ecomKpiObserved">0 件 · ¥0</strong></div>
+            </div>
+
+            <!-- Collapsible Full Cart Products List -->
+            <div class="ecom-list-wrap hidden" id="ecomProductsWrap">
+              <div class="drawer-toolbar" style="margin-top:10px">
+                <div class="gift-subtabs" id="ecomFilterTabs">
+                  <button class="sub-pill active" data-efilter="all">全部商品</button>
+                  <button class="sub-pill" data-efilter="hot">有销量/热卖</button>
+                  <button class="sub-pill" data-efilter="instock">在售</button>
+                  <button class="sub-pill" data-efilter="soldout">已抢光</button>
+                </div>
+                <input id="ecomSearchInput" class="input-sm" type="text" placeholder="搜索商品名称 / 卖点..." style="width:190px !important" />
+              </div>
+              <div class="table-scroll" style="max-height:300px">
+                <table class="cl-table ecom-table">
+                  <thead>
+                    <tr>
+                      <th>序号</th>
+                      <th>商品名称</th>
+                      <th style="text-align:right">售价 / 原价</th>
+                      <th>状态</th>
+                      <th style="text-align:right">累计已售</th>
+                      <th style="text-align:right">本场新增</th>
+                      <th style="text-align:right">本场估算 GMV</th>
+                      <th style="text-align:right">讲解</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ecomProductsBody">
+                    <tr><td colspan="8" class="empty-mini">等待同步小黄车商品橱窗...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Lower Split: Live Feed + Right Tools (Ranklist & Switches) -->
+        <div class="monitor-bottom-grid">
+          <section class="cl-card stream-card">
+            <div class="stream-toolbar">
+              <div class="filter-tabs" id="filterTabs">
+                <button class="tab-pill active" data-tab="all">综合流</button>
+                <button class="tab-pill" data-tab="gift">礼物 · 焦点 <span class="tab-cnt" id="tabGiftFocusCnt">0</span></button>
+                <button class="tab-pill" data-tab="chat">弹幕</button>
+                <button class="tab-pill" data-tab="pk">PK</button>
+                <button class="tab-pill" data-tab="ecom">小黄车</button>
+                <button class="tab-pill" data-tab="member">进场</button>
+                <button class="tab-pill" data-tab="like">点赞</button>
+              </div>
+              <div class="toolbar-right">
+                <input id="searchInput" class="input-sm" type="text" placeholder="筛选关键词 / 昵称..." autocomplete="off" />
+                <button class="btn btn-ghost btn-xs" id="pauseBtn">暂停滚动</button>
+                <button class="btn btn-ghost btn-xs" id="exportBtn">导出 CSV</button>
+                <button class="btn btn-ghost btn-xs" id="clearBtn">清空</button>
+              </div>
+            </div>
+
+            <div class="stream-panes single-pane" id="streamPanes">
+              <div class="stream-pane main-pane">
+                <!-- Merged High-Value Focus Bar (shown inside 礼物 · 焦点 tab) -->
+                <div class="gift-focus-bar hidden" id="giftFocusBar">
+                  <div class="gift-focus-left">
+                    <span class="gift-focus-title">高价值焦点 · 礼物 &amp; 粉丝团</span>
+                    <div class="gift-subtabs" id="giftSubtabs">
+                      <button class="sub-pill active" data-gift-sub="all">全部焦点</button>
+                      <button class="sub-pill" data-gift-sub="gift">仅礼物</button>
+                      <button class="sub-pill" data-gift-sub="fansclub">仅粉丝团</button>
+                    </div>
+                  </div>
+                  <span class="mono-text" id="giftFocusMeta">礼物 0 件 · 粉丝团 0 条</span>
+                </div>
+                <div class="feed-list" id="mainFeed">
+                  <div class="empty-state" id="emptyState">
+                    <h4>多房间监控与后台录制已就绪</h4>
+                    <p>在顶部输入抖音直播间号并点击「添加监控」；开启定时任务后，即使关闭网页服务端也会按北京时间自动开停监控与无损录制。</p>
+                  </div>
+                </div>
+                <button class="new-msg-pill hidden" id="jumpBottomBtn">有 0 条新消息 ↓</button>
+              </div>
+            </div>
+          </section>
+
+          <div class="monitor-right-col">
+            <!-- Expanded Contributor Ranklist Panel -->
+            <section class="cl-card side-panel rank-panel">
+              <div class="section-head">
+                <div class="head-inline">
+                  <h3>贡献榜</h3>
+                  <span class="badge badge-warm" id="rankCountBadge">送礼 0人</span>
+                </div>
+                <div class="head-actions">
+                  <button class="btn btn-ghost btn-xs" id="refreshRankBtn">刷新</button>
+                  <button class="btn btn-secondary btn-xs" id="openRankModalBtn">全部明细</button>
+                </div>
+              </div>
+              <div class="inline-notice hidden" id="rankHiddenTip">当前隐藏贡献分 · 点此配置登录 Cookie 解锁</div>
+              <div class="gifter-list gifter-list-expanded" id="gifterList">
+                <div class="empty-mini">连接直播间后自动获取真实贡献榜</div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 2: Multi-Room Overview -->
+      <div class="view-pane hidden" id="viewOverview">
+        <div class="page-head">
+          <div>
+            <h2>多直播间并发监控总览</h2>
+            <p class="sub-text">所有房间均在服务端独立运行与定时调度，关闭网页也不影响监控与录制；点击卡片切换单房详情。</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="backToMonitorBtn">返回实时监控</button>
+        </div>
+        <div class="overview-grid" id="overviewGrid"></div>
+      </div>
+
+      <!-- VIEW 3: 7-Day Monitoring History Analytics & Historical Rooms -->
+      <div class="view-pane hidden" id="viewHistory">
+        <div class="page-head">
+          <div>
+            <h2>近一周数据 &amp; 历史监控房间</h2>
+            <p class="sub-text">管理所有历史监控过的直播间，支持单独查看或删除任意房间的监控数据、历史场次与 PK 记录。</p>
+          </div>
+          <div class="head-actions">
+            <select id="historyRoomSelect" class="input-sm" style="min-width:200px"></select>
+            <select id="historyDaysSelect" class="input-sm">
+              <option value="1">近 24 小时</option>
+              <option value="3">近 3 天</option>
+              <option value="7" selected>近 7 天（一周）</option>
+              <option value="30">近 30 天</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" id="historyRefreshBtn">刷新</button>
+            <button class="btn btn-primary btn-sm" id="historyExportBtn">导出日报 CSV</button>
+            <button class="btn btn-outline-danger btn-sm" id="historyDeleteCurrentBtn">删除当前房间数据</button>
           </div>
         </div>
 
-        <div class="form-row-2">
-          <label class="form-field">
-            <span>下播后超时自动停止（分钟，0=不自动停）</span>
-            <input id="taskOfflineMin" class="neu-input neu-inset" type="number" min="0" max="1440" value="30" />
-          </label>
-          <div class="form-field">
-            <span>开播自动 FFmpeg 录制</span>
-            <div class="inline-switch-box neu-inset">
-              <span>检测到开播自动开始录制</span>
-              <label class="neu-toggle neu-toggle-sm">
-                <input type="checkbox" id="taskAutoRecord" />
-                <span class="neu-toggle-track"><span class="neu-toggle-thumb"></span></span>
-              </label>
+        <!-- Collapsible Hamburger Drawer: Historical Monitored Rooms & PK Summary -->
+        <div class="cl-card hamburger-drawer" id="historyRoomsCard">
+          <button class="hamburger-drawer-head" id="historyDrawerToggle" type="button" aria-expanded="false">
+            <div class="head-inline">
+              <span class="hamburger-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+              </span>
+              <strong>历史监控过的房间</strong>
+              <span class="pill-muted" id="historyRoomsCount">共 0 个</span>
+              <span class="badge badge-warm hidden" id="historyDrawerSelectedPill"></span>
+            </div>
+            <div class="head-inline">
+              <span class="sub-text" id="historyDrawerHint">点击展开管理房间与删除历史数据</span>
+              <span class="drawer-chev" id="historyDrawerChev">▾</span>
+            </div>
+          </button>
+
+          <div class="hamburger-drawer-body hidden" id="historyDrawerBody">
+            <div class="drawer-toolbar">
+              <div class="gift-subtabs" id="historyRoomFilterTabs">
+                <button class="sub-pill active" data-hfilter="all">全部房间</button>
+                <button class="sub-pill" data-hfilter="with_data">近区间有数据</button>
+                <button class="sub-pill" data-hfilter="with_pk">有 PK 记录</button>
+                <button class="sub-pill" data-hfilter="archived">历史已移除</button>
+              </div>
+              <input id="historyRoomSearch" class="input-sm" type="text" placeholder="搜索主播 / 房间号..." style="width:180px !important" />
+            </div>
+            <div class="table-scroll" style="max-height:280px">
+              <table class="cl-table">
+                <thead>
+                  <tr>
+                    <th>主播 / 房间号</th>
+                    <th>状态</th>
+                    <th>区间 / 累计场次</th>
+                    <th>PK 战绩记录</th>
+                    <th style="text-align:right">最高在线</th>
+                    <th style="text-align:right">峰值总音浪</th>
+                    <th>最近监控</th>
+                    <th style="text-align:right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="historyRoomsBody">
+                  <tr><td colspan="8" class="empty-mini">暂无历史监控过的房间</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
 
+        <div class="kpi-grid" id="historyKpiGrid">
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">区间最高在线</span><span class="kpi-dot dot-blue"></span></div><div class="kpi-value" id="hkPeakViewers">0</div><div class="kpi-foot"><span>监控场次</span><strong id="hkSessions">0 场</strong></div></div>
+          <div class="cl-card kpi-card kpi-accent"><div class="kpi-top"><span class="kpi-label">区间新增音浪</span><span class="kpi-dot dot-terracotta"></span></div><div class="kpi-value" id="hkSessionDiamonds">0</div><div class="kpi-foot"><span>估算新增流水</span><strong id="hkSessionRmb">¥0.0</strong></div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">单场峰值总音浪</span><span class="kpi-dot dot-indigo"></span></div><div class="kpi-value" id="hkMaxSoundwave">0</div><div class="kpi-foot"><span>峰值估算流水</span><strong id="hkMaxRmb">¥0.0</strong></div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">峰值送礼人数</span><span class="kpi-dot dot-violet"></span></div><div class="kpi-value" id="hkMaxGifters">0</div><div class="kpi-foot"><span>捕获弹幕</span><strong id="hkTotalChats">0 条</strong></div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">区间 PK 战绩</span><span class="kpi-dot dot-rose"></span></div><div class="kpi-value" id="hkPkCount">0 场</div><div class="kpi-foot"><span id="hkPkRecord">0胜 0负 0平</span><strong id="hkPkWinRate">0%</strong></div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">累计监控时长</span><span class="kpi-dot dot-teal"></span></div><div class="kpi-value" id="hkUptime">0m</div><div class="kpi-foot"><span>统计区间</span><strong id="hkDaysLabel">近 7 天</strong></div></div>
+        </div>
+
+        <div class="cl-card chart-card">
+          <div class="section-head" style="margin-bottom:8px">
+            <div>
+              <h3 id="historyChartTitle">近一周趋势曲线</h3>
+              <span class="sub-text">陶土橙：在线人数 · 青绿：总音浪趋势（鼠标悬停查看精确时刻明细）</span>
+            </div>
+          </div>
+          <div class="chart-well" id="historyChartWell">
+            <canvas id="historyCanvas"></canvas>
+            <div class="chart-tooltip hidden" id="historyTooltip"></div>
+          </div>
+        </div>
+
+        <!-- Unified Tabbed Historical Analytics & PK Records -->
+        <div class="cl-card table-card" id="historyAnalyticsCard">
+          <div class="section-head" style="margin-bottom:10px">
+            <div class="filter-tabs" id="historySubtabs">
+              <button class="tab-pill active" data-htab="daily">按日汇总</button>
+              <button class="tab-pill" data-htab="sessions">监控场次 <span class="tab-cnt" id="htabSessionsCnt">0</span></button>
+              <button class="tab-pill" data-htab="pk">⚔ PK 数据记录 <span class="tab-cnt" id="historyPkCount">0</span></button>
+              <button class="tab-pill" data-htab="ecom">🛒 小黄车卖货 <span class="tab-cnt" id="historyEcomCount">0</span></button>
+            </div>
+            <div class="head-actions hidden" id="historyPkActions">
+              <button class="btn btn-ghost btn-xs" id="historyResolvePkBtn">补全对手抖音名</button>
+              <button class="btn btn-secondary btn-xs" id="historyExportPkBtn">导出 PK 记录 CSV</button>
+            </div>
+            <div class="head-actions hidden" id="historyEcomActions">
+              <button class="btn btn-secondary btn-xs" id="historyExportEcomBtn">导出小黄车 CSV</button>
+            </div>
+          </div>
+
+          <div id="htabPaneDaily">
+            <div class="table-scroll">
+              <table class="cl-table">
+                <thead><tr><th>日期</th><th>场次</th><th>最高在线</th><th>峰值总音浪</th><th>新增音浪</th><th>送礼人数</th><th>弹幕数</th><th>监控时长</th></tr></thead>
+                <tbody id="historyDailyBody"><tr><td colspan="8" class="empty-mini">暂无历史数据</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="hidden" id="htabPaneSessions">
+            <div class="table-scroll">
+              <table class="cl-table">
+                <thead><tr><th>开始时间</th><th>结束时间</th><th>最高在线</th><th>总音浪</th><th>新增音浪</th><th>送礼人数</th><th>时长</th><th style="text-align:right">操作</th></tr></thead>
+                <tbody id="historySessionsBody"><tr><td colspan="8" class="empty-mini">暂无场次记录</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="hidden" id="htabPanePk">
+            <div class="pk-stats-strip" id="historyPkStatsStrip">
+              <div class="pk-stat-box"><span>区间总 PK</span><strong id="hpkStatTotal">0 场</strong></div>
+              <div class="pk-stat-box"><span>战绩 / 胜率</span><strong id="hpkStatRecord">0胜 0负 0平 (0%)</strong></div>
+              <div class="pk-stat-box"><span>单场最高我方 PK 值</span><strong class="text-accent" id="hpkStatMax">0</strong></div>
+              <div class="pk-stat-box"><span>累计我方 / 对手 PK 值</span><strong id="hpkStatSums">0 / 0</strong></div>
+            </div>
+            <div class="table-scroll">
+              <table class="cl-table pk-table">
+                <thead><tr><th>场次</th><th>开始时间</th><th>对阵对手（真实抖音名）</th><th style="text-align:right">我方 PK 值</th><th style="text-align:right">对手 PK 值</th><th style="text-align:right">分差</th><th>结果</th><th style="text-align:right">时长</th><th style="text-align:right">操作</th></tr></thead>
+                <tbody id="historyPkBody"><tr><td colspan="9" class="empty-mini">该区间暂无 PK 对阵记录</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="hidden" id="htabPaneEcom">
+            <div class="pk-stats-strip">
+              <div class="pk-stat-box"><span>区间记录商品数</span><strong id="hecomStatCount">0 品</strong></div>
+              <div class="pk-stat-box"><span>本场累计新增销量</span><strong class="pk-diff-pos" id="hecomStatSales">+0 件</strong></div>
+              <div class="pk-stat-box"><span>新增估算 GMV</span><strong class="text-accent" id="hecomStatGmv">¥0.0</strong></div>
+              <div class="pk-stat-box"><span>已捕捉累计估算 GMV</span><strong id="hecomStatTotalGmv">¥0.0</strong></div>
+            </div>
+            <div class="table-scroll">
+              <table class="cl-table ecom-table">
+                <thead><tr><th>序号</th><th>商品名称</th><th style="text-align:right">售价 / 原价</th><th>状态</th><th style="text-align:right">累计已售</th><th style="text-align:right">本场新增</th><th style="text-align:right">本场估算 GMV</th><th style="text-align:right">讲解</th></tr></thead>
+                <tbody id="historyEcomBody"><tr><td colspan="8" class="empty-mini">该区间暂无小黄车卖货记录</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 4: My Recordings & Quota -->
+      <div class="view-pane hidden" id="viewRecordings">
+        <div class="page-head">
+          <div>
+            <h2>我的录制视频</h2>
+            <p class="sub-text">所有录制视频严格按用户独立隔离存储，支持在线播放、下载与删除释放会员配额。</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="refreshRecordingsBtn">刷新列表</button>
+        </div>
+
+        <div class="cl-card quota-banner" id="quotaBanner">
+          <div class="quota-left">
+            <div class="quota-title-row">
+              <span class="tier-pill" id="recTierPill">普通会员</span>
+              <strong id="recQuotaText">已保存 0 / 1 个录制视频</strong>
+              <span class="sub-text" id="recStorageText">· 占用 0.00 MB</span>
+            </div>
+            <p class="sub-text" id="recQuotaDesc">普通会员最多可保存 1 个录制视频，再次录制需先删除旧视频释放配额。</p>
+          </div>
+          <div class="quota-bar-wrap">
+            <div class="quota-bar-bg"><div class="quota-bar-fill" id="recQuotaBar" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <div class="cl-card table-card">
+          <div class="table-scroll">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th>主播 / 直播间</th>
+                  <th>文件名</th>
+                  <th>画质 / 格式</th>
+                  <th>时长</th>
+                  <th>大小</th>
+                  <th>状态</th>
+                  <th>开始时间</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="recordingsTableBody">
+                <tr><td colspan="8" class="empty-mini">暂无录制视频，在实时监控页点击「开始录制」或开启定时自动录制</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 5: Admin Dashboard (role == 'admin' only) -->
+      <div class="view-pane hidden" id="viewAdmin">
+        <div class="page-head">
+          <div>
+            <h2>管理员控制台</h2>
+            <p class="sub-text">管理平台用户、会员等级配额、账号启停、密码重置与邀请码发放。</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="adminRefreshBtn">刷新全部数据</button>
+        </div>
+
+        <div class="kpi-grid admin-kpi-grid">
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">总用户 / 活跃</span></div><div class="kpi-value" id="admUsers">0 / 0</div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">运行中监控房</span></div><div class="kpi-value" id="admMonitors">0</div></div>
+          <div class="cl-card kpi-card kpi-accent"><div class="kpi-top"><span class="kpi-label">正在录制任务</span></div><div class="kpi-value" id="admRecActive">0</div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">全站录制存储</span></div><div class="kpi-value" id="admStorage">0 MB</div></div>
+          <div class="cl-card kpi-card"><div class="kpi-top"><span class="kpi-label">可用邀请码</span></div><div class="kpi-value" id="admInvites">0</div></div>
+        </div>
+
+        <div class="admin-subtabs">
+          <button class="tab-pill active" data-admin-tab="users">用户与会员管理</button>
+          <button class="tab-pill" data-admin-tab="invites">邀请码管理</button>
+        </div>
+
+        <!-- Admin Users Panel -->
+        <div class="cl-card table-card" id="adminUsersPanel">
+          <div class="section-head">
+            <h3>注册用户列表</h3>
+            <input id="adminUserSearch" class="input-sm" type="text" placeholder="搜索用户名..." />
+          </div>
+          <div class="table-scroll">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>用户名</th>
+                  <th>角色</th>
+                  <th>会员等级</th>
+                  <th>状态</th>
+                  <th>房间 / 监控中</th>
+                  <th>录制 / 存储</th>
+                  <th>最近登录</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="adminUsersBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Admin Invites Panel -->
+        <div class="hidden" id="adminInvitesPanel">
+          <div class="cl-card invite-gen-card">
+            <h3>生成新邀请码</h3>
+            <div class="invite-gen-grid">
+              <label class="field">
+                <span>生成数量</span>
+                <input id="invCount" type="number" min="1" max="20" value="1" />
+              </label>
+              <label class="field">
+                <span>单码可用次数</span>
+                <input id="invMaxUses" type="number" min="1" max="999" value="1" />
+              </label>
+              <label class="field">
+                <span>注册赋予会员等级</span>
+                <select id="invGrantTier">
+                  <option value="normal">普通会员（1 录制）</option>
+                  <option value="pro">专业会员（10 录制）</option>
+                  <option value="vip">尊享会员（无限录制）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>有效天数（0=永久）</span>
+                <input id="invExpDays" type="number" min="0" max="3650" value="0" />
+              </label>
+              <label class="field">
+                <span>备注（可选）</span>
+                <input id="invNote" type="text" placeholder="如：发给张三" />
+              </label>
+              <div class="field" style="justify-content:flex-end">
+                <button class="btn btn-primary btn-sm" id="createInvitesBtn">生成邀请码</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cl-card table-card" style="margin-top:16px">
+            <div class="section-head"><h3>邀请码列表</h3></div>
+            <div class="table-scroll">
+              <table class="cl-table">
+                <thead>
+                  <tr>
+                    <th>邀请码</th>
+                    <th>赋予等级</th>
+                    <th>已用 / 上限</th>
+                    <th>备注</th>
+                    <th>过期时间</th>
+                    <th>状态</th>
+                    <th style="text-align:right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="adminInvitesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Room Schedule / Auto-Record Modal -->
+  <div class="modal-backdrop hidden" id="roomTaskModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <h3 id="roomTaskModalTitle">配置直播间监控与定时任务</h3>
+          <p class="sub-text">所有定时时段均按<strong>北京时间</strong>在服务端后台运行，关闭网页后依然自动监控与录制。</p>
+        </div>
+        <button class="icon-btn" id="closeRoomTaskModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
         <div class="form-row-2">
-          <label class="form-field">
-            <span>录制画质偏好</span>
-            <select id="taskRecQuality" class="neu-input neu-inset">
+          <label class="field"><span>直播间号 / 链接</span><input id="taskRoomInput" type="text" placeholder="纯数字房间号或 live.douyin.com 链接" /></label>
+          <label class="field"><span>备注别名（可选）</span><input id="taskAliasInput" type="text" placeholder="如：主号直播间" /></label>
+        </div>
+        <div class="form-subcard">
+          <div class="switch-row"><span>开启定时时段监控（北京时间）</span><label class="cl-toggle"><input type="checkbox" id="taskSchedEnabled" /><span></span></label></div>
+          <div class="form-row-3" id="taskSchedFields" style="margin-top:12px">
+            <label class="field"><span>开始时间</span><input id="taskSchedStart" type="time" value="20:00" /></label>
+            <label class="field"><span>结束时间（留空不限）</span><input id="taskSchedEnd" type="time" value="" /></label>
+            <label class="field"><span>每日循环</span><label class="cl-toggle" style="margin-top:6px"><input type="checkbox" id="taskSchedDaily" checked /><span></span></label></label>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <label class="field"><span>下播超时自动停止（分钟，0=不停）</span><input id="taskOfflineMin" type="number" min="0" max="1440" value="30" /></label>
+          <div class="field">
+            <span>开播自动 FFmpeg 录制</span>
+            <div class="form-subcard" style="padding:8px 12px"><div class="switch-row"><span>开播即自动录制</span><label class="cl-toggle"><input type="checkbox" id="taskAutoRecord" /><span></span></label></div></div>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>录制画质</span>
+            <select id="taskRecQuality">
               <option value="FULL_HD1">原画 / 蓝光 (FULL_HD1)</option>
               <option value="HD1">超清 (HD1)</option>
               <option value="SD1">高清 (SD1)</option>
               <option value="SD2">标清 (SD2)</option>
             </select>
           </label>
-          <label class="form-field">
-            <span>录制封装格式</span>
-            <select id="taskRecFormat" class="neu-input neu-inset">
-              <option value="mp4">MP4（防损坏分段封装，推荐）</option>
+          <label class="field">
+            <span>封装格式</span>
+            <select id="taskRecFormat">
+              <option value="mp4">MP4（分段防损坏，支持在线播放）</option>
               <option value="ts">TS（流式抗断流）</option>
               <option value="flv">FLV（原流直存）</option>
             </select>
           </label>
         </div>
       </div>
-
       <div class="modal-foot">
-        <span class="sub-hint">提示：下播后将持续轮询复播，超过设定分钟未开播则自动停止</span>
-        <div class="modal-foot-right">
-          <button class="neu-btn neu-btn-sm" id="cancelRoomTaskBtn">取消</button>
-          <button class="neu-btn neu-btn-primary neu-btn-sm" id="saveRoomTaskBtn">确定并应用</button>
+        <span class="sub-text">普通会员最多保存 1 个录制，满额时定时录制会提示跳过</span>
+        <div class="head-actions">
+          <button class="btn btn-secondary btn-sm" id="cancelRoomTaskBtn">取消</button>
+          <button class="btn btn-primary btn-sm" id="saveRoomTaskBtn">保存并应用</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- FFmpeg Recorder Global Settings Modal -->
-  <div class="modal-backdrop hidden" id="recorderModal">
-    <div class="neu-card modal-box">
+  <!-- Full Contributor Ranklist Modal -->
+  <div class="modal-backdrop hidden" id="rankModal">
+    <div class="modal-box modal-wide">
       <div class="modal-head">
         <div>
-          <h3>FFmpeg 直播录制设置</h3>
-          <p class="modal-desc">采用 <code>-c copy</code> 零转码直接封装原画流，多路同时录制几乎不占 CPU。</p>
+          <h3>直播间贡献榜 · 精准音浪与送礼人数明细</h3>
+          <p class="sub-text" id="rankModalSource">已剔除 0 音浪观众；1 贡献值 = 1 音浪，10 音浪 = ¥1 账面流水。</p>
         </div>
-        <button class="neu-icon-btn" id="closeRecorderModalBtn" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
+        <button class="icon-btn" id="closeRankModalBtn">✕</button>
       </div>
+      <div class="modal-body">
+        <div class="rank-summary-grid">
+          <div class="stat-pill"><span class="sub-text">贡献榜累加 / 本场实时新增</span><strong id="rmRankSum">0</strong></div>
+          <div class="stat-pill"><span class="sub-text">综合精准总音浪 / 估算流水</span><strong class="text-accent" id="rmInferredTotal">0 (¥0.0)</strong></div>
+          <div class="stat-pill"><span class="sub-text">精准送礼人数（去重） / 更新时间</span><strong id="rmMeta">送礼 0 人 · --:--:--</strong></div>
+        </div>
+        <div class="rank-modal-bar">
+          <input id="rankSearchInput" class="input-sm" type="text" placeholder="搜索抖音昵称 / 抖音号..." style="flex:1" />
+          <button class="btn btn-secondary btn-xs hidden" id="rankUnlockCookieBtn">配置 Cookie 解锁分数</button>
+          <button class="btn btn-secondary btn-xs" id="rankModalRefreshBtn">刷新榜单</button>
+          <button class="btn btn-primary btn-xs" id="exportRankCsvBtn">导出榜单 CSV</button>
+        </div>
+        <div class="table-scroll" style="max-height:420px">
+          <table class="cl-table">
+            <thead><tr><th>名次</th><th>抖音用户</th><th>财富等级</th><th style="text-align:right">贡献值 (音浪)</th><th>占比</th><th style="text-align:right">估算流水</th></tr></thead>
+            <tbody id="rankTableBody"><tr><td colspan="6" class="empty-mini">暂无贡献榜数据</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
 
+  <!-- Cookie Configuration Modal -->
+  <div class="modal-backdrop hidden" id="cookieModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <h3>配置抖音登录态 Cookie（云端解锁贡献分）</h3>
+          <p class="sub-text">因系统部署在云端，服务器无法弹出本地登录窗；按下面 3 步复制完整登录态 Cookie，立即解锁贡献榜精确音浪。</p>
+        </div>
+        <button class="icon-btn" id="closeCookieModalBtn">✕</button>
+      </div>
       <div class="modal-body form-stack">
-        <div class="cookie-diag" id="ffmpegDiagBox">正在检测 FFmpeg 状态...</div>
-
-        <label class="form-field">
-          <span>FFmpeg 可执行文件路径（留空自动检测系统 PATH）</span>
-          <div class="path-picker-row">
-            <input id="recFfmpegInput" class="neu-input neu-inset" type="text" placeholder="留空自动使用系统 ffmpeg.exe" />
-            <button class="neu-btn neu-btn-xs" id="pickFfmpegBtn">浏览...</button>
-          </div>
+        <div class="form-subcard" style="font-size:12.5px;line-height:1.65;color:var(--text-secondary)">
+          <strong style="color:var(--text)">云端获取含 sessionid 完整 Cookie 的最简单方法：</strong><br/>
+          1. 在你当前浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener" style="color:var(--accent)">live.douyin.com</a> 并扫码登录抖音账号；<br/>
+          2. 按 <code>F12</code> → 切到 <strong>网络 (Network)</strong> → 刷新页面 → 右键任意一条 <code>live.douyin.com</code> 请求 → <strong>复制 → 复制为 cURL (bash)</strong>（不要用 <code>document.cookie</code>，它读不到 HttpOnly 的 <code>sessionid</code>）；<br/>
+          3. <strong>直接整段粘贴到下方输入框</strong>点击「解析并保存」（同时支持 cURL / Cookie-Editor JSON / 原始 Cookie 请求头）。
+        </div>
+        <div class="head-actions">
+          <button class="btn btn-secondary btn-sm" id="openDouyinWebBtn">打开抖音网页版登录</button>
+          <button class="btn btn-ghost btn-sm" id="autoGuestCookieBtn">仅获取游客 Cookie（无贡献分）</button>
+        </div>
+        <div class="inline-notice hidden" id="autoCookieStatus"></div>
+        <label class="field">
+          <span>粘贴 cURL 命令 / Cookie-Editor JSON / 完整 Cookie</span>
+          <textarea id="cookieTextarea" rows="5" placeholder="直接整段粘贴复制的 cURL (bash/cmd) 或 Cookie 字符串，系统会自动提取包含 sessionid 的完整 Cookie..."></textarea>
         </label>
+        <div class="inline-notice hidden" id="cookieDiag"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary btn-sm" id="testCookieBtn">解析并检测登录态</button>
+        <button class="btn btn-primary btn-sm" id="saveCookieBtn">解析并保存 Cookie</button>
+      </div>
+    </div>
+  </div>
 
-        <label class="form-field">
-          <span>录屏视频保存目录</span>
-          <div class="path-picker-row">
-            <input id="recSaveDirInput" class="neu-input neu-inset" type="text" placeholder="默认保存在 视频\DouyinLivePulse" />
-            <button class="neu-btn neu-btn-xs" id="pickRecDirBtn">选择目录</button>
-          </div>
-        </label>
-
+  <!-- Recorder Preference Modal -->
+  <div class="modal-backdrop hidden" id="recorderModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <h3>默认录制偏好</h3>
+          <p class="sub-text">采用服务端 FFmpeg <code>-c copy</code> 零转码无损封装，视频保存至您的独立空间。</p>
+        </div>
+        <button class="icon-btn" id="closeRecorderModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div class="inline-notice" id="ffmpegDiagBox">正在检测服务端 FFmpeg...</div>
         <div class="form-row-2">
-          <label class="form-field">
+          <label class="field">
             <span>默认画质</span>
-            <select id="recDefaultQuality" class="neu-input neu-inset">
-              <option value="FULL_HD1">原画 (FULL_HD1)</option>
+            <select id="recDefaultQuality">
+              <option value="FULL_HD1">原画 / 蓝光 (FULL_HD1)</option>
               <option value="HD1">超清 (HD1)</option>
               <option value="SD1">高清 (SD1)</option>
               <option value="SD2">标清 (SD2)</option>
             </select>
           </label>
-          <label class="form-field">
+          <label class="field">
             <span>默认格式</span>
-            <select id="recDefaultFormat" class="neu-input neu-inset">
-              <option value="mp4">MP4（分段防损坏）</option>
-              <option value="ts">TS</option>
-              <option value="flv">FLV</option>
+            <select id="recDefaultFormat">
+              <option value="mp4">MP4（推荐，支持在线预览）</option>
+              <option value="ts">TS（流式抗断流）</option>
+              <option value="flv">FLV（原流直存）</option>
             </select>
           </label>
         </div>
       </div>
-
       <div class="modal-foot">
-        <button class="neu-btn neu-btn-sm" id="openRecDirBtn">打开录制目录</button>
-        <div class="modal-foot-right">
-          <button class="neu-btn neu-btn-sm" id="recheckFfmpegBtn">检测 FFmpeg</button>
-          <button class="neu-btn neu-btn-primary neu-btn-sm" id="saveRecorderBtn">保存设置</button>
-        </div>
+        <button class="btn btn-secondary btn-sm" id="recheckFfmpegBtn">重新检测 FFmpeg</button>
+        <button class="btn btn-primary btn-sm" id="saveRecorderBtn">保存偏好</button>
       </div>
     </div>
   </div>
 
-  <!-- Full Contributor Ranklist & Soundwave Inference Modal -->
-  <div class="modal-backdrop hidden" id="rankModal">
-    <div class="neu-card modal-box modal-wide">
+  <!-- Video Player Modal -->
+  <div class="modal-backdrop hidden" id="videoPlayerModal">
+    <div class="modal-box modal-wide">
       <div class="modal-head">
         <div>
-          <h3>直播间贡献榜 · 总音浪反推明细</h3>
-          <p class="modal-desc" id="rankModalSource">采集自抖音直播间在线贡献榜，按每位真实用户的贡献值累加反推总音浪（1 贡献值 = 1 音浪，10 音浪 = ¥1）。</p>
+          <h3 id="playerModalTitle">视频预览</h3>
+          <p class="sub-text" id="playerModalMeta"></p>
         </div>
-        <button class="neu-icon-btn" id="closeRankModalBtn" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
+        <button class="icon-btn" id="closePlayerModalBtn">✕</button>
       </div>
-
-      <div class="rank-summary-grid">
-        <div class="rank-stat-pill neu-inset">
-          <span class="rs-label">贡献榜累加反推总音浪</span>
-          <strong class="rs-val rs-amber" id="rmRankSum">0</strong>
-        </div>
-        <div class="rank-stat-pill neu-inset">
-          <span class="rs-label">综合推算总音浪 / 估算流水</span>
-          <strong class="rs-val rs-blue" id="rmInferredTotal">0 (¥0.0)</strong>
-        </div>
-        <div class="rank-stat-pill neu-inset">
-          <span class="rs-label">上榜真实用户 / 更新时间</span>
-          <strong class="rs-val" id="rmMeta">0 人 · --:--:--</strong>
-        </div>
-      </div>
-
-      <div class="rank-modal-bar">
-        <div class="search-mini neu-inset rank-search">
-          <input id="rankSearchInput" type="text" placeholder="搜索抖音昵称 / 抖音号..." autocomplete="off" />
-        </div>
-        <div class="rank-modal-actions">
-          <button class="neu-btn neu-btn-xs hidden" id="rankUnlockCookieBtn">自动获取 Cookie 解锁分数</button>
-          <button class="neu-btn neu-btn-xs" id="rankModalRefreshBtn">刷新榜单</button>
-          <button class="neu-btn neu-btn-xs" id="exportRankCsvBtn">导出榜单 CSV</button>
-        </div>
-      </div>
-
-      <div class="rank-table-wrap neu-inset">
-        <table class="rank-table">
-          <thead>
-            <tr>
-              <th style="width:54px">名次</th>
-              <th>抖音用户</th>
-              <th style="width:76px">财富等级</th>
-              <th style="width:130px;text-align:right">贡献值 (音浪)</th>
-              <th style="width:120px">占比</th>
-              <th style="width:94px;text-align:right">估算流水</th>
-            </tr>
-          </thead>
-          <tbody id="rankTableBody">
-            <tr><td colspan="6" class="empty-mini">暂无贡献榜数据</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <!-- Cookie Configuration & Auto-Fetch Modal -->
-  <div class="modal-backdrop hidden" id="cookieModal">
-    <div class="neu-card modal-box">
-      <div class="modal-head">
-        <div>
-          <h3>自动获取与配置抖音 Cookie</h3>
-          <p class="modal-desc">登录后可解锁直播间贡献榜每位用户的精确贡献值及高风控房间监听（Cookie 仅保存在本地）。</p>
-        </div>
-        <button class="neu-icon-btn" id="closeCookieModalBtn" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
-      </div>
-
       <div class="modal-body">
-        <div class="auto-cookie-bar">
-          <button class="neu-btn neu-btn-primary neu-btn-sm" id="autoLoginCookieBtn">
-            <span>一键内置登录自动获取（推荐）</span>
-          </button>
-          <button class="neu-btn neu-btn-sm hidden" id="captureNowCookieBtn">立即提取当前窗口 Cookie</button>
-          <button class="neu-btn neu-btn-sm" id="autoGuestCookieBtn">快速获取游客 Cookie</button>
-        </div>
-        <div class="auto-cookie-status neu-inset hidden" id="autoCookieStatus"></div>
-
-        <div class="cookie-help neu-inset">
-          <strong>使用说明：</strong>点击「一键内置登录自动获取」后，在弹出的抖音网页中扫码或短信登录，程序会自动识别登录态、抓取完整 Cookie（含 HttpOnly 凭证）并立即刷新全部监控中直播间的贡献榜；也支持在下方文本框右键粘贴手动导入。
-        </div>
-        <textarea
-          id="cookieTextarea"
-          class="cookie-textarea neu-inset"
-          rows="5"
-          placeholder="自动获取成功后会自动填充到这里；也支持右键点击弹出粘贴/复制菜单..."
-        ></textarea>
-        <div class="cookie-diag hidden" id="cookieDiag"></div>
-      </div>
-
-      <div class="modal-foot">
-        <button class="neu-btn neu-btn-sm" id="openDouyinWebBtn">浏览器打开抖音</button>
-        <div class="modal-foot-right">
-          <button class="neu-btn neu-btn-sm" id="testCookieBtn">连通检测</button>
-          <button class="neu-btn neu-btn-primary neu-btn-sm" id="saveCookieBtn">保存 Cookie</button>
-        </div>
+        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:65vh;border-radius:10px;background:#000"></video>
       </div>
     </div>
   </div>
 
-  <!-- Custom Neumorphic Right-Click Context Menu (Fixes missing Copy/Paste in WebView2 inputs!) -->
-  <div class="ctx-menu neu-card hidden" id="ctxMenu" role="menu">
-    <button class="ctx-item" data-act="paste"><span>粘贴</span><kbd>Ctrl+V</kbd></button>
-    <button class="ctx-item" data-act="copy"><span>复制</span><kbd>Ctrl+C</kbd></button>
-    <button class="ctx-item" data-act="cut"><span>剪切</span><kbd>Ctrl+X</kbd></button>
-    <div class="ctx-sep"></div>
-    <button class="ctx-item" data-act="selectAll"><span>全选</span><kbd>Ctrl+A</kbd></button>
-    <button class="ctx-item" data-act="clear"><span>清空内容</span></button>
+  <!-- Change Password Modal -->
+  <div class="modal-backdrop hidden" id="passwordModal">
+    <div class="modal-box" style="max-width:420px">
+      <div class="modal-head">
+        <h3>修改登录密码</h3>
+        <button class="icon-btn" id="closePasswordModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="field"><span>原密码</span><input id="oldPwdInput" type="password" /></label>
+        <label class="field"><span>新密码（至少6位）</span><input id="newPwdInput" type="password" /></label>
+        <label class="field"><span>确认新密码</span><input id="newPwdInput2" type="password" /></label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary btn-sm" id="cancelPasswordBtn">取消</button>
+        <button class="btn btn-primary btn-sm" id="savePasswordBtn">确认修改</button>
+      </div>
+    </div>
   </div>
 
-  <!-- Toast Container -->
+  <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
   <script src="/static/app.js"></script>
