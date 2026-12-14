@@ -1,0 +1,337 @@
+# -*- coding: utf-8 -*-
+"""
+FFmpeg zero-transcode (-c copy) live stream recorder for Douyin live rooms.
+Supports FLV/HLS pull streams, crash-safe fragmented MP4 / TS / FLV output,
+graceful 'q' stdin shutdown, and real-time duration / file size telemetry.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from loguru import logger
+
+from app.paths import detect_ffmpeg_binary, get_default_recordings_dir
+
+QUALITY_PRIORITY: dict[str, tuple[str, ...]] = {
+    "FULL_HD1": ("FULL_HD1", "ORIGIN", "HD1", "SD1", "SD2"),
+    "HD1": ("HD1", "FULL_HD1", "SD1", "SD2"),
+    "SD1": ("SD1", "HD1", "SD2", "FULL_HD1"),
+    "SD2": ("SD2", "SD1", "HD1", "FULL_HD1"),
+}
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+)
+
+
+def _sanitize_filename(text: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(text or "")).strip(" ._")
+    return cleaned[:40] or "douyin_live"
+
+
+def _format_bytes(size: int) -> str:
+    n = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024.0 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return "0 B"
+
+
+def select_stream_url(stream_urls: dict[str, Any], quality: str = "FULL_HD1") -> tuple[str, str]:
+    """
+    Pick the best playable stream URL (FLV preferred over HLS for fast start)
+    from extracted Douyin room stream_url metadata.
+    Returns: (url, resolved_quality_label)
+    """
+    if not isinstance(stream_urls, dict):
+        return "", ""
+    flv_map = stream_urls.get("flv") or {}
+    hls_map = stream_urls.get("hls") or {}
+    order = QUALITY_PRIORITY.get(str(quality or "FULL_HD1").upper(), QUALITY_PRIORITY["FULL_HD1"])
+
+    for q in order:
+        if isinstance(flv_map, dict) and flv_map.get(q):
+            return str(flv_map[q]), f"{q} (FLV)"
+    if isinstance(flv_map, dict):
+        for k, v in flv_map.items():
+            if v:
+                return str(v), f"{k} (FLV)"
+
+    for q in order:
+        if isinstance(hls_map, dict) and hls_map.get(q):
+            return str(hls_map[q]), f"{q} (HLS)"
+    if isinstance(hls_map, dict):
+        for k, v in hls_map.items():
+            if v:
+                return str(v), f"{k} (HLS)"
+
+    fallback = str(stream_urls.get("default") or "")
+    return fallback, "DEFAULT" if fallback else ""
+
+
+def check_ffmpeg_status(preferred_path: str = "") -> dict[str, Any]:
+    binary = detect_ffmpeg_binary(preferred_path)
+    if not binary:
+        return {
+            "available": False,
+            "path": "",
+            "version": "",
+            "error": "未检测到 ffmpeg.exe，请在录制设置中指定路径或安装 FFmpeg 至系统 PATH。",
+        }
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            [binary, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creation_flags,
+        )
+        first_line = (proc.stdout or proc.stderr or "").splitlines()[0] if (proc.stdout or proc.stderr) else ""
+        return {
+            "available": proc.returncode == 0,
+            "path": binary,
+            "version": first_line.strip(),
+            "error": "" if proc.returncode == 0 else "FFmpeg 执行异常",
+        }
+    except Exception as exc:
+        return {"available": False, "path": binary, "version": "", "error": str(exc)}
+
+
+class FFmpegRecorder:
+    """Manages one FFmpeg recording subprocess for a single live room."""
+
+    def __init__(self, live_id: str, on_log: Callable[[str], None] | None = None) -> None:
+        self.live_id = str(live_id)
+        self._on_log = on_log
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen | None = None
+        self._monitor_thread: threading.Thread | None = None
+        self._stop_requested = False
+
+        self._started_at: float | None = None
+        self._output_path: Path | None = None
+        self._quality_used: str = ""
+        self._format_used: str = "mp4"
+        self._last_error: str = ""
+        self._segments_count: int = 0
+        self._last_saved_path: str = ""
+        self._stderr_tail: list[str] = []
+
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def start(
+        self,
+        stream_url: str,
+        anchor_name: str = "",
+        save_dir: str = "",
+        ffmpeg_path: str = "",
+        fmt: str = "mp4",
+        quality_label: str = "",
+        use_system_proxy: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self.is_recording():
+                return {"ok": True, "already_recording": True, "status": self.status()}
+
+            binary = detect_ffmpeg_binary(ffmpeg_path)
+            if not binary:
+                self._last_error = "未找到 ffmpeg.exe，请在录制设置中配置路径"
+                return {"ok": False, "error": self._last_error}
+
+            url = str(stream_url or "").strip()
+            if not url:
+                self._last_error = "未获取到直播拉流地址（请确认主播正在开播）"
+                return {"ok": False, "error": self._last_error}
+
+            out_dir = Path(save_dir.strip()) if (save_dir and save_dir.strip()) else get_default_recordings_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            ext = fmt.lower() if fmt and fmt.lower() in ("mp4", "ts", "flv") else "mp4"
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_anchor = _sanitize_filename(anchor_name or f"room_{self.live_id}")
+            out_file = out_dir / f"{stamp}_{safe_anchor}_{self.live_id}.{ext}"
+
+            headers = f"User-Agent: {USER_AGENT}\r\nReferer: https://live.douyin.com/\r\n"
+            cmd = [
+                binary,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "warning",
+                "-headers", headers,
+                "-rw_timeout", "15000000",
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-i", url,
+                "-c", "copy",
+            ]
+            if ext == "mp4":
+                # Fragmented MP4: playable immediately and immune to corruption if stream drops!
+                cmd += [
+                    "-bsf:a", "aac_adtstoasc",
+                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                    "-f", "mp4",
+                ]
+            elif ext == "ts":
+                cmd += ["-f", "mpegts"]
+            elif ext == "flv":
+                cmd += ["-f", "flv"]
+            cmd.append(str(out_file))
+
+            env = os.environ.copy()
+            if not use_system_proxy:
+                for pk in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+                    env.pop(pk, None)
+
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    creationflags=creation_flags,
+                )
+            except Exception as exc:
+                self._last_error = f"启动 FFmpeg 失败: {exc}"
+                logger.error(self._last_error)
+                return {"ok": False, "error": self._last_error}
+
+            self._proc = proc
+            self._stop_requested = False
+            self._started_at = time.time()
+            self._output_path = out_file
+            self._quality_used = quality_label
+            self._format_used = ext
+            self._last_error = ""
+            self._stderr_tail = []
+            self._segments_count += 1
+
+            self._monitor_thread = threading.Thread(
+                target=self._watch_process,
+                args=(proc, out_file),
+                name=f"FFmpegWatch-{self.live_id}",
+                daemon=True,
+            )
+            self._monitor_thread.start()
+
+        msg = f"开始 FFmpeg 录制（{quality_label or ext.upper()}）→ {out_file.name}"
+        logger.info(f"[{self.live_id}] {msg}")
+        if self._on_log:
+            self._on_log(msg)
+        return {"ok": True, "file": str(out_file), "status": self.status()}
+
+    def _watch_process(self, proc: subprocess.Popen, out_file: Path) -> None:
+        try:
+            if proc.stderr is not None:
+                for raw_line in iter(proc.stderr.readline, b""):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line:
+                        with self._lock:
+                            self._stderr_tail.append(line)
+                            if len(self._stderr_tail) > 12:
+                                self._stderr_tail.pop(0)
+            rc = proc.wait()
+        except Exception as exc:
+            rc = -1
+            logger.debug(f"[{self.live_id}] FFmpeg watcher exception: {exc}")
+
+        with self._lock:
+            was_manual = self._stop_requested
+            if self._proc is proc:
+                self._proc = None
+            size = out_file.stat().st_size if out_file.is_file() else 0
+            if size > 0:
+                self._last_saved_path = str(out_file)
+            else:
+                # Remove empty 0-byte stub file if FFmpeg failed before writing packets
+                try:
+                    if out_file.is_file() and size == 0:
+                        out_file.unlink()
+                except Exception:
+                    pass
+            tail = " | ".join(self._stderr_tail[-2:]) if self._stderr_tail else ""
+            if not was_manual and rc not in (0, 255):
+                self._last_error = tail or f"FFmpeg 退出 (code={rc})"
+
+        if was_manual:
+            msg = f"FFmpeg 录制已保存：{out_file.name}（{_format_bytes(size)}）"
+        elif size > 0:
+            msg = f"直播流结束，FFmpeg 录制已自动保存：{out_file.name}（{_format_bytes(size)}）"
+        else:
+            msg = f"FFmpeg 录制异常中止：{self._last_error or '未能读取流数据'}"
+        logger.info(f"[{self.live_id}] {msg}")
+        if self._on_log:
+            self._on_log(msg)
+
+    def stop(self, timeout: float = 5.0) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._stop_requested = True
+        if proc is None:
+            return {"ok": True, "status": self.status()}
+
+        if proc.poll() is None:
+            # Send graceful 'q' to FFmpeg stdin so MP4/FLV headers flush cleanly
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+        return {"ok": True, "status": self.status()}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            active = self._proc is not None and self._proc.poll() is None
+            out = self._output_path
+            size = 0
+            if out and out.is_file():
+                try:
+                    size = out.stat().st_size
+                except OSError:
+                    size = 0
+            dur = int(time.time() - self._started_at) if (active and self._started_at) else 0
+            return {
+                "recording": active,
+                "duration_sec": dur,
+                "size_bytes": size,
+                "size_str": _format_bytes(size),
+                "file_name": out.name if out else "",
+                "file_path": str(out) if out else self._last_saved_path,
+                "last_saved_path": self._last_saved_path,
+                "quality": self._quality_used,
+                "format": self._format_used,
+                "segments_count": self._segments_count,
+                "last_error": self._last_error,
+            }

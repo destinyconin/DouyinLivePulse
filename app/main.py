@@ -1,0 +1,396 @@
+# -*- coding: utf-8 -*-
+"""
+Desktop application entry point for Douyin Live Pulse (v2.0.0).
+Launches the multi-room telemetry server, FFmpeg recorder coordinator,
+and native Edge WebView2 desktop window via pywebview.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import sys
+import webbrowser
+from pathlib import Path
+
+from loguru import logger
+
+from app import APP_NAME, APP_TITLE, APP_VERSION
+from app.config import ConfigManager
+from app.paths import get_data_dir, get_logs_dir, get_resource_path
+from app.web_server import LocalAppServer, win32_set_topmost
+
+
+def _configure_logging(verbose: bool = False) -> None:
+    logger.remove()
+    if sys.stderr is not None:
+        logger.add(
+            sys.stderr,
+            level="DEBUG" if verbose else "INFO",
+            format="<green>{time:HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
+        )
+    log_file = get_logs_dir() / "app.log"
+    logger.add(
+        str(log_file),
+        level="INFO",
+        rotation="5 MB",
+        retention="7 days",
+        encoding="utf-8",
+    )
+
+
+def _set_windows_app_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"DouyinLivePulse.Desktop.{APP_VERSION}")
+    except Exception:
+        pass
+
+
+class DesktopApi:
+    """Bridge exposed to window.pywebview.api inside WebView2."""
+
+    LOGIN_COOKIE_KEYS = {"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "uid_tt_ss"}
+
+    def __init__(self, server: LocalAppServer) -> None:
+        self._server = server
+        self._window = None
+        self._login_win = None
+        self._login_stop = None
+
+    def attach_window(self, window) -> None:
+        self._window = window
+
+    def toggle_on_top(self, enabled: bool) -> dict:
+        """Non-blocking Win32 SWP_ASYNCWINDOWPOS toggle (fixes freeze on Windows WinForms)."""
+        return win32_set_topmost(self._server.window_title, bool(enabled))
+
+    def open_live_page(self, live_id: str) -> dict:
+        clean = str(live_id or "").strip()
+        if clean and clean.isdigit():
+            webbrowser.open(f"https://live.douyin.com/{clean}")
+            return {"ok": True}
+        webbrowser.open("https://live.douyin.com/")
+        return {"ok": True}
+
+    @staticmethod
+    def _extract_cookies_from_window(win) -> tuple[dict[str, str], str]:
+        raw_list = win.get_cookies() or []
+        merged: dict[str, str] = {}
+        for item in raw_list:
+            for name, morsel in item.items():
+                val = str(getattr(morsel, "value", "") or "")
+                if not name:
+                    continue
+                if name not in merged or len(val) > len(merged[name]):
+                    merged[name] = val
+        cookie_str = "; ".join(f"{k}={v}" for k, v in merged.items() if v != "")
+        return merged, cookie_str
+
+    def _save_captured_cookie(self, merged: dict[str, str], cookie_str: str, is_logged_in: bool) -> dict:
+        cfg = self._server.config.update({"cookie": cookie_str})
+        self._server.manager.reload_cookie(cookie_str)
+        payload = {
+            "status": "captured",
+            "is_logged_in": is_logged_in,
+            "token_count": len(merged),
+            "has_ttwid": bool(merged.get("ttwid")),
+            "cookie": cookie_str,
+            "config": cfg,
+        }
+        self._server.notify_cookie_event(payload)
+        return payload
+
+    def auto_fetch_cookie_login(self, live_id: str = "") -> dict:
+        """Open a built-in Edge WebView2 Douyin login window and auto-capture full Cookies."""
+        import threading
+        import webview
+
+        if self._login_win is not None:
+            try:
+                self._login_win.restore()
+            except Exception:
+                pass
+            return {"ok": True, "status": "already_open"}
+
+        clean_id = str(live_id or "").strip()
+        target_url = f"https://live.douyin.com/{clean_id}" if (clean_id and clean_id.isdigit()) else "https://live.douyin.com/"
+        stop_evt = threading.Event()
+        self._login_stop = stop_evt
+        captured_flag = {"done": False}
+
+        login_win = webview.create_window(
+            title="登录抖音 · 自动获取 Cookie（登录成功后自动捕获）",
+            url=target_url,
+            width=1020,
+            height=720,
+            resizable=True,
+        )
+        self._login_win = login_win
+
+        def _on_login_closed():
+            stop_evt.set()
+            if self._login_win is login_win:
+                self._login_win = None
+            if not captured_flag["done"]:
+                self._server.notify_cookie_event({"status": "closed"})
+
+        login_win.events.closed += _on_login_closed
+
+        def _poll_cookies():
+            self._server.notify_cookie_event({"status": "waiting"})
+            if stop_evt.wait(1.8):
+                return
+            while not stop_evt.is_set():
+                try:
+                    merged, cookie_str = self._extract_cookies_from_window(login_win)
+                    has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
+                    if has_login and cookie_str:
+                        stop_evt.wait(1.2)
+                        try:
+                            merged2, cookie_str2 = self._extract_cookies_from_window(login_win)
+                            if len(cookie_str2) >= len(cookie_str):
+                                merged, cookie_str = merged2, cookie_str2
+                        except Exception:
+                            pass
+                        captured_flag["done"] = True
+                        self._save_captured_cookie(merged, cookie_str, is_logged_in=True)
+                        logger.info(f"内置登录自动捕获抖音 Cookie 成功（共 {len(merged)} 个字段）")
+                        try:
+                            login_win.destroy()
+                        except Exception:
+                            pass
+                        return
+                except Exception as exc:
+                    logger.debug(f"轮询登录窗口 Cookie 异常: {exc}")
+                stop_evt.wait(1.0)
+
+        threading.Thread(target=_poll_cookies, name="AutoCookiePoller", daemon=True).start()
+        return {"ok": True, "status": "opened"}
+
+    def capture_login_window_now(self) -> dict:
+        win = self._login_win
+        if win is None:
+            return {"ok": False, "error": "当前未打开内置登录窗口"}
+        try:
+            merged, cookie_str = self._extract_cookies_from_window(win)
+            if not cookie_str:
+                return {"ok": False, "error": "暂未读取到 Cookie，请等待页面加载完成"}
+            has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
+            if self._login_stop:
+                self._login_stop.set()
+            payload = self._save_captured_cookie(merged, cookie_str, is_logged_in=has_login)
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            return {"ok": True, **payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_recordings_folder(self) -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "window_unavailable"}
+        import webview
+        try:
+            dialog_type = getattr(webview, "FileDialog", None)
+            folder_mode = dialog_type.FOLDER if dialog_type else webview.FOLDER_DIALOG
+            target = self._window.create_file_dialog(folder_mode)
+            if not target:
+                return {"ok": False, "cancelled": True}
+            path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
+            cfg = self._server.config.update({"recorder": {"save_dir": path_str}})
+            return {"ok": True, "path": path_str, "config": cfg}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_ffmpeg_exe(self) -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "window_unavailable"}
+        import webview
+        try:
+            dialog_type = getattr(webview, "FileDialog", None)
+            open_mode = dialog_type.OPEN if dialog_type else webview.OPEN_DIALOG
+            target = self._window.create_file_dialog(
+                open_mode,
+                file_types=("FFmpeg 可执行程序 (ffmpeg.exe;*.exe)", "All files (*.*)"),
+            )
+            if not target:
+                return {"ok": False, "cancelled": True}
+            path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
+            cfg = self._server.config.update({"recorder": {"ffmpeg_path": path_str}})
+            return {"ok": True, "path": path_str, "config": cfg}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def save_ranklist_csv_dialog(self, live_id: str = "") -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "window_unavailable"}
+        import csv
+        import time
+        import webview
+
+        rid = str(live_id or "").strip() or self._server.manager.get_first_room_id()
+        sess = self._server.manager.get_room(rid) if rid else None
+        if not sess:
+            return {"ok": False, "error": "当前未选中直播间"}
+
+        default_name = f"douyin_ranklist_{rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        try:
+            dialog_type = getattr(webview, "FileDialog", None)
+            save_mode = dialog_type.SAVE if dialog_type else webview.SAVE_DIALOG
+            target = self._window.create_file_dialog(
+                save_mode,
+                save_filename=default_name,
+                file_types=("CSV 表格 (*.csv)", "All files (*.*)"),
+            )
+            if not target:
+                return {"ok": False, "cancelled": True}
+            path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
+            out_path = Path(path_str)
+            rk = sess.stats.get_full_ranklist()
+            items = rk.get("items") or []
+            with out_path.open("w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["排名", "抖音昵称", "抖音号", "用户ID", "财富等级", "贡献值(音浪)", "占比(%)", "估算流水(元)"])
+                for item in items:
+                    sc = int(item.get("score") or 0)
+                    writer.writerow([
+                        item.get("display_rank", ""), item.get("nickname", ""), item.get("display_id", ""),
+                        item.get("user_id", ""), item.get("pay_level", 0), sc,
+                        item.get("share_pct", 0.0), f"{sc / 10.0:.1f}",
+                    ])
+            return {"ok": True, "path": str(out_path), "count": len(items)}
+        except Exception as exc:
+            logger.error(f"导出贡献榜 CSV 失败: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    def save_csv_dialog(self, live_id: str = "") -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "window_unavailable"}
+        import csv
+        import time
+        import webview
+
+        rid = str(live_id or "").strip() or self._server.manager.get_first_room_id()
+        sess = self._server.manager.get_room(rid) if rid else None
+        if not sess:
+            return {"ok": False, "error": "当前未选中直播间"}
+
+        default_name = f"douyin_live_{rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        try:
+            dialog_type = getattr(webview, "FileDialog", None)
+            save_mode = dialog_type.SAVE if dialog_type else webview.SAVE_DIALOG
+            target = self._window.create_file_dialog(
+                save_mode,
+                save_filename=default_name,
+                file_types=("CSV 表格 (*.csv)", "All files (*.*)"),
+            )
+            if not target:
+                return {"ok": False, "cancelled": True}
+            path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
+            out_path = Path(path_str)
+            history = sess.get_history(limit=sess.MAX_HISTORY)
+            type_names = {
+                "chat": "聊天弹幕", "gift": "礼物", "like": "点赞", "member": "进场",
+                "fansclub": "粉丝团", "stats": "观看统计", "social": "关注/分享", "system": "系统",
+            }
+            with out_path.open("w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["ID", "时间", "类型", "用户昵称", "财富等级", "粉丝团等级", "内容"])
+                for ev in history:
+                    u = ev.get("user") or {}
+                    writer.writerow([
+                        ev.get("id", ""), ev.get("time", ""),
+                        type_names.get(ev.get("type", ""), ev.get("type", "")),
+                        u.get("nickname", ""), u.get("pay_level", 0), u.get("fans_level", 0),
+                        ev.get("content", ""),
+                    ])
+            return {"ok": True, "path": str(out_path), "count": len(history)}
+        except Exception as exc:
+            logger.error(f"导出 CSV 失败: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--server-only", action="store_true", help="仅启动本地 Web 服务（用于浏览器调试）")
+    parser.add_argument("--port", type=int, default=0, help="指定本地服务端口（默认自动分配）")
+    parser.add_argument("--debug", action="store_true", help="开启 WebView DevTools 与详细日志")
+    args = parser.parse_args(argv)
+
+    _configure_logging(verbose=args.debug)
+    _set_windows_app_id()
+
+    config = ConfigManager()
+    server = LocalAppServer(config=config, port=args.port, window_title=APP_TITLE)
+    url = server.start()
+
+    if args.server_only:
+        logger.info(f"Running in server-only mode: {url} (Press Ctrl+C to stop)")
+        try:
+            while True:
+                import time
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
+        return 0
+
+    import webview
+
+    api = DesktopApi(server)
+    bg_color = "#1E222B" if config.snapshot().get("theme") == "dark" else "#E6ECF4"
+    win_w, win_h = 1400, 900
+    if sys.platform == "win32":
+        try:
+            sw = ctypes.windll.user32.GetSystemMetrics(0)
+            sh = ctypes.windll.user32.GetSystemMetrics(1)
+            if sw > 0 and sh > 0:
+                win_w = max(1080, min(1440, int(sw * 0.88)))
+                win_h = max(720, min(920, int(sh * 0.88)))
+        except Exception:
+            pass
+    window = webview.create_window(
+        title=APP_TITLE,
+        url=url,
+        js_api=api,
+        width=win_w,
+        height=win_h,
+        min_size=(1040, 680),
+        resizable=True,
+        text_select=True,
+        background_color=bg_color,
+    )
+    api.attach_window(window)
+
+    def _on_closed():
+        logger.info("主窗口已关闭，正在停止所有直播监控与 FFmpeg 录制进程...")
+        server.stop()
+
+    window.events.closed += _on_closed
+
+    icon_path = get_resource_path("assets", "icon.ico")
+    if not icon_path.is_file():
+        icon_path = get_resource_path("assets", "icon.png")
+
+    webview_cache = get_data_dir() / "webview_cache"
+    webview_cache.mkdir(parents=True, exist_ok=True)
+
+    try:
+        webview.start(
+            gui="edgechromium",
+            debug=args.debug,
+            private_mode=False,
+            storage_path=str(webview_cache),
+            icon=str(icon_path) if icon_path.is_file() else None,
+        )
+    finally:
+        server.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & packaging outputs (binaries distributed via GitHub Releases)
+dist/
+release/
+build/douyin_live/
+*.spec.bak
+
+# Local secrets, cookies, runtime logs & recordings
+.env
+.env.*
+config.json
+*.log
+*.mp4
+*.ts
+*.flv
+*.csv
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
