@@ -41,6 +41,7 @@
     rooms: [],
     activeRoomId: "",
     active: null,
+    deletingRoom: null,
     events: [],
     pendingEvents: [],
     rafScheduled: false,
@@ -264,12 +265,26 @@
         } else if (msg.kind === "tick") {
           const d = msg.data;
           state.rooms = d.rooms || [];
-          if (d.active_room_id === state.activeRoomId) {
+          if (state.activeRoomId && !state.rooms.some((r) => r.live_id === state.activeRoomId)) {
+            state.activeRoomId = state.rooms[0]?.live_id || "";
+            if (state.activeRoomId) selectRoom(state.activeRoomId);
+            else { state.active = null; state.events = []; rebuildFeeds(); }
+          } else if (d.active_room_id === state.activeRoomId) {
             state.active = d.active || null;
           }
           renderRoomTabs();
           renderActiveRoom();
           if (state.activeView === "overview") renderOverviewGrid();
+        } else if (msg.kind === "rooms") {
+          state.rooms = msg.rooms || [];
+          if (msg.removed_room_id && state.activeRoomId === msg.removed_room_id) {
+            state.activeRoomId = msg.next_room_id || "";
+            if (state.activeRoomId) selectRoom(state.activeRoomId);
+            else { state.active = null; state.events = []; renderActiveRoom(); rebuildFeeds(); }
+          }
+          renderRoomTabs();
+          if (state.activeView === "overview") renderOverviewGrid();
+          if (state.activeView === "history") loadHistoryRooms();
         } else if (msg.kind === "events") {
           if (msg.room_id === state.activeRoomId && Array.isArray(msg.data)) {
             state.pendingEvents.push(...msg.data);
@@ -414,7 +429,7 @@
           ${ecomDot}
           ${recDot}
           ${viewers}
-          <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" title="移除房间">✕</button>
+          <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" data-remove-name="${escapeHtml(name)}" title="删除房间及数据">✕</button>
         </div>`;
       })
       .join("");
@@ -426,24 +441,130 @@
       };
     });
     list.querySelectorAll("[data-remove]").forEach((btn) => {
-      btn.onclick = async (e) => {
+      btn.onclick = (e) => {
         e.stopPropagation();
-        const rid = btn.dataset.remove;
-        try {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(rid)}/remove`);
-          state.rooms = res.rooms || [];
-          if (state.activeRoomId === rid) {
-            state.activeRoomId = res.next_room_id || "";
-            if (state.activeRoomId) selectRoom(state.activeRoomId);
-            else { state.active = null; state.events = []; renderActiveRoom(); rebuildFeeds(); }
-          }
-          renderRoomTabs();
-          showToast(`已移除直播间 ${rid}`);
-        } catch (err) {
-          showToast(err.message, "error");
-        }
+        openDeleteRoomModal(btn.dataset.remove, btn.dataset.removeName || btn.dataset.remove);
       };
     });
+  }
+
+  function formatBytesSimple(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  }
+
+  async function openDeleteRoomModal(liveId, anchorName) {
+    const lid = String(liveId || "").trim();
+    if (!lid) return;
+    const roomObj = (state.rooms || []).find((r) => r.live_id === lid);
+    const label = anchorName || roomObj?.task?.alias || roomObj?.room?.anchor_name || `直播间 ${lid}`;
+    state.deletingRoom = { live_id: lid, anchor_name: label };
+
+    $("delRoomTargetName").textContent = label;
+    $("delRoomTargetId").textContent = `房间号 ${lid}`;
+    $("delRoomRunningWarn").classList.add("hidden");
+    $("delRoomSummaryBox").textContent = "正在统计该房间的历史数据与录制文件...";
+    $("delRoomPurgeData").checked = true;
+    $("delRoomPurgeRecs").checked = false;
+    $("delRoomRecHint").textContent = "默认保留已录制视频，勾选后将一并删除磁盘文件并释放配额";
+    $("confirmDeleteRoomBtn").disabled = false;
+    $("confirmDeleteRoomBtn").textContent = "确认删除房间";
+    $("deleteRoomModal").classList.remove("hidden");
+
+    try {
+      const data = await apiGet(`/api/rooms/${encodeURIComponent(lid)}/data_summary`);
+      if (!state.deletingRoom || state.deletingRoom.live_id !== lid) return;
+      const s = data.summary || {};
+      if (data.is_running || data.is_recording) {
+        $("delRoomRunningWarn").textContent = data.is_recording
+          ? "正在录制与监控中，删除前将先自动停止"
+          : "正在后台监控中，删除前将先自动停止";
+        $("delRoomRunningWarn").classList.remove("hidden");
+      }
+      const totalDb = (s.sessions || 0) + (s.snapshots || 0) + (s.pk_battles || 0) + (s.ecom_products || 0);
+      $("delRoomSummaryBox").innerHTML =
+        `将从房间列表与定时任务中永久删除；当前存储数据：` +
+        `<strong>监控场次 ${s.sessions || 0}</strong> · ` +
+        `<strong>快照 ${s.snapshots || 0}</strong> · ` +
+        `<strong>PK 战绩 ${s.pk_battles || 0}</strong> · ` +
+        `<strong>小黄车商品 ${s.ecom_products || 0}</strong>` +
+        (totalDb === 0 ? ` <span class="sub-text">（暂无历史库记录）</span>` : "");
+      if (s.recordings_count > 0) {
+        $("delRoomRecHint").textContent = `该房间共有 ${s.recordings_count} 个录制视频（共 ${formatBytesSimple(s.recordings_bytes)}），勾选后将一并删除并释放配额`;
+      } else {
+        $("delRoomRecHint").textContent = "该房间当前暂无已录制视频文件";
+      }
+    } catch (_) {
+      if (state.deletingRoom && state.deletingRoom.live_id === lid) {
+        $("delRoomSummaryBox").textContent = "确认后将彻底移除该房间并清除该房间的全部历史监控数据、PK 战绩与小黄车记录。";
+      }
+    }
+  }
+
+  async function executeDeleteRoom() {
+    if (!state.deletingRoom) return;
+    const { live_id: lid, anchor_name: label } = state.deletingRoom;
+    const deleteData = Boolean($("delRoomPurgeData").checked);
+    const deleteRecordings = Boolean($("delRoomPurgeRecs").checked);
+    const btn = $("confirmDeleteRoomBtn");
+    btn.disabled = true;
+    btn.textContent = "正在删除...";
+    try {
+      const res = await apiPost(`/api/rooms/${encodeURIComponent(lid)}/remove`, {
+        delete_data: deleteData,
+        delete_recordings: deleteRecordings,
+      });
+      state.rooms = res.rooms || [];
+      if (res.config) {
+        state.config = res.config;
+        renderRecentDropdown();
+      }
+      if (res.quota) {
+        state.quota = res.quota;
+        updateQuotaNavBadge();
+      }
+      if (state.activeRoomId === lid) {
+        state.activeRoomId = res.next_room_id || "";
+        if (state.activeRoomId) selectRoom(state.activeRoomId);
+        else { state.active = null; state.events = []; renderActiveRoom(); rebuildFeeds(); }
+      }
+      renderRoomTabs();
+      if (state.activeView === "overview") renderOverviewGrid();
+      if ($("historyRoomSelect") && $("historyRoomSelect").value === lid) {
+        $("historyRoomSelect").value = "";
+      }
+      if (state.activeView === "history") await loadHistoryRooms();
+      if (state.activeView === "recordings" && deleteRecordings) await loadRecordings();
+
+      $("deleteRoomModal").classList.add("hidden");
+      state.deletingRoom = null;
+
+      const d = res.deleted || {};
+      const dr = res.deleted_recordings || {};
+      const parts = [];
+      if (deleteData) {
+        parts.push(`场次 ${d.sessions || 0} · 快照 ${d.snapshots || 0} · PK ${d.pk_battles || 0} · 小黄车 ${d.ecom_products || 0}`);
+      }
+      if (deleteRecordings && (dr.recordings || 0) > 0) {
+        parts.push(`录制视频 ${dr.recordings} 个`);
+      }
+      showToast(
+        parts.length
+          ? `已彻底删除房间「${label}」（清空 ${parts.join(" · ")}）`
+          : `已彻底移除房间「${label}」（历史数据已保留）`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "确认删除房间";
+    }
   }
 
   function renderActiveRoom() {
@@ -460,6 +581,7 @@
       $("roomStartStopBtn").disabled = true;
       $("roomRecordBtn").disabled = true;
       $("roomEditTaskBtn").disabled = true;
+      if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = true;
       $("recStatusPill").classList.add("hidden");
       renderStats({});
       renderPkDashboard(null);
@@ -504,6 +626,7 @@
     recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
 
     $("roomEditTaskBtn").disabled = false;
+    if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = false;
 
     const recPill = $("recStatusPill");
     if (isRec) {
@@ -990,6 +1113,7 @@
             <div class="ov-actions">
               <button class="btn ${r.running ? "btn-secondary" : "btn-primary"} btn-xxs" data-ov-toggle="${escapeHtml(r.live_id)}" data-running="${r.running ? "1" : "0"}">${r.running ? "停止" : "启动"}</button>
               <button class="btn ${isRec ? "btn-danger-active" : "btn-outline-danger"} btn-xxs" data-ov-rec="${escapeHtml(r.live_id)}" data-rec="${isRec ? "1" : "0"}" ${!isRec && !r.has_stream ? "disabled" : ""}>${isRec ? "停录" : "录制"}</button>
+              <button class="btn btn-outline-danger btn-xxs" data-ov-del="${escapeHtml(r.live_id)}" data-ov-name="${escapeHtml(name)}" title="删除房间及全部数据">删除</button>
             </div>
           </div>
         </div>`;
@@ -997,8 +1121,14 @@
       .join("");
     grid.querySelectorAll("[data-jump]").forEach((el) => {
       el.onclick = (e) => {
-        if (e.target.closest("[data-ov-toggle]") || e.target.closest("[data-ov-rec]")) return;
+        if (e.target.closest("[data-ov-toggle]") || e.target.closest("[data-ov-rec]") || e.target.closest("[data-ov-del]")) return;
         selectRoom(el.dataset.jump);
+      };
+    });
+    grid.querySelectorAll("[data-ov-del]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openDeleteRoomModal(btn.dataset.ovDel, btn.dataset.ovName || btn.dataset.ovDel);
       };
     });
     grid.querySelectorAll("[data-ov-toggle]").forEach((btn) => {
@@ -1242,20 +1372,7 @@
 
   async function deleteRoomHistoryData(lid, anchorName) {
     if (!lid) return;
-    const label = anchorName ? `${anchorName} (${lid})` : lid;
-    if (!confirm(`确定永久删除房间「${label}」的全部历史监控数据、趋势快照、PK 战绩及历史房间记录吗？\n（不影响您已录制的 MP4 视频文件）`)) {
-      return;
-    }
-    try {
-      const res = await apiDelete(`/api/history/rooms/${encodeURIComponent(lid)}?scope=all&remove_recent=1`);
-      if (res.config) { state.config = res.config; renderRecentDropdown(); }
-      const d = res.deleted || {};
-      showToast(`已删除「${label}」数据（场次 ${d.sessions || 0} · 快照 ${d.snapshots || 0} · PK ${d.pk_battles || 0}）`, "success");
-      if ($("historyRoomSelect").value === lid) $("historyRoomSelect").value = "";
-      await loadHistoryRooms();
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    openDeleteRoomModal(lid, anchorName);
   }
 
   function renderHistoryRoomsTable() {
@@ -1326,7 +1443,7 @@
           <td style="text-align:right;white-space:nowrap">
             <button class="btn ${isSel ? "btn-primary" : "btn-secondary"} btn-xs" data-hroom-view="${escapeHtml(r.live_id)}">查看</button>
             ${remonBtn}
-            <button class="btn btn-outline-danger btn-xs" data-hroom-del="${escapeHtml(r.live_id)}" data-hroom-name="${escapeHtml(r.anchor_name || r.live_id)}">删除数据</button>
+            <button class="btn btn-outline-danger btn-xs" data-hroom-del="${escapeHtml(r.live_id)}" data-hroom-name="${escapeHtml(r.anchor_name || r.live_id)}">删除房间</button>
           </td>
         </tr>`;
       })
@@ -1954,6 +2071,20 @@
     $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") quickAdd(); });
     $("scheduleAddBtn").onclick = () => openRoomTaskModal(false);
     $("roomEditTaskBtn").onclick = () => openRoomTaskModal(true);
+    $("roomDeleteBtn").onclick = () => {
+      if (!state.activeRoomId) return;
+      const nm = state.active?.task?.alias || state.active?.room?.anchor_name || state.activeRoomId;
+      openDeleteRoomModal(state.activeRoomId, nm);
+    };
+
+    // Delete Room Confirmation Modal
+    const closeDeleteRoom = () => {
+      $("deleteRoomModal").classList.add("hidden");
+      state.deletingRoom = null;
+    };
+    $("closeDeleteRoomModalBtn").onclick = closeDeleteRoom;
+    $("cancelDeleteRoomBtn").onclick = closeDeleteRoom;
+    $("confirmDeleteRoomBtn").onclick = executeDeleteRoom;
 
     // Active room controls
     $("roomStartStopBtn").onclick = async () => {

@@ -536,6 +536,7 @@ class RoomMonitorSession:
         self._status: str = "idle"
         self._status_message: str = "待启动监控"
         self._running: bool = False
+        self._removed: bool = False
         self._schedule_armed: bool = bool(self.task.get("schedule_enabled", False))
         self._schedule_triggered_date: str = ""
         self._next_schedule_sec: int = 0
@@ -593,15 +594,21 @@ class RoomMonitorSession:
     # ---------- Helpers & State Snapshots ----------
 
     def _async_resolve_pk_anchor(self, target_uid: str) -> None:
+        if self._removed:
+            return
         uid = str(target_uid or "").strip()
         if not uid.isdigit():
             return
 
         def _worker():
+            if self._removed:
+                return
             with self._lock:
                 rid = str(self._room_meta.get("room_id") or "")
             use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
             prof = lookup_douyin_user_profile(uid, room_id=rid, use_system_proxy=use_proxy)
+            if self._removed:
+                return
             nick = prof.get("nickname") or ""
             disp = prof.get("display_id") or ""
             if nick:
@@ -669,6 +676,8 @@ class RoomMonitorSession:
 
     def update_task(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            if self._removed:
+                return self.get_state()
             merged = {**self.task, **(patch or {}), "live_id": self.live_id}
             self.task = normalize_room_task(merged)
             self._schedule_armed = bool(self.task.get("schedule_enabled", False))
@@ -731,7 +740,7 @@ class RoomMonitorSession:
     # ---------- Start / Stop / Schedule / Record Controls ----------
 
     def _flush_history_to_db(self, write_snapshot: bool = True, ended: bool = False) -> None:
-        if not self._db or self._user_id is None:
+        if self._removed or not self._db or self._user_id is None:
             return
         try:
             with self._lock:
@@ -797,7 +806,7 @@ class RoomMonitorSession:
         self._worker_thread.start()
         return self.get_state()
 
-    def _stop_worker_only(self) -> None:
+    def _stop_worker_only(self, flush_history: bool = True) -> None:
         self._stop_event.set()
         self._hb_stop.set()
         self._aux_stop.set()
@@ -814,26 +823,36 @@ class RoomMonitorSession:
         self._worker_thread = None
         self.recorder.stop(timeout=4.0)
         self._live_auth = None
-        self.pk.check_timeouts(force_close=True)
-        self.ecom.flush()
-        self._flush_history_to_db(write_snapshot=True, ended=True)
+        if flush_history and not self._removed:
+            self.pk.check_timeouts(force_close=True)
+            self.ecom.flush()
+            self._flush_history_to_db(write_snapshot=True, ended=True)
         with self._lock:
             self._running = False
 
-    def stop(self, reason: str = "已手动停止监控", final_status: str = "idle", disarm_schedule: bool = True) -> dict[str, Any]:
-        if hasattr(self.config, "set_room_auto_monitor"):
+    def stop(
+        self,
+        reason: str = "已手动停止监控",
+        final_status: str = "idle",
+        disarm_schedule: bool = True,
+        persist_saved: bool = True,
+        flush_history: bool = True,
+    ) -> dict[str, Any]:
+        allow_persist = bool(persist_saved) and not self._removed
+        if allow_persist and hasattr(self.config, "set_room_auto_monitor"):
             self.config.set_room_auto_monitor(self.live_id, False)
         if disarm_schedule:
             with self._lock:
                 self._schedule_armed = False
                 self.task["schedule_enabled"] = False
-                self.config.upsert_saved_room(self.task)
+                if allow_persist:
+                    self.config.upsert_saved_room(self.task)
         else:
             with self._lock:
                 if self._schedule_armed:
                     # Prevent scheduler from immediately re-triggering on the same calendar day after manual stop
                     self._schedule_triggered_date = datetime.now(BJ_TZ).strftime("%Y-%m-%d")
-        self._stop_worker_only()
+        self._stop_worker_only(flush_history=flush_history and not self._removed)
         with self._lock:
             self._offline_since = None
         self._set_status(final_status, reason)
@@ -842,6 +861,8 @@ class RoomMonitorSession:
 
     def scheduler_tick(self, now_dt: datetime) -> None:
         """Called every 1s by MultiRoomManager to enforce schedule windows & offline countdown updates."""
+        if self._removed:
+            return
         self.pk.check_timeouts(force_close=False)
         with self._lock:
             armed = self._schedule_armed and bool(self.task.get("schedule_enabled", False))
@@ -977,6 +998,8 @@ class RoomMonitorSession:
 
     def refresh_ecom_cart(self, fetch_list: bool = True) -> dict[str, Any]:
         """Fetch live shopping cart product list (with exact prices) & current explaining card (with live sales)."""
+        if self._removed:
+            return self.ecom.snapshot()
         with self._lock:
             room_id = self._room_meta.get("room_id") or ""
             anchor_id = self._room_meta.get("anchor_id") or ""
@@ -1190,7 +1213,8 @@ class RoomMonitorSession:
                         room_id=room_patch["room_id"],
                         sec_uid=room_patch["sec_uid"],
                     )
-                    self.config.remember_room(self.live_id, anchor_name, room_title)
+                    if not self._removed and not self._stop_event.is_set():
+                        self.config.remember_room(self.live_id, anchor_name, room_title)
 
                     if room_status == 4:
                         with self._lock:
@@ -2478,17 +2502,34 @@ class MultiRoomManager:
         with self._lock:
             return self._rooms.get(str(live_id or "").strip())
 
-    def remove_room(self, live_id: str) -> bool:
+    def remove_room(self, live_id: str, purge_data: bool = False) -> bool:
         lid = str(live_id or "").strip()
+        if not lid:
+            return False
+        existed_in_saved = any(r.get("live_id") == lid for r in self.config.get_saved_rooms())
         with self._lock:
             sess = self._rooms.pop(lid, None)
             if lid in self._room_order:
                 self._room_order.remove(lid)
-        self.config.remove_saved_room(lid)
         if sess is not None:
-            sess.stop(reason="已移除直播间监控", disarm_schedule=True)
-            return True
-        return False
+            # Mark removed FIRST so neither stop() nor any background thread can re-save to saved_rooms or DB!
+            sess._removed = True
+            if purge_data:
+                with sess._lock:
+                    sess._db_session_id = None
+                sess.pk._db = None
+                sess.ecom._db = None
+            sess.stop(
+                reason="已移除直播间监控",
+                disarm_schedule=True,
+                persist_saved=False,
+                flush_history=not purge_data,
+            )
+        # Always remove from saved_rooms AFTER stop() completes so it can never resurrect on restart
+        self.config.remove_saved_room(lid)
+        if purge_data and hasattr(self.config, "remove_recent_room"):
+            self.config.remove_recent_room(lid)
+        return sess is not None or existed_in_saved
 
     def get_all_summaries(self) -> list[dict[str, Any]]:
         with self._lock:

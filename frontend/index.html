@@ -218,6 +218,7 @@
             <button class="btn btn-primary btn-sm" id="roomStartStopBtn" disabled>启动监控</button>
             <button class="btn btn-outline-danger btn-sm" id="roomRecordBtn" disabled>开始录制</button>
             <button class="btn btn-secondary btn-sm" id="roomEditTaskBtn" disabled>定时 / 规则</button>
+            <button class="btn btn-outline-danger btn-sm" id="roomDeleteBtn" disabled title="删除该房间及全部监控数据">删除房间</button>
           </div>
         </section>
 
@@ -548,7 +549,7 @@
             </select>
             <button class="btn btn-secondary btn-sm" id="historyRefreshBtn">刷新</button>
             <button class="btn btn-primary btn-sm" id="historyExportBtn">导出日报 CSV</button>
-            <button class="btn btn-outline-danger btn-sm" id="historyDeleteCurrentBtn">删除当前房间数据</button>
+            <button class="btn btn-outline-danger btn-sm" id="historyDeleteCurrentBtn">删除房间与数据</button>
           </div>
         </div>
 
@@ -1043,6 +1044,45 @@
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" id="cancelPasswordBtn">取消</button>
         <button class="btn btn-primary btn-sm" id="savePasswordBtn">确认修改</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Room & Data Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="deleteRoomModal">
+    <div class="modal-box" style="max-width:480px">
+      <div class="modal-head">
+        <div>
+          <h3>彻底删除房间</h3>
+          <p class="sub-text">删除后将立即停止监控与定时任务，并从保存列表永久移除（重启更新不再恢复）。</p>
+        </div>
+        <button class="icon-btn" id="closeDeleteRoomModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div class="del-target-pill">
+          <strong id="delRoomTargetName">-</strong>
+          <span class="mono-text sub-text" id="delRoomTargetId">-</span>
+          <span class="badge badge-danger hidden" id="delRoomRunningWarn">监控 / 录制中，将先自动停止</span>
+        </div>
+        <div class="del-summary-box" id="delRoomSummaryBox">正在统计该房间的历史数据...</div>
+        <label class="del-check-item">
+          <input type="checkbox" id="delRoomPurgeData" checked />
+          <div>
+            <strong>同时删除该房间的全部数据（推荐）</strong>
+            <div class="sub-text">清空监控场次、趋势快照、PK 战绩、小黄车商品记录及历史房间记录</div>
+          </div>
+        </label>
+        <label class="del-check-item">
+          <input type="checkbox" id="delRoomPurgeRecs" />
+          <div>
+            <strong>同时删除该房间已录制的视频文件</strong>
+            <div class="sub-text" id="delRoomRecHint">默认保留已录制视频，勾选后将一并删除磁盘文件并释放配额</div>
+          </div>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary btn-sm" id="cancelDeleteRoomBtn">取消</button>
+        <button class="btn btn-danger-active btn-sm" id="confirmDeleteRoomBtn">确认删除房间</button>
       </div>
     </div>
   </div>

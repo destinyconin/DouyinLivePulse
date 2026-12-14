@@ -644,6 +644,79 @@ class Database:
             conn.commit()
             return {"ok": True, "deleted_id": int(rec_id), "filename": r["filename"]}
 
+    def get_room_data_summary(self, user_id: int, live_id: str) -> dict[str, Any]:
+        """Return counts of all persisted data belonging to a specific room of a user."""
+        uid = int(user_id)
+        lid = str(live_id or "").strip()
+        if not lid:
+            return {
+                "sessions": 0,
+                "snapshots": 0,
+                "pk_battles": 0,
+                "ecom_products": 0,
+                "recordings_count": 0,
+                "recordings_bytes": 0,
+            }
+        with self._lock, self._connect() as conn:
+            sessions = int(conn.execute(
+                "SELECT COUNT(*) FROM monitor_sessions WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchone()[0] or 0)
+            snapshots = int(conn.execute(
+                "SELECT COUNT(*) FROM monitor_snapshots WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchone()[0] or 0)
+            pk_battles = int(conn.execute(
+                "SELECT COUNT(*) FROM pk_battles WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchone()[0] or 0)
+            ecom_products = int(conn.execute(
+                "SELECT COUNT(*) FROM ecom_products WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchone()[0] or 0)
+            rec_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM recordings WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchone()
+        return {
+            "sessions": sessions,
+            "snapshots": snapshots,
+            "pk_battles": pk_battles,
+            "ecom_products": ecom_products,
+            "recordings_count": int(rec_row["cnt"] or 0) if rec_row else 0,
+            "recordings_bytes": int(rec_row["total_bytes"] or 0) if rec_row else 0,
+        }
+
+    def delete_room_recordings(self, user_id: int, live_id: str) -> dict[str, Any]:
+        """Delete all saved recordings & video files on disk for a specific room of a user."""
+        uid = int(user_id)
+        lid = str(live_id or "").strip()
+        if not lid:
+            return {"recordings": 0, "freed_bytes": 0}
+        rec_dir = self.get_user_recordings_dir(uid)
+        deleted_cnt = 0
+        freed_bytes = 0
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, file_path, size_bytes, status FROM recordings WHERE user_id=? AND live_id=?",
+                (uid, lid),
+            ).fetchall()
+            for r in rows:
+                try:
+                    p = Path(r["file_path"]).resolve()
+                    if p.parent == rec_dir and p.is_file():
+                        sz = p.stat().st_size
+                        p.unlink()
+                        freed_bytes += max(sz, int(r["size_bytes"] or 0))
+                    else:
+                        freed_bytes += int(r["size_bytes"] or 0)
+                except OSError as exc:
+                    logger.warning(f"删除房间 {lid} 录制文件失败: {exc}")
+                conn.execute("DELETE FROM recordings WHERE id=? AND user_id=?", (int(r["id"]), uid))
+                deleted_cnt += 1
+            conn.commit()
+        return {"recordings": deleted_cnt, "freed_bytes": freed_bytes}
+
     # ---------- 7-Day Monitoring History & Analytics ----------
 
     def start_monitor_session(self, user_id: int, live_id: str, anchor_name: str = "", room_title: str = "") -> int:
@@ -1126,6 +1199,20 @@ class Database:
                 (uid,),
             ).fetchall()
 
+            ecom_rows = conn.execute(
+                """
+                SELECT live_id,
+                       COUNT(*) AS ecom_cnt,
+                       SUM(session_sales) AS ecom_sales,
+                       SUM(session_gmv) AS ecom_gmv,
+                       MAX(updated_at) AS last_ts
+                FROM ecom_products
+                WHERE user_id = ?
+                GROUP BY live_id
+                """,
+                (uid,),
+            ).fetchall()
+
         merged: dict[str, dict[str, Any]] = {}
         for r in sess_rows:
             lid = str(r["live_id"])
@@ -1237,16 +1324,52 @@ class Database:
                     merged[lid]["last_ts"] = ts
                     merged[lid]["last_started_at"] = datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M")
 
+        for r in ecom_rows:
+            lid = str(r["live_id"])
+            ecnt = int(r["ecom_cnt"] or 0)
+            ts = float(r["last_ts"] or 0.0)
+            if lid not in merged:
+                merged[lid] = {
+                    "live_id": lid,
+                    "anchor_name": f"直播间 {lid}",
+                    "room_title": "",
+                    "session_count": 0,
+                    "total_sessions": 0,
+                    "snapshot_count": 0,
+                    "pk_count": 0,
+                    "pk_wins": 0,
+                    "pk_losses": 0,
+                    "pk_draws": 0,
+                    "pk_max_score": 0,
+                    "pk_total_score": 0,
+                    "ecom_count": ecnt,
+                    "max_peak_viewers": 0,
+                    "max_soundwave": 0,
+                    "sum_session_diamonds": 0,
+                    "total_session_diamonds": 0,
+                    "max_gifters": 0,
+                    "sum_chats": 0,
+                    "total_uptime_sec": 0,
+                    "last_ts": ts,
+                    "last_started_at": datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M") if ts > 0 else "暂无记录",
+                    "has_history_data": True,
+                }
+            else:
+                merged[lid]["ecom_count"] = ecnt
+                if ts > merged[lid]["last_ts"]:
+                    merged[lid]["last_ts"] = ts
+                    merged[lid]["last_started_at"] = datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
         out = list(merged.values())
         out.sort(key=lambda x: -float(x.get("last_ts") or 0.0))
         return out
 
     def delete_room_history(self, user_id: int, live_id: str, days: int | None = None) -> dict[str, int]:
-        """Delete monitoring sessions, snapshots, and PK battles for a specific room of a user."""
+        """Delete monitoring sessions, snapshots, PK battles, and e-commerce products for a specific room of a user."""
         uid = int(user_id)
         lid = str(live_id).strip()
         if not lid:
-            return {"sessions": 0, "snapshots": 0, "pk_battles": 0}
+            return {"sessions": 0, "snapshots": 0, "pk_battles": 0, "ecom_products": 0}
         with self._lock, self._connect() as conn:
             if days is not None and int(days) > 0:
                 since = time.time() - max(1, min(30, int(days))) * 86400

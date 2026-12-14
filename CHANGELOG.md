@@ -1,5 +1,16 @@
 # Changelog
 
+## [v3.0.1] - 2026-12-14
+
+### 修复
+- **彻底修复已删除房间在服务重启 / 更新后“复活”的问题**：修复 `MultiRoomManager.remove_room()` 在移除 `saved_rooms` 后调用 `sess.stop(disarm_schedule=True)` 时触发 `upsert_saved_room()` 将已删除房间重新写回数据库的问题；为 `RoomMonitorSession` 新增 `_removed` 生命周期防回写保护，防止退出中的工作线程与异步任务再次写入 `saved_rooms`、`recent_rooms` 或历史表。
+
+### 新增功能
+- **彻底删除房间及全量房间数据联动清理**：
+  - 在单房监控顶部操作栏（`删除房间`）、多房标签页（`✕`）、多房总览卡片（`删除`）、近一周历史房间汉堡抽屉及顶部工具栏统一接入「彻底删除房间」确认弹窗；
+  - 新增 `GET /api/rooms/{live_id}/data_summary` 实时统计该房间的监控场次、趋势快照、PK 战绩、小黄车商品与录制视频数量；
+  - 升级 `POST /api/rooms/{live_id}/remove` 与新增 `DELETE /api/rooms/{live_id}`：自动停止运行中的监控与录制，默认一并清空该房间全部历史监控场次、趋势快照、PK 战绩、小黄车商品及历史房间记录，并支持按需勾选连同磁盘录制视频文件一并删除且释放配额；删除状态通过 WebSocket 实时广播同步至所有已打开页面。
+
 ## [v3.0.0] - 2026-12-14
 
 ### 新增功能

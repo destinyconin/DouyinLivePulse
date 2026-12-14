@@ -248,7 +248,9 @@ class LocalAppServer:
         app.router.add_post("/api/rooms/{live_id}/start", self._handle_room_start)
         app.router.add_post("/api/rooms/{live_id}/stop", self._handle_room_stop)
         app.router.add_post("/api/rooms/{live_id}/update", self._handle_room_update)
+        app.router.add_get("/api/rooms/{live_id}/data_summary", self._handle_room_data_summary)
         app.router.add_post("/api/rooms/{live_id}/remove", self._handle_room_remove)
+        app.router.add_delete("/api/rooms/{live_id}", self._handle_room_remove)
         app.router.add_post("/api/rooms/{live_id}/clear", self._handle_room_clear)
         app.router.add_post("/api/rooms/{live_id}/record/start", self._handle_record_start)
         app.router.add_post("/api/rooms/{live_id}/record/stop", self._handle_record_stop)
@@ -671,16 +673,95 @@ class LocalAppServer:
         st = sess.update_task(body)
         return web.json_response({"ok": True, "room": st, "rooms": tenant.manager.get_all_summaries()})
 
+    async def _handle_room_data_summary(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        if not lid:
+            return web.json_response({"ok": False, "error": "无效的房间号"}, status=400)
+        summary = await asyncio.to_thread(self.db.get_room_data_summary, user["id"], lid)
+        sess = tenant.manager.get_room(lid)
+        saved_ids = {r.get("live_id") for r in tenant.config.get_saved_rooms()}
+        rec_state = sess.recorder.get_state() if sess is not None else {}
+        return web.json_response({
+            "ok": True,
+            "live_id": lid,
+            "summary": summary,
+            "is_saved": lid in saved_ids or sess is not None,
+            "is_running": bool(sess is not None and sess._running),
+            "is_recording": bool(rec_state.get("recording")),
+        })
+
     async def _handle_room_remove(self, request: web.Request) -> web.Response:
-        _, tenant = self._require_user(request)
-        lid = request.match_info["live_id"]
-        removed = await asyncio.to_thread(tenant.manager.remove_room, lid)
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        if not lid:
+            return web.json_response({"ok": False, "error": "无效的房间号"}, status=400)
+
+        body: dict[str, Any] = {}
+        try:
+            if request.can_read_body:
+                raw = await request.json()
+                if isinstance(raw, dict):
+                    body = raw
+        except Exception:
+            body = {}
+
+        def _parse_bool(key: str, default: bool) -> bool:
+            if key in body:
+                v = body[key]
+                if isinstance(v, bool):
+                    return v
+                return str(v).strip().lower() not in ("0", "false", "no", "")
+            if key in request.query:
+                return str(request.query.get(key) or "").strip().lower() not in ("0", "false", "no", "")
+            return default
+
+        delete_data = _parse_bool("delete_data", True)
+        delete_recordings = _parse_bool("delete_recordings", False)
+
+        removed = await asyncio.to_thread(tenant.manager.remove_room, lid, delete_data)
         with tenant.pending_lock:
             tenant.pending_by_room.pop(lid, None)
+
+        deleted = {"sessions": 0, "snapshots": 0, "pk_battles": 0, "ecom_products": 0}
+        removed_recent = False
+        if delete_data:
+            deleted = await asyncio.to_thread(self.db.delete_room_history, user["id"], lid, None)
+            removed_recent = tenant.config.remove_recent_room(lid)
+
+        deleted_recordings = {"recordings": 0, "freed_bytes": 0}
+        if delete_recordings:
+            deleted_recordings = await asyncio.to_thread(self.db.delete_room_recordings, user["id"], lid)
+
+        # Defensive guarantee: ensure saved_rooms never retains this room
+        tenant.config.remove_saved_room(lid)
+
+        rooms = tenant.manager.get_all_summaries()
+        next_room_id = tenant.manager.get_first_room_id()
+        cfg = tenant.config.public_snapshot()
+        quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+
+        await tenant.broadcast_json({"kind": "config", "data": cfg})
+        await tenant.broadcast_json({
+            "kind": "rooms",
+            "rooms": rooms,
+            "removed_room_id": lid,
+            "next_room_id": next_room_id,
+        })
+
         return web.json_response({
-            "ok": removed,
-            "rooms": tenant.manager.get_all_summaries(),
-            "next_room_id": tenant.manager.get_first_room_id(),
+            "ok": True,
+            "removed": removed,
+            "live_id": lid,
+            "delete_data": delete_data,
+            "delete_recordings": delete_recordings,
+            "deleted": deleted,
+            "deleted_recordings": deleted_recordings,
+            "removed_recent": removed_recent,
+            "rooms": rooms,
+            "next_room_id": next_room_id,
+            "config": cfg,
+            "quota": quota,
         })
 
     async def _handle_room_clear(self, request: web.Request) -> web.Response:
@@ -1226,30 +1307,59 @@ class LocalAppServer:
             except ValueError:
                 days_arg = 7
         remove_recent = request.query.get("remove_recent", "1") not in ("0", "false", "no")
+        remove_room_flag = request.query.get("remove_room", "0") in ("1", "true", "yes")
+        delete_recs_flag = request.query.get("delete_recordings", "0") in ("1", "true", "yes")
 
-        # If this room is currently loaded in memory, reset its active DB session pointer & PK history cleanly
-        sess = tenant.manager.get_room(lid)
-        if sess is not None:
-            with sess._lock:
-                sess._db_session_id = None
-            if days_arg is None:
-                await asyncio.to_thread(sess.pk.clear_history)
-                await asyncio.to_thread(sess.ecom.clear_history)
+        removed_room = False
+        if days_arg is None and remove_room_flag:
+            removed_room = await asyncio.to_thread(tenant.manager.remove_room, lid, True)
+            with tenant.pending_lock:
+                tenant.pending_by_room.pop(lid, None)
+        else:
+            # If this room is currently loaded in memory, reset its active DB session pointer & PK/Ecom history cleanly
+            sess = tenant.manager.get_room(lid)
+            if sess is not None:
+                with sess._lock:
+                    sess._db_session_id = None
+                if days_arg is None:
+                    await asyncio.to_thread(sess.pk.clear_history)
+                    await asyncio.to_thread(sess.ecom.clear_history)
 
         deleted = await asyncio.to_thread(self.db.delete_room_history, user["id"], lid, days_arg)
+        deleted_recordings = {"recordings": 0, "freed_bytes": 0}
+        if days_arg is None and delete_recs_flag:
+            deleted_recordings = await asyncio.to_thread(self.db.delete_room_recordings, user["id"], lid)
+
         removed_recent = False
         if days_arg is None and remove_recent:
             removed_recent = tenant.config.remove_recent_room(lid)
-            if removed_recent:
-                await tenant.broadcast_json({"kind": "config", "data": tenant.config.public_snapshot()})
+        if days_arg is None and remove_room_flag:
+            tenant.config.remove_saved_room(lid)
+
+        cfg = tenant.config.public_snapshot()
+        rooms = tenant.manager.get_all_summaries()
+        next_room_id = tenant.manager.get_first_room_id()
+        if removed_recent or remove_room_flag:
+            await tenant.broadcast_json({"kind": "config", "data": cfg})
+        if remove_room_flag:
+            await tenant.broadcast_json({
+                "kind": "rooms",
+                "rooms": rooms,
+                "removed_room_id": lid,
+                "next_room_id": next_room_id,
+            })
 
         return web.json_response({
             "ok": True,
             "live_id": lid,
             "scope": scope,
             "deleted": deleted,
+            "deleted_recordings": deleted_recordings,
             "removed_recent": removed_recent,
-            "config": tenant.config.public_snapshot(),
+            "removed_room": removed_room,
+            "rooms": rooms,
+            "next_room_id": next_room_id,
+            "config": cfg,
         })
 
     async def _handle_history_session_delete(self, request: web.Request) -> web.Response:

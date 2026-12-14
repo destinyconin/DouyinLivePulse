@@ -671,6 +671,25 @@ textarea { resize: vertical; }
 .toast.success { background: var(--success); color: #FFF; }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
+/* Delete Room Modal */
+.del-target-pill {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-subtle); border: 1px solid var(--border);
+}
+.del-summary-box {
+  padding: 10px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.6;
+  background: var(--danger-soft); color: var(--text); border: 1px solid rgba(196, 69, 54, 0.22);
+}
+.del-check-item {
+  display: flex; align-items: flex-start; gap: 10px; cursor: pointer;
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface); transition: border-color 0.14s ease, background 0.14s ease;
+}
+.del-check-item:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+.del-check-item input[type="checkbox"] { margin-top: 3px; width: 15px; height: 15px; accent-color: var(--danger); flex-shrink: 0; }
+.del-check-item strong { display: block; font-size: 13px; margin-bottom: 2px; }
+
 /* Responsive */
 @media (max-width: 1220px) {
   .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
