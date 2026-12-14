@@ -42,6 +42,18 @@
     activeRoomId: "",
     active: null,
     deletingRoom: null,
+    insightsOpen: false,
+    insightTab: "portrait",
+    svMode: "creator",
+    svReport: null,
+    svReports: [],
+    playingRecId: null,
+    hbTab: "hot_search",
+    hbHotSub: "total",
+    hbRisingMode: "words",
+    hbVideoCh: "all",
+    hbSearch: "",
+    hbData: { hot_search: null, rising: null, hot_videos: null },
     events: [],
     pendingEvents: [],
     rafScheduled: false,
@@ -202,14 +214,17 @@
     document.querySelectorAll(".cl-nav-item[data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
-    ["monitor", "overview", "history", "recordings", "admin"].forEach((v) => {
-      const pane = $("view" + v.charAt(0).toUpperCase() + v.slice(1));
+    ["monitor", "overview", "history", "shortvideo", "hotboards", "recordings", "admin"].forEach((v) => {
+      const paneId = v === "shortvideo" ? "viewShortVideo" : v === "hotboards" ? "viewHotBoards" : ("view" + v.charAt(0).toUpperCase() + v.slice(1));
+      const pane = $(paneId);
       if (pane) pane.classList.toggle("hidden", v !== view);
     });
     closeMobileSidebar();
 
     if (view === "overview") renderOverviewGrid();
     else if (view === "history") loadHistoryRooms();
+    else if (view === "shortvideo") { renderSvQuickAnchors(); loadSvReports(); }
+    else if (view === "hotboards") loadHotBoard(false);
     else if (view === "recordings") loadRecordings();
     else if (view === "admin") loadAdminAll();
     else if (view === "monitor") drawLiveChart();
@@ -581,11 +596,15 @@
       $("roomStartStopBtn").disabled = true;
       $("roomRecordBtn").disabled = true;
       $("roomEditTaskBtn").disabled = true;
+      if ($("roomSvJumpBtn")) $("roomSvJumpBtn").disabled = true;
       if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = true;
+      if ($("roomFollowerBadge")) $("roomFollowerBadge").classList.add("hidden");
+      if ($("roomRankBadges")) $("roomRankBadges").innerHTML = "";
       $("recStatusPill").classList.add("hidden");
       renderStats({});
       renderPkDashboard(null);
       renderEcomDashboard(null);
+      renderDeepInsights(null);
       return;
     }
 
@@ -626,7 +645,28 @@
     recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
 
     $("roomEditTaskBtn").disabled = false;
+    if ($("roomSvJumpBtn")) $("roomSvJumpBtn").disabled = false;
     if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = false;
+
+    // P0.1 Official Live Rankings & P0.2 Exact Anchor Followers on Room Banner
+    const an = a.analytics || {};
+    const rkBox = $("roomRankBadges");
+    if (rkBox) {
+      const rks = an.rankings || [];
+      rkBox.innerHTML = rks.slice(0, 3).map((r) => `<span class="rank-chip">🏆 ${escapeHtml(r.label)}</span>`).join("");
+    }
+    const fBadge = $("roomFollowerBadge");
+    if (fBadge) {
+      const drv = an.derived || {};
+      if (drv.current_followers > 0 || drv.net_follower_gain > 0) {
+        const totStr = drv.current_followers > 0 ? `粉丝 ${formatCompact(drv.current_followers)}` : "本场涨粉";
+        const gainStr = drv.net_follower_gain > 0 ? ` (+${drv.net_follower_gain.toLocaleString("zh-CN")})` : "";
+        fBadge.textContent = `${totStr}${gainStr}`;
+        fBadge.classList.remove("hidden");
+      } else {
+        fBadge.classList.add("hidden");
+      }
+    }
 
     const recPill = $("recStatusPill");
     if (isRec) {
@@ -639,6 +679,7 @@
     renderStats(a.stats || {});
     renderPkDashboard(a.pk || null);
     renderEcomDashboard(a.ecom || null);
+    renderDeepInsights(an);
   }
 
   function formatYuan(v) {
@@ -670,6 +711,12 @@
         const titleHtml = p.detail_url
           ? `<a href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" class="ecom-prod-title">${escapeHtml(p.title)}</a>`
           : `<div class="ecom-prod-title">${escapeHtml(p.title)}</div>`;
+        const tags = [];
+        if (p.campaign_label) tags.push(`<span class="ptag">${escapeHtml(p.campaign_label)}</span>`);
+        if (Number(p.add_cart_count || 0) > 0) tags.push(`<span class="ptag ptag-green">加购 ${formatCompact(p.add_cart_count)}</span>`);
+        (p.benefit_tags || []).slice(0, 2).forEach((t) => tags.push(`<span class="ptag">${escapeHtml(t)}</span>`));
+        (p.sell_points || []).filter((s) => !s.includes("加购")).slice(0, 2).forEach((s) => tags.push(`<span class="ptag ptag-muted">${escapeHtml(s)}</span>`));
+        const tagsHtml = tags.length ? `<div class="promo-tags-row">${tags.join("")}</div>` : "";
         return `
         <tr class="${p.is_explaining ? "pk-row-live" : ""}">
           <td class="mono-text"><strong>${p.index > 0 ? "#" + p.index : "-"}</strong></td>
@@ -679,6 +726,7 @@
               <div style="min-width:0">
                 ${titleHtml}
                 ${p.elastic_title ? `<div class="sub-text">${escapeHtml(p.elastic_title)}</div>` : ""}
+                ${tagsHtml}
               </div>
             </div>
           </td>
@@ -758,6 +806,18 @@
       $("ecomExplainGmv").textContent = `本场约 ${formatYuan(exp.session_gmv || 0)}`;
     }
 
+    // Categories strip
+    const catsRow = $("ecomCategoriesRow");
+    if (catsRow) {
+      const cats = d.categories || [];
+      if (hasCart && cats.length) {
+        catsRow.innerHTML = `<span class="sub-text" style="font-size:11.5px">货盘类目：</span>` + cats.slice(0, 12).map((c) => `<span class="cat-pill">${escapeHtml(c.name)}</span>`).join("");
+        catsRow.classList.remove("hidden");
+      } else {
+        catsRow.classList.add("hidden");
+      }
+    }
+
     $("ecomProductsWrap").classList.toggle("hidden", !state.ecomListOpen);
     $("toggleEcomListBtn").textContent = state.ecomListOpen
       ? `收起橱窗 ▴`
@@ -766,17 +826,218 @@
     if (state.ecomListOpen) {
       const kw = (state.ecomSearch || "").trim().toLowerCase();
       const flt = state.ecomFilter || "all";
-      const filtered = products.filter((p) => {
-        if (flt === "hot" && !(p.sales_total > 0 || p.session_sales_delta > 0 || p.is_explaining)) return false;
-        if (flt === "instock" && p.sold_out) return false;
-        if (flt === "soldout" && !p.sold_out) return false;
-        if (kw) {
-          const t = `${p.title || ""} ${p.elastic_title || ""}`.toLowerCase();
-          if (!t.includes(kw)) return false;
-        }
-        return true;
-      });
-      $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, "暂无匹配的小黄车商品");
+      const showSegs = flt === "segments";
+      if ($("ecomProductsTableWrap")) $("ecomProductsTableWrap").classList.toggle("hidden", showSegs);
+      if ($("ecomSegmentsWrap")) $("ecomSegmentsWrap").classList.toggle("hidden", !showSegs);
+      if (showSegs) {
+        const segs = d.explain_segments || [];
+        $("ecomSegmentsBody").innerHTML = !segs.length
+          ? `<tr><td colspan="7" class="empty-mini">暂无商品讲解切片记录（主播切换讲解商品后自动记录每段时长与转化）</td></tr>`
+          : segs.map((s) => `
+            <tr class="${s.is_active ? "pk-row-live" : ""}">
+              <td class="mono-text">${escapeHtml(s.start_str || "-")} ~ ${escapeHtml(s.end_str || "-")}</td>
+              <td><strong>${s.index > 0 ? "#" + s.index + " " : ""}${escapeHtml(s.title || "-")}</strong><div class="sub-text">¥${Number(s.price || 0).toFixed(2)}</div></td>
+              <td class="mono-text" style="text-align:right">${formatMinSec(s.duration_sec || 0)}</td>
+              <td class="mono-text" style="text-align:right">${formatCompact(s.viewers_avg || 0)} / ${formatCompact(s.viewers_peak || 0)}</td>
+              <td class="mono-text ${s.sales_delta > 0 ? "pk-diff-pos" : ""}" style="text-align:right">${s.sales_delta > 0 ? "+" + s.sales_delta : "0"} 件</td>
+              <td class="mono-text text-accent" style="text-align:right;font-weight:600">${s.gmv_delta > 0 ? formatYuan(s.gmv_delta) : "-"}</td>
+              <td class="mono-text" style="text-align:right">${s.gmv_per_min > 0 ? formatYuan(s.gmv_per_min) + "/分" : "-"}</td>
+            </tr>`).join("");
+      } else {
+        const filtered = products.filter((p) => {
+          if (flt === "hot" && !(p.sales_total > 0 || p.session_sales_delta > 0 || p.is_explaining)) return false;
+          if (flt === "instock" && p.sold_out) return false;
+          if (flt === "soldout" && !p.sold_out) return false;
+          if (kw) {
+            const t = `${p.title || ""} ${p.elastic_title || ""} ${(p.sell_points || []).join(" ")}`.toLowerCase();
+            if (!t.includes(kw)) return false;
+          }
+          return true;
+        });
+        $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, "暂无匹配的小黄车商品");
+      }
+    }
+  }
+
+  // ---------- P0+P1+P2 Deep Live Insights Rendering ----------
+
+  function renderHbarRows(list, emptyMsg) {
+    if (!list || !list.length) return `<div class="empty-mini">${escapeHtml(emptyMsg || "等待样本数据...")}</div>`;
+    const maxPct = Math.max(10, ...list.map((x) => Number(x.pct || 0)));
+    return list
+      .map((x) => {
+        const w = Math.max(2, Math.min(100, (Number(x.pct || 0) / maxPct) * 100));
+        return `
+        <div class="hbar-row" title="${escapeHtml(x.label)}：${x.count} (${x.pct}%)">
+          <span class="hbar-lbl">${escapeHtml(x.label)}</span>
+          <div class="hbar-track"><div class="hbar-fill" style="width:${w.toFixed(1)}%"></div></div>
+          <span class="hbar-val">${Number(x.pct || 0).toFixed(1)}%</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderDeepInsights(an) {
+    const d = an || {};
+    const drv = d.derived || {};
+    const lot = d.lotteries || { active: null, history: [], total_count: 0 };
+    const pt = d.portrait || {};
+    const nlp = d.barrage_nlp || {};
+    const gl = d.group_live || { active: false, members: [] };
+    const tline = d.timeline_events || [];
+
+    // Derived Business KPI Strip
+    if ($("dkStay")) $("dkStay").textContent = drv.avg_stay_sec > 0 ? formatMinSec(drv.avg_stay_sec) : "-";
+    if ($("dkInteract")) $("dkInteract").textContent = `${Number(drv.interaction_rate || 0).toFixed(2)}%`;
+    if ($("dkFollow")) $("dkFollow").textContent = `+${Number(drv.net_follower_gain || 0).toLocaleString("zh-CN")} · ${Number(drv.follow_rate || 0).toFixed(2)}%`;
+    if ($("dkGpm")) $("dkGpm").textContent = drv.gpm > 0 ? formatYuan(drv.gpm) : "¥0.0";
+    if ($("dkUv")) $("dkUv").textContent = `¥${Number(drv.uv_value || 0).toFixed(2)}`;
+    if ($("dkLottery")) {
+      $("dkLottery").textContent = lot.active
+        ? `● 进行中 (${lot.active.candidates || 0}人)`
+        : `${lot.total_count || 0} 场`;
+    }
+
+    if ($("insightSamplePill")) {
+      $("insightSamplePill").textContent = `观测 ${Number(pt.total_observed_users || 0).toLocaleString("zh-CN")} 人 · 画像抽样 ${pt.sampled_profiles || 0} 人`;
+    }
+    if ($("insightNegAlertPill")) {
+      const nc = Number(nlp.negative_alert_count || 0);
+      $("insightNegAlertPill").textContent = `负评预警 ${nc}`;
+      $("insightNegAlertPill").classList.toggle("hidden", nc <= 0);
+    }
+    if ($("insightGroupLivePill")) {
+      $("insightGroupLivePill").classList.toggle("hidden", !gl.active);
+    }
+
+    const body = $("deepInsightsBody");
+    if (!body) return;
+    body.classList.toggle("hidden", !state.insightsOpen);
+    if ($("toggleInsightsBtn")) $("toggleInsightsBtn").textContent = state.insightsOpen ? "收起 ▴" : "展开 ▾";
+    if (!state.insightsOpen) return;
+
+    const tab = state.insightTab || "portrait";
+    ["portrait", "barrage", "lottery", "timeline"].forEach((k) => {
+      const p = $("insPane" + k.charAt(0).toUpperCase() + k.slice(1));
+      if (p) p.classList.toggle("hidden", k !== tab);
+    });
+
+    if (tab === "portrait") {
+      const g = pt.gender || {};
+      const fp = Number(g.female_pct || 0);
+      const mp = Number(g.male_pct || 0);
+      $("ptGenderMeta").textContent = g.known_total > 0 ? `有效 ${g.known_total} 人` : "等待识别";
+      $("ptGenderBar").innerHTML = g.known_total > 0
+        ? `<div class="sb-f" style="width:${fp}%"></div><div class="sb-m" style="width:${mp}%"></div>`
+        : `<div class="sb-f" style="width:50%;opacity:.25"></div><div class="sb-m" style="width:50%;opacity:.25"></div>`;
+      $("ptGenderLegend").innerHTML = `<span>女 ${fp.toFixed(1)}% (${g.female || 0})</span><span>男 ${mp.toFixed(1)}% (${g.male || 0})</span>`;
+
+      const fs = pt.fan_status || {};
+      const op = Number(fs.old_fan_pct || 0);
+      const np = Number(fs.new_viewer_pct || 0);
+      $("ptFanMeta").textContent = fs.total > 0 ? `样本 ${fs.total} 人` : "等待识别";
+      $("ptFanBar").innerHTML = fs.total > 0
+        ? `<div class="sb-old" style="width:${op}%"></div><div class="sb-new" style="width:${np}%"></div>`
+        : `<div class="sb-old" style="width:50%;opacity:.25"></div><div class="sb-new" style="width:50%;opacity:.25"></div>`;
+      $("ptFanLegend").innerHTML = `<span>老粉 ${op.toFixed(1)}% (${fs.old_fan || 0})</span><span>新客 ${np.toFixed(1)}% (${fs.new_viewer || 0})</span>`;
+
+      $("ptAppsList").innerHTML = renderHbarRows(pt.apps || [], "等待客户端 App 标识...");
+      const ap = pt.apple_signal || {};
+      $("ptAppleNote").textContent = ap.sampled > 0
+        ? `Apple ID 绑定占比：${ap.pct}% (${ap.bound}/${ap.sampled}) · 抖音不向第三方暴露具体手机机型与系统版本`
+        : "后台礼貌抽样主页后显示 Apple ID 绑定比例（抖音不公开手机具体系统型号）";
+
+      $("ptPayGradeList").innerHTML = renderHbarRows(pt.pay_grades || [], "等待财富等级数据...");
+      $("ptAgeMeta").textContent = `有效年龄 ${pt.age_valid_total || 0} / 抽样 ${pt.sampled_profiles || 0} 人`;
+      $("ptAgeList").innerHTML = renderHbarRows((pt.ages || []).filter((x) => x.count > 0), "正在后台低频抽样活跃观众年龄...");
+      $("ptRegionMeta").textContent = `有效地域 ${pt.region_valid_total || 0} 人`;
+      $("ptRegionList").innerHTML = renderHbarRows(pt.regions || [], "正在后台抽样活跃观众地域...");
+
+      const kols = pt.kol_arrivals || [];
+      $("ptKolList").innerHTML = !kols.length
+        ? `<div class="empty-mini">等待万粉以上达人进入或互动...</div>`
+        : kols.map((k) => `
+          <div class="mini-feed-item">
+            <div class="mf-meta"><strong>${escapeHtml(k.nickname)}</strong><span class="mono-text">${escapeHtml(k.time_str)} · ${escapeHtml(k.action)}</span></div>
+            <div class="sub-text">粉丝 <strong class="text-accent">${formatCompact(k.follower_count)}</strong>${k.pay_level > 0 ? ` · Lv.${k.pay_level}` : ""}</div>
+          </div>`).join("");
+    } else if (tab === "barrage") {
+      $("nlpBuyIntentPill").textContent = `下单意愿信号 ${nlp.purchase_intent_count || 0} 条`;
+      const words = nlp.top_words || [];
+      const hots = new Set((nlp.hot_chats || []).map((x) => x.content));
+      $("nlpWordCloud").innerHTML = !words.length
+        ? `<div class="empty-mini">等待弹幕语义提取...</div>`
+        : words.map((w, i) => `<span class="wchip ${i < 5 || hots.has(w.word) ? "hot" : ""}">${escapeHtml(w.word)}<small>${w.count}</small></span>`).join("");
+
+      const feats = [
+        ...(nlp.featured_comments || []).map((x) => ({ tag: x.scene || "精选", nick: x.nickname, text: x.content, meta: x.time_str })),
+        ...(nlp.top_liked_chats || []).map((x) => ({ tag: `👍${x.likes}`, nick: x.nickname, text: x.content, meta: x.time_str })),
+      ].slice(0, 14);
+      $("nlpFeaturedList").innerHTML = !feats.length
+        ? `<div class="empty-mini">暂无官方精选评论或高赞弹幕</div>`
+        : feats.map((f) => `<div class="mini-feed-item"><div class="mf-meta"><span class="badge badge-warm">${escapeHtml(f.tag)}</span><span>${escapeHtml(f.nick)} · ${escapeHtml(f.meta || "")}</span></div><div>${escapeHtml(f.text)}</div></div>`).join("");
+
+      $("nlpPresaleTotal").textContent = `共 ${nlp.presale_total || 0} 条`;
+      $("nlpPresaleBars").innerHTML = renderHbarRows((nlp.presale_categories || []).map((x) => ({ label: x.category, count: x.count, pct: x.pct })), "暂无购前提问");
+      const ps = nlp.presale_samples || [];
+      $("nlpPresaleSamples").innerHTML = ps.slice(0, 8).map((s) => `<div class="mini-feed-item"><div class="mf-meta"><span class="badge badge-neutral">${escapeHtml(s.category)}</span><span>${escapeHtml(s.nickname)} · ${escapeHtml(s.time_str)}</span></div><div>${escapeHtml(s.content)}</div></div>`).join("");
+
+      $("nlpNegTotal").textContent = `${nlp.negative_alert_count || 0} 条`;
+      const negs = nlp.negative_alerts || [];
+      $("nlpNegList").innerHTML = !negs.length
+        ? `<div class="empty-mini">当前舆情平稳，无卡顿/负评异常告警</div>`
+        : negs.map((n) => `<div class="mini-feed-item" style="border-color:rgba(196,69,54,0.35)"><div class="mf-meta"><strong class="text-danger">${escapeHtml(n.nickname)}</strong><span>${escapeHtml(n.time_str)}</span></div><div>${escapeHtml(n.content)}</div></div>`).join("");
+    } else if (tab === "lottery") {
+      const act = lot.active;
+      const box = $("lotteryActiveBox");
+      if (act) {
+        box.innerHTML = `
+          <div>
+            <div class="head-inline"><span class="badge badge-danger">● 福袋进行中</span><strong>${escapeHtml(act.award_name || "直播间福袋")}</strong></div>
+            <div class="sub-text" style="margin-top:4px">开始 ${escapeHtml(act.start_str || "")} · 起始在线 ${Number(act.viewers_start || 0).toLocaleString("zh-CN")} · 期间峰值 ${Number(act.viewers_peak || 0).toLocaleString("zh-CN")}（拉流 ${act.viewer_lift >= 0 ? "+" : ""}${act.viewer_lift || 0}）</div>
+          </div>
+          <div class="head-inline">
+            <span class="badge badge-warm">实时参与 ${Number(act.candidates || 0).toLocaleString("zh-CN")} 人</span>
+            <span class="badge badge-neutral">中奖 ${act.lucky_count || 0} 人</span>
+            <span class="badge badge-success mono-text">剩余 ${formatMinSec(act.remain_sec || 0)}</span>
+          </div>`;
+        box.classList.remove("hidden");
+      } else {
+        box.classList.add("hidden");
+      }
+      const hist = lot.history || [];
+      $("lotteryHistoryBody").innerHTML = !hist.length
+        ? `<tr><td colspan="8" class="empty-mini">暂未监测到本场福袋发放（WRDS 实时监听中）</td></tr>`
+        : hist.map((h) => `
+          <tr>
+            <td class="mono-text">${escapeHtml(h.start_str || "-")}</td>
+            <td><strong>${escapeHtml(h.award_name || "福袋")}</strong></td>
+            <td class="mono-text" style="text-align:right">${Number(h.candidates || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text" style="text-align:right">${Number(h.winners_count || h.lucky_count || 0)}</td>
+            <td class="mono-text" style="text-align:right">${Number(h.viewers_start || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text" style="text-align:right">${Number(h.viewers_peak || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text ${h.viewer_lift > 0 ? "pk-diff-pos" : ""}" style="text-align:right">${h.viewer_lift >= 0 ? "+" : ""}${Number(h.viewer_lift || 0)}</td>
+            <td><span class="badge badge-neutral">已开奖</span></td>
+          </tr>`).join("");
+    } else if (tab === "timeline") {
+      $("insTimelineList").innerHTML = !tline.length
+        ? `<div class="empty-mini">等待关键运营节奏节点（切品、福袋、PK、冲榜、在线飙升、高额礼物）...</div>`
+        : [...tline].reverse().map((ev) => `
+          <div class="mini-feed-item">
+            <div class="mf-meta"><strong>${escapeHtml(ev.label)}</strong><span class="mono-text">${escapeHtml(ev.time_str)} · 在线 ${formatCompact(ev.viewers || 0)}</span></div>
+            <div class="sub-text">${escapeHtml(ev.detail || "")}</div>
+          </div>`).join("");
+
+      $("groupLiveMeta").textContent = gl.active ? `最近更新 ${gl.updated_at}` : "团播间自动激活";
+      const gmembers = gl.members || [];
+      $("groupLiveBody").innerHTML = !gmembers.length
+        ? `<tr><td colspan="3" class="empty-mini">当前房间非团播模式或暂未收到团员分值推送</td></tr>`
+        : gmembers.map((m) => `
+          <tr>
+            <td class="mono-text"><strong>#${m.rank}</strong></td>
+            <td><strong>${escapeHtml(m.nickname)}</strong></td>
+            <td class="mono-text text-accent" style="text-align:right;font-weight:700">${Number(m.score || 0).toLocaleString("zh-CN")}</td>
+          </tr>`).join("");
     }
   }
 
@@ -1249,7 +1510,7 @@
 
   // ---------- Dual-Track Canvas Charts (Live & 7-Day History) ----------
 
-  function drawDualChart(canvasId, points, keyA, keyB, colorA, colorB, emptyMsg) {
+  function drawDualChart(canvasId, points, keyA, keyB, colorA, colorB, emptyMsg, markers) {
     const canvas = $(canvasId);
     if (!canvas) return;
     const rect = canvas.parentElement.getBoundingClientRect();
@@ -1318,6 +1579,44 @@
     plotLine(keyB, maxB, colorB, 0.08);
     plotLine(keyA, maxA, colorA, 0.14);
 
+    // P1.3 Operational Rhythm Event Markers overlaid on live trend curve
+    if (Array.isArray(markers) && markers.length && points[0].ts && points[points.length - 1].ts) {
+      const t0 = Number(points[0].ts);
+      const t1 = Number(points[points.length - 1].ts);
+      const span = Math.max(1, t1 - t0);
+      const kindColor = {
+        explain_switch: "#D97757",
+        lottery_start: "#E09F3E",
+        lottery_draw: "#2F7D5B",
+        pk_start: "#C44536",
+        rank_change: "#7C5CBF",
+        viewer_spike: "#2E8B8B",
+        gmv_burst: "#2F7D5B",
+        big_gift: "#C44536",
+      };
+      markers.forEach((mk) => {
+        const mt = Number(mk.ts || 0);
+        if (mt < t0 || mt > t1) return;
+        const x = pad.l + ((mt - t0) / span) * cw;
+        const c = kindColor[mk.kind] || "#D97757";
+        ctx.save();
+        ctx.strokeStyle = c;
+        ctx.globalAlpha = 0.45;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x, pad.t);
+        ctx.lineTo(x, pad.t + ch);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = c;
+        ctx.beginPath();
+        ctx.arc(x, pad.t + 5, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
     // Axis labels
     ctx.fillStyle = muted;
     ctx.font = "11px monospace";
@@ -1338,9 +1637,10 @@
 
   function drawLiveChart() {
     const pts = state.active?.stats?.trend || [];
+    const mks = state.active?.analytics?.timeline_events || [];
     const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#D97757";
     const teal = getComputedStyle(document.documentElement).getPropertyValue("--teal").trim() || "#2F7D73";
-    drawDualChart("trendCanvas", pts, "viewers", "danmu_rate", accent, teal, "直播间连接后自动绘制实时在线与弹幕趋势曲线");
+    drawDualChart("trendCanvas", pts, "viewers", "danmu_rate", accent, teal, "直播间连接后自动绘制实时在线与弹幕趋势曲线", mks);
   }
 
   function drawHistoryChart() {
@@ -1696,14 +1996,39 @@
       .join("");
 
     tbody.querySelectorAll("[data-play]").forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         const id = btn.dataset.play;
+        state.playingRecId = id;
         $("playerModalTitle").textContent = btn.dataset.title || "视频预览";
         $("playerModalMeta").textContent = btn.dataset.file || "";
+        $("clipStartInput").value = "0";
+        $("clipDurInput").value = "45";
         const v = $("videoPlayerEl");
         v.src = `/api/recordings/${id}/stream`;
         $("videoPlayerModal").classList.remove("hidden");
         v.play().catch(() => {});
+
+        // Load auto-captured highlight timestamps for this recording
+        $("playerHighlightsMeta").textContent = "加载高光节点中...";
+        $("playerHighlightChips").innerHTML = "";
+        try {
+          const hl = await apiGet(`/api/recordings/${id}/highlights`);
+          const items = hl.highlights || [];
+          $("playerHighlightsMeta").textContent = items.length ? `共 ${items.length} 个自动高光节点` : "本段录制暂未记录自动高光事件，仍可手动设起止时间切片";
+          $("playerHighlightChips").innerHTML = items.map((h) =>
+            `<button class="hl-chip" data-seek="${h.offset_sec}" title="${escapeHtml(h.detail || h.label)}"><span class="mono-text">${formatMinSec(h.offset_sec)}</span> ${escapeHtml(h.label)}</button>`
+          ).join("");
+          $("playerHighlightChips").querySelectorAll("[data-seek]").forEach((chip) => {
+            chip.onclick = () => {
+              const sec = Math.max(0, Number(chip.dataset.seek || 0));
+              v.currentTime = sec;
+              $("clipStartInput").value = String(Math.max(0, sec - 5));
+              v.play().catch(() => {});
+            };
+          });
+        } catch (_) {
+          $("playerHighlightsMeta").textContent = "可手动填写起始秒数进行无损 FFmpeg 切片";
+        }
       };
     });
 
@@ -1717,6 +2042,488 @@
         } catch (err) {
           showToast(err.message, "error");
         }
+      };
+    });
+  }
+
+  // ---------- Short-Video & Audience Portrait Analytics ----------
+
+  function renderSvQuickAnchors() {
+    const box = $("svQuickAnchors");
+    if (!box) return;
+    const rooms = state.rooms || [];
+    if (!rooms.length) {
+      box.innerHTML = `<span class="sub-text">暂无正在监控的主播，可直接在上方输入达人名或视频链接</span>`;
+      return;
+    }
+    box.innerHTML = rooms.map((r) => {
+      const nm = r.room?.anchor_name || r.task?.alias || r.live_id;
+      const su = r.room?.sec_uid || "";
+      return `<button class="btn btn-secondary btn-xxs" data-sv-quick="${escapeHtml(nm)}" data-sv-sec="${escapeHtml(su)}">${escapeHtml(nm)}</button>`;
+    }).join("");
+    box.querySelectorAll("[data-sv-quick]").forEach((btn) => {
+      btn.onclick = () => {
+        setSvMode("creator");
+        $("svQueryInput").value = btn.dataset.svQuick || "";
+        runSvAnalysis({ query: btn.dataset.svQuick || "", sec_uid: btn.dataset.svSec || "" });
+      };
+    });
+  }
+
+  function setSvMode(mode) {
+    state.svMode = mode === "video" ? "video" : "creator";
+    document.querySelectorAll("#svModeTabs .sub-pill").forEach((b) => b.classList.toggle("active", b.dataset.svmode === state.svMode));
+    $("svQueryInput").placeholder = state.svMode === "video"
+      ? "粘贴抖音短视频链接（v.douyin.com / douyin.com/video/...）、分享文案或视频 ID..."
+      : "输入达人昵称、抖音号或关键词（如：东方甄选、与辉同行）...";
+  }
+
+  async function runSvAnalysis(opts = {}) {
+    const btn = $("svAnalyzeBtn");
+    const raw = (opts.query ?? opts.input ?? $("svQueryInput").value ?? "").trim();
+    const mode = opts.forceMode || state.svMode;
+    if (!raw && !opts.sec_uid) {
+      showToast(mode === "video" ? "请粘贴抖音短视频链接或视频 ID" : "请输入达人昵称或关键词", "error");
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = mode === "video" ? "正在采集评论与抽样画像..." : "正在检索达人与作品...";
+    try {
+      let res;
+      if (mode === "video") {
+        res = await apiPost("/api/shortvideo/analyze_video", {
+          input: raw,
+          video_meta: opts.video_meta || null,
+          sample_profiles: 24,
+        });
+        state.svReport = res.report;
+        renderSvVideoReport(res.report);
+      } else {
+        res = await apiPost("/api/shortvideo/analyze_creator", {
+          query: raw,
+          sec_uid: opts.sec_uid || "",
+        });
+        state.svReport = res.report;
+        renderSvCreatorReport(res.report);
+      }
+      if (res.reports) {
+        state.svReports = res.reports;
+        renderSvReportsList();
+      }
+      showToast("短视频数据分析完成并已归档", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "开始分析";
+    }
+  }
+
+  function renderSvCreatorReport(rep) {
+    if (!rep) return;
+    $("svCreatorPane").classList.remove("hidden");
+    $("svVideoPane").classList.add("hidden");
+    const c = rep.creator || {};
+    const s = rep.summary || {};
+
+    $("svCreatorCard").innerHTML = `
+      ${c.avatar ? `<img class="sv-avatar" src="${escapeHtml(c.avatar)}" alt="" />` : ""}
+      <div style="flex:1;min-width:200px">
+        <div class="head-inline">
+          <h3 style="margin:0">${escapeHtml(c.nickname || rep.query || "检索结果")}</h3>
+          ${c.unique_id ? `<span class="pill-muted mono-text">抖音号：${escapeHtml(c.unique_id)}</span>` : ""}
+          ${c.enterprise_verify ? `<span class="badge badge-warm">${escapeHtml(c.enterprise_verify)}</span>` : ""}
+          ${c.live_status === 1 ? `<span class="badge badge-danger">● 正在直播</span>` : ""}
+        </div>
+        <p class="sub-text" style="margin-top:4px">${escapeHtml(c.signature || "公开创作者档案与近期短视频聚合分析")}</p>
+      </div>
+      <div class="head-inline" style="gap:14px">
+        <div><div class="sub-text">粉丝数</div><strong class="mono-text" style="font-size:17px">${formatCompact(c.follower_count || 0)}</strong></div>
+        <div><div class="sub-text">总获赞</div><strong class="mono-text text-accent" style="font-size:17px">${formatCompact(c.total_favorited || 0)}</strong></div>
+        <div><div class="sub-text">作品数</div><strong class="mono-text" style="font-size:17px">${Number(c.aweme_count || s.video_count || 0).toLocaleString("zh-CN")}</strong></div>
+        <div><div class="sub-text">赞粉比</div><strong class="mono-text" style="font-size:17px">${Number(s.like_follower_ratio || 0).toFixed(1)}x</strong></div>
+      </div>`;
+
+    $("svCreatorKpis").innerHTML = `
+      <div class="pk-stat-box"><span>样本视频数</span><strong>${s.video_count || 0} 条</strong></div>
+      <div class="pk-stat-box"><span>平均点赞 / 评论</span><strong class="text-accent">${formatCompact(s.avg_digg || 0)} · ${formatCompact(s.avg_comment || 0)}</strong></div>
+      <div class="pk-stat-box"><span>平均收藏 / 分享</span><strong>${formatCompact(s.avg_collect || 0)} · ${formatCompact(s.avg_share || 0)}</strong></div>
+      <div class="pk-stat-box"><span>带货 / 广告视频</span><strong>${s.commerce_or_ad_count || 0} 条</strong></div>`;
+
+    const hrs = rep.publish_hours || [];
+    const pairs = [];
+    for (let h = 0; h < 24; h += 2) {
+      const a = hrs[h] || { count: 0, sum_digg: 0 };
+      const b = hrs[h + 1] || { count: 0, sum_digg: 0 };
+      pairs.push({ label: `${String(h).padStart(2, "0")}时`, count: (a.count || 0) + (b.count || 0), digg: (a.sum_digg || 0) + (b.sum_digg || 0) });
+    }
+    const maxCnt = Math.max(1, ...pairs.map((x) => x.count));
+    $("svHoursBar").innerHTML = pairs.map((x) => {
+      const ht = x.count > 0 ? Math.max(10, Math.round((x.count / maxCnt) * 68)) : 3;
+      return `<div class="sv-hr-col" title="${x.label}：发布 ${x.count} 条，累计赞 ${formatCompact(x.digg)}"><span class="mono-text">${x.count || ""}</span><div class="sv-hr-bar" style="height:${ht}px;opacity:${x.count ? 1 : 0.18}"></div><span>${x.label}</span></div>`;
+    }).join("");
+
+    const tags = rep.top_hashtags || [];
+    $("svHashtagCloud").innerHTML = !tags.length
+      ? `<div class="empty-mini">暂无话题标签</div>`
+      : tags.map((t, i) => `<span class="wchip ${i < 4 ? "hot" : ""}" title="均赞 ${formatCompact(t.avg_digg)}">#${escapeHtml(t.tag)}<small>${t.count}</small></span>`).join("");
+
+    $("svDurBars").innerHTML = renderHbarRows(rep.duration_dist || [], "暂无时长分布");
+
+    const vids = rep.videos || [];
+    $("svWorksBody").innerHTML = !vids.length
+      ? `<tr><td colspan="8" class="empty-mini">暂未检索到相关短视频，请更换关键词或配置登录态 Cookie</td></tr>`
+      : vids.map((v, idx) => `
+        <tr>
+          <td style="max-width:300px">
+            <div class="ecom-prod-cell">
+              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+              <div style="min-width:0">
+                <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(v.desc || v.aweme_id)}</a>
+                <div class="sub-text">${escapeHtml(v.author_name || "")}${v.has_commerce || v.is_ads ? ` · <span class="text-accent">带货/广告</span>` : ""}${v.music_title ? ` · ♫ ${escapeHtml(v.music_title.slice(0, 14))}` : ""}</div>
+              </div>
+            </div>
+          </td>
+          <td class="mono-text" style="white-space:nowrap">${escapeHtml(v.create_str || "-")}</td>
+          <td class="mono-text" style="text-align:right">${formatMinSec(v.duration_sec || 0)}</td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:600">${formatCompact(v.digg_count || 0)}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(v.comment_count || 0)}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(v.collect_count || 0)}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(v.share_count || 0)}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn btn-primary btn-xxs" data-sv-deep="${idx}">深度拆解</button>
+          </td>
+        </tr>`).join("");
+
+    $("svWorksBody").querySelectorAll("[data-sv-deep]").forEach((btn) => {
+      btn.onclick = () => {
+        const v = vids[Number(btn.dataset.svDeep)];
+        if (!v) return;
+        setSvMode("video");
+        $("svQueryInput").value = v.video_url || v.aweme_id;
+        runSvAnalysis({ forceMode: "video", input: v.aweme_id, video_meta: v });
+      };
+    });
+  }
+
+  function renderSvVideoReport(rep) {
+    if (!rep) return;
+    $("svCreatorPane").classList.add("hidden");
+    $("svVideoPane").classList.remove("hidden");
+    const v = rep.video || {};
+    const cs = rep.comments_summary || {};
+    const pt = rep.portrait || {};
+
+    $("svVideoHeadCard").innerHTML = `
+      <div class="ecom-prod-cell" style="align-items:flex-start;gap:14px">
+        ${v.cover ? `<img src="${escapeHtml(v.cover)}" style="width:74px;height:96px;border-radius:10px;object-fit:cover;flex-shrink:0" alt="" />` : ""}
+        <div style="flex:1;min-width:200px">
+          <div class="head-inline">
+            <span class="badge badge-warm">短视频深度画像</span>
+            <span class="mono-text sub-text">ID: ${escapeHtml(rep.aweme_id || v.aweme_id || "")}</span>
+            ${v.author_name ? `<span class="badge badge-neutral">作者：${escapeHtml(v.author_name)}</span>` : ""}
+            <a class="btn btn-ghost btn-xxs" href="${escapeHtml(v.video_url || `https://www.douyin.com/video/${rep.aweme_id}`)}" target="_blank" rel="noopener">打开原视频 ↗</a>
+          </div>
+          <h3 style="margin:6px 0 4px">${escapeHtml(v.desc || `抖音短视频 ${rep.aweme_id}`)}</h3>
+          <div class="pk-stats-strip" style="margin:8px 0 0">
+            <div class="pk-stat-box"><span>点赞数</span><strong class="text-accent">${formatCompact(v.digg_count || 0)}</strong></div>
+            <div class="pk-stat-box"><span>评论数 (已采 ${cs.fetched_count || 0})</span><strong>${formatCompact(v.comment_count || cs.total_reported || 0)}</strong></div>
+            <div class="pk-stat-box"><span>收藏 / 分享</span><strong>${formatCompact(v.collect_count || 0)} · ${formatCompact(v.share_count || 0)}</strong></div>
+            <div class="pk-stat-box"><span>评论下单信号</span><strong class="pk-diff-pos">${cs.purchase_intent_count || 0} 条</strong></div>
+          </div>
+        </div>
+      </div>`;
+
+    $("svRegionSrc").textContent = `${pt.region_source || "真实 IP 属地"} (${pt.region_valid_total || 0})`;
+    $("svRegionBars").innerHTML = renderHbarRows(pt.regions || [], "该视频暂无带地区标签的评论");
+
+    const g = pt.gender || {};
+    $("svSampleMeta").textContent = `抽样评论者 ${pt.sampled_profiles || 0} 人`;
+    $("svGenderBar").innerHTML = g.known_total > 0
+      ? `<div class="sb-f" style="width:${g.female_pct}%"></div><div class="sb-m" style="width:${g.male_pct}%"></div>`
+      : `<div class="sb-f" style="width:50%;opacity:.25"></div><div class="sb-m" style="width:50%;opacity:.25"></div>`;
+    $("svGenderLegend").innerHTML = `<span>女 ${Number(g.female_pct || 0).toFixed(1)}% (${g.female || 0})</span><span>男 ${Number(g.male_pct || 0).toFixed(1)}% (${g.male || 0})</span>`;
+    $("svAvgAge").textContent = pt.age_valid_total > 0 ? `有效 ${pt.age_valid_total} 人 · 均龄 ${pt.avg_age} 岁` : "暂无公开年龄";
+    $("svAgeBars").innerHTML = renderHbarRows((pt.ages || []).filter((x) => x.count > 0), "抽样用户未公开年龄");
+
+    $("svTierBars").innerHTML = renderHbarRows(pt.follower_tiers || [], "暂无评论者抽样");
+    const ap = pt.apple_signal || {};
+    $("svAppleBox").innerHTML = `<strong>终端与系统信号</strong><div class="sub-text" style="margin-top:3px">Apple ID 绑定占比：<strong>${ap.pct || 0}%</strong> (${ap.bound || 0}/${ap.sampled || 0})<br/>${escapeHtml(ap.note || "")}</div>`;
+
+    const sent = cs.sentiment || {};
+    $("svSentBadge").textContent = `正向 ${sent.positive_pct || 0}% · 负向 ${sent.negative_pct || 0}%`;
+    const words = cs.top_words || [];
+    $("svCmtWords").innerHTML = !words.length
+      ? `<div class="empty-mini">暂无高频评论词</div>`
+      : words.map((w, i) => `<span class="wchip ${i < 5 ? "hot" : ""}">${escapeHtml(w.word)}<small>${w.count}</small></span>`).join("");
+
+    const ps = cs.presale_samples || [];
+    $("svPresaleList").innerHTML = !ps.length
+      ? `<div class="empty-mini">未检测到明显购前提问评论</div>`
+      : ps.map((x) => `<div class="mini-feed-item"><div class="mf-meta"><span class="badge badge-neutral">${escapeHtml(x.category)}</span><span>${escapeHtml(x.nickname)} · ${escapeHtml(x.ip || "")}</span></div><div>${escapeHtml(x.text)}</div></div>`).join("");
+
+    const topC = cs.top_comments || [];
+    $("svCmtCount").textContent = `已抓取 ${cs.fetched_count || 0} 条评论`;
+    $("svTopComments").innerHTML = !topC.length
+      ? `<div class="empty-mini">暂无评论数据</div>`
+      : topC.map((c) => `<div class="mini-feed-item"><div class="mf-meta"><strong>${escapeHtml(c.nickname)} ${c.ip_label ? `(${escapeHtml(c.ip_label)})` : ""}</strong><span class="mono-text">👍 ${c.digg_count} · 💬 ${c.reply_count}</span></div><div>${escapeHtml(c.text)}</div></div>`).join("");
+
+    const rels = rep.related_videos || [];
+    $("svRelatedCard").classList.toggle("hidden", !rels.length);
+    $("svRelatedBody").innerHTML = rels.map((rv, idx) => `
+      <tr>
+        <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(rv.desc || rv.aweme_id)}</td>
+        <td>${escapeHtml(rv.author_name || "-")}</td>
+        <td class="mono-text text-accent" style="text-align:right">${formatCompact(rv.digg_count || 0)}</td>
+        <td class="mono-text" style="text-align:right">${formatCompact(rv.comment_count || 0)}</td>
+        <td style="text-align:right"><button class="btn btn-secondary btn-xxs" data-sv-rel="${idx}">拆解</button></td>
+      </tr>`).join("");
+    $("svRelatedBody").querySelectorAll("[data-sv-rel]").forEach((btn) => {
+      btn.onclick = () => {
+        const rv = rels[Number(btn.dataset.svRel)];
+        if (rv) runSvAnalysis({ forceMode: "video", input: rv.aweme_id, video_meta: rv });
+      };
+    });
+  }
+
+  async function loadSvReports() {
+    try {
+      const res = await apiGet("/api/shortvideo/reports");
+      state.svReports = res.reports || [];
+      renderSvReportsList();
+    } catch (_) {}
+  }
+
+  function renderSvReportsList() {
+    const tbody = $("svReportsBody");
+    if (!tbody) return;
+    const list = state.svReports || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-mini">暂无历史分析报告</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map((r) => `
+      <tr>
+        <td><span class="badge ${r.mode === "video" ? "badge-warm" : "badge-neutral"}">${r.mode === "video" ? "单视频画像" : "达人作品"}</span></td>
+        <td><strong>${escapeHtml(r.title)}</strong></td>
+        <td class="mono-text">${escapeHtml(r.created_at)}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn btn-secondary btn-xxs" data-sv-open="${r.id}">查看</button>
+          <button class="btn btn-outline-danger btn-xxs" data-sv-del="${r.id}">删除</button>
+        </td>
+      </tr>`).join("");
+    tbody.querySelectorAll("[data-sv-open]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await apiGet(`/api/shortvideo/reports/${btn.dataset.svOpen}`);
+          state.svReport = res.report;
+          if (res.mode === "video") renderSvVideoReport(res.report);
+          else renderSvCreatorReport(res.report);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+    tbody.querySelectorAll("[data-sv-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await apiDelete(`/api/shortvideo/reports/${btn.dataset.svDel}`);
+          state.svReports = res.reports || [];
+          renderSvReportsList();
+          showToast("已删除该分析报告");
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
+  // ---------- Douyin Real-Time Hot Boards (热点榜 / 上升榜 / 视频热度榜) ----------
+
+  function hbRankBadgeHtml(rank, isPinned) {
+    if (isPinned || rank === 0) return `<span class="hb-rank-num rpin">置顶</span>`;
+    const cls = rank === 1 ? "r1" : rank === 2 ? "r2" : rank === 3 ? "r3" : "";
+    return `<span class="hb-rank-num ${cls}">${rank}</span>`;
+  }
+
+  function hbWordLabelHtml(lbl) {
+    if (!lbl) return "";
+    const cls = lbl === "新" || lbl === "首发" ? "new" : lbl === "热" || lbl === "荐" ? "warm" : "";
+    return `<span class="hb-badge-tag ${cls}">${escapeHtml(lbl)}</span>`;
+  }
+
+  async function loadHotBoard(forceRefresh = false) {
+    const tab = state.hbTab || "hot_search";
+    const btn = $("hbRefreshBtn");
+    if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+    try {
+      if (tab === "hot_search") {
+        const res = await apiGet(`/api/boards/hot_search?sub=${encodeURIComponent(state.hbHotSub)}&refresh=${forceRefresh ? 1 : 0}`);
+        state.hbData.hot_search = res;
+        if ($("hbUpdatedAt")) $("hbUpdatedAt").textContent = `更新于 ${res.updated_at || "-"}`;
+        if ($("hbHotActiveTime")) $("hbHotActiveTime").textContent = res.active_time ? `官方榜单时间：${res.active_time}` : "";
+      } else if (tab === "rising") {
+        const res = await apiGet(`/api/boards/rising?refresh=${forceRefresh ? 1 : 0}`);
+        state.hbData.rising = res;
+        if ($("hbUpdatedAt")) $("hbUpdatedAt").textContent = `更新于 ${res.updated_at || "-"}`;
+      } else if (tab === "hot_videos") {
+        const res = await apiGet(`/api/boards/hot_videos?channel=${encodeURIComponent(state.hbVideoCh)}&mode=hot&refresh=${forceRefresh ? 1 : 0}`);
+        state.hbData.hot_videos = res;
+        if ($("hbUpdatedAt")) $("hbUpdatedAt").textContent = `更新于 ${res.updated_at || "-"}`;
+      }
+      renderHotBoard();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "刷新榜单"; }
+    }
+  }
+
+  function renderVideoBoardRows(tbodyEl, items, metricKey, emptyMsg) {
+    const kw = (state.hbSearch || "").trim().toLowerCase();
+    const list = (items || []).filter((v) => {
+      if (!kw) return true;
+      return `${v.desc || ""} ${v.author_name || ""} ${(v.hashtags || []).join(" ")}`.toLowerCase().includes(kw);
+    });
+    if (!list.length) {
+      tbodyEl.innerHTML = `<tr><td colspan="8" class="empty-mini">${escapeHtml(emptyMsg || "暂无匹配的视频榜单数据")}</td></tr>`;
+      return;
+    }
+    tbodyEl.innerHTML = list.map((v, idx) => `
+      <tr>
+        <td>${hbRankBadgeHtml(v.rank || (idx + 1), false)}</td>
+        <td style="max-width:340px">
+          <div class="ecom-prod-cell">
+            ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+            <div style="min-width:0">
+              <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(v.desc)}">${escapeHtml(v.desc || v.aweme_id)}</a>
+              <div class="sub-text">
+                <strong>${escapeHtml(v.author_name || "抖音作者")}</strong>
+                ${v.channel_label ? ` · <span class="badge badge-neutral" style="padding:0 5px;font-size:10px">${escapeHtml(v.channel_label)}</span>` : ""}
+                ${v.duration_sec > 0 ? ` · ${formatMinSec(v.duration_sec)}` : ""}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td class="mono-text" style="white-space:nowrap">${escapeHtml(v.age_label || v.create_str || "-")}</td>
+        <td class="mono-text text-accent" style="text-align:right;font-weight:700">${formatCompact(v[metricKey] || 0)}</td>
+        <td class="mono-text" style="text-align:right">${formatCompact(v.digg_count || 0)}</td>
+        <td class="mono-text" style="text-align:right">${formatCompact(v.comment_count || 0)}</td>
+        <td class="mono-text" style="text-align:right">${formatCompact(v.collect_count || 0)} / ${formatCompact(v.share_count || 0)}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <a class="btn btn-ghost btn-xxs" href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener">原视频 ↗</a>
+          <button class="btn btn-primary btn-xxs" data-hb-deep-idx="${idx}">深度拆解</button>
+        </td>
+      </tr>`).join("");
+
+    tbodyEl.querySelectorAll("[data-hb-deep-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const v = list[Number(btn.dataset.hbDeepIdx)];
+        if (!v) return;
+        switchView("shortvideo");
+        setSvMode("video");
+        $("svQueryInput").value = v.video_url || v.aweme_id;
+        runSvAnalysis({ forceMode: "video", input: v.aweme_id, video_meta: v });
+      };
+    });
+  }
+
+  function renderHotBoard() {
+    const tab = state.hbTab || "hot_search";
+    $("hbHotSearchSubs").classList.toggle("hidden", tab !== "hot_search");
+    $("hbRisingSubs").classList.toggle("hidden", tab !== "rising");
+    $("hbVideoSubs").classList.toggle("hidden", tab !== "hot_videos");
+    $("hbPaneHotSearch").classList.toggle("hidden", tab !== "hot_search");
+    $("hbPaneRising").classList.toggle("hidden", tab !== "rising");
+    $("hbPaneHotVideos").classList.toggle("hidden", tab !== "hot_videos");
+
+    const kw = (state.hbSearch || "").trim().toLowerCase();
+
+    if (tab === "hot_search") {
+      const items = (state.hbData.hot_search?.items || []).filter((x) => !kw || (x.word || "").toLowerCase().includes(kw));
+      const tbody = $("hbHotSearchBody");
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-mini">暂无匹配的热点词条</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = items.map((x) => `
+        <tr>
+          <td>${hbRankBadgeHtml(x.rank, x.is_top_pinned)}</td>
+          <td>
+            <div class="ecom-prod-cell">
+              ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(x.cover)}" alt="" loading="lazy" />` : ""}
+              <div style="min-width:0">
+                <a href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600">${escapeHtml(x.word)}</a>
+                ${hbWordLabelHtml(x.label_text)}
+              </div>
+            </div>
+          </td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:700">${x.hot_value > 0 ? formatCompact(x.hot_value) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${x.view_count > 0 ? formatCompact(x.view_count) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${x.video_count > 0 ? x.video_count + " 条" : "-"}</td>
+          <td class="mono-text">${escapeHtml(x.event_time_str || "-")}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn btn-secondary btn-xxs" data-hb-search-word="${escapeHtml(x.word)}">搜热点视频</button>
+            ${x.group_id ? `<button class="btn btn-primary btn-xxs" data-hb-gid="${escapeHtml(x.group_id)}" data-hb-gword="${escapeHtml(x.word)}">拆解代表视频</button>` : ""}
+          </td>
+        </tr>`).join("");
+      wireHotWordActions(tbody);
+    } else if (tab === "rising") {
+      const rmode = state.hbRisingMode || "words";
+      $("hbRisingWordsWrap").classList.toggle("hidden", rmode !== "words");
+      $("hbRisingVideosWrap").classList.toggle("hidden", rmode !== "videos");
+      if (rmode === "words") {
+        const items = (state.hbData.rising?.trending_words || []).filter((x) => !kw || (x.word || "").toLowerCase().includes(kw));
+        const tbody = $("hbRisingWordsBody");
+        if (!items.length) {
+          tbody.innerHTML = `<tr><td colspan="5" class="empty-mini">暂无匹配的官方上升热点</td></tr>`;
+          return;
+        }
+        tbody.innerHTML = items.map((x) => `
+          <tr>
+            <td>${hbRankBadgeHtml(x.rank, false)}</td>
+            <td>
+              <div class="ecom-prod-cell">
+                ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(x.cover)}" alt="" loading="lazy" />` : ""}
+                <div style="min-width:0">
+                  <a href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600">${escapeHtml(x.word)}</a>
+                  <span class="hb-badge-tag new">上升中</span>
+                  ${hbWordLabelHtml(x.label_text)}
+                </div>
+              </div>
+            </td>
+            <td class="mono-text" style="text-align:right">${x.video_count > 0 ? x.video_count + " 条" : "-"}</td>
+            <td class="mono-text">${escapeHtml(x.event_time_str || "-")}</td>
+            <td style="text-align:right;white-space:nowrap">
+              <button class="btn btn-secondary btn-xxs" data-hb-search-word="${escapeHtml(x.word)}">搜热点视频</button>
+              ${x.group_id ? `<button class="btn btn-primary btn-xxs" data-hb-gid="${escapeHtml(x.group_id)}" data-hb-gword="${escapeHtml(x.word)}">拆解代表视频</button>` : ""}
+            </td>
+          </tr>`).join("");
+        wireHotWordActions(tbody);
+      } else {
+        renderVideoBoardRows($("hbRisingVideosBody"), state.hbData.rising?.rising_videos || [], "velocity_score", "暂无匹配的飙升视频");
+      }
+    } else if (tab === "hot_videos") {
+      renderVideoBoardRows($("hbHotVideosBody"), state.hbData.hot_videos?.items || [], "heat_score", "暂无匹配的热门视频");
+    }
+  }
+
+  function wireHotWordActions(tbody) {
+    tbody.querySelectorAll("[data-hb-search-word]").forEach((btn) => {
+      btn.onclick = () => {
+        const w = btn.dataset.hbSearchWord || "";
+        if (!w) return;
+        switchView("shortvideo");
+        setSvMode("creator");
+        $("svQueryInput").value = w;
+        runSvAnalysis({ query: w });
+      };
+    });
+    tbody.querySelectorAll("[data-hb-gid]").forEach((btn) => {
+      btn.onclick = () => {
+        const gid = btn.dataset.hbGid || "";
+        const gw = btn.dataset.hbGword || "";
+        if (!gid) return;
+        switchView("shortvideo");
+        setSvMode("video");
+        $("svQueryInput").value = `https://www.douyin.com/video/${gid}`;
+        runSvAnalysis({ forceMode: "video", input: gid, video_meta: { aweme_id: gid, desc: gw, video_url: `https://www.douyin.com/video/${gid}` } });
       };
     });
   }
@@ -2449,6 +3256,119 @@
       $("videoPlayerModal").classList.add("hidden");
     };
     $("closePlayerModalBtn").onclick = closePlayer;
+
+    // Active room quick jump to Short-Video Analytics
+    $("roomSvJumpBtn").onclick = () => {
+      if (!state.active) return;
+      const nm = state.active.room?.anchor_name || state.active.task?.alias || "";
+      const su = state.active.room?.sec_uid || "";
+      switchView("shortvideo");
+      setSvMode("creator");
+      $("svQueryInput").value = nm;
+      runSvAnalysis({ query: nm, sec_uid: su });
+    };
+
+    // Deep Insights Card controls (P0+P1+P2)
+    $("toggleInsightsBtn").onclick = () => {
+      state.insightsOpen = !state.insightsOpen;
+      renderDeepInsights(state.active?.analytics || null);
+    };
+    document.querySelectorAll("#insightTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.insightTab = btn.dataset.itab || "portrait";
+        state.insightsOpen = true;
+        document.querySelectorAll("#insightTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        renderDeepInsights(state.active?.analytics || null);
+      };
+    });
+    $("exportAnalyticsBtn").onclick = () => {
+      if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
+      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_analytics.csv`, "_blank");
+    };
+
+    // Short-Video Analytics View controls
+    document.querySelectorAll("#svModeTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => setSvMode(btn.dataset.svmode);
+    });
+    $("svAnalyzeBtn").onclick = () => runSvAnalysis();
+    $("svQueryInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runSvAnalysis(); });
+    $("svRefreshReportsBtn").onclick = loadSvReports;
+
+    // Douyin Real-Time Hot Boards controls
+    document.querySelectorAll("#hbMainTabs .tab-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.hbTab = btn.dataset.hbtab || "hot_search";
+        document.querySelectorAll("#hbMainTabs .tab-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        if (!state.hbData[state.hbTab]) loadHotBoard(false);
+        else renderHotBoard();
+      };
+    });
+    document.querySelectorAll("#hbHotSubTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.hbHotSub = btn.dataset.hbsub || "total";
+        document.querySelectorAll("#hbHotSubTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        loadHotBoard(false);
+      };
+    });
+    document.querySelectorAll("#hbRisingModeTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.hbRisingMode = btn.dataset.hbrising || "words";
+        document.querySelectorAll("#hbRisingModeTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        renderHotBoard();
+      };
+    });
+    document.querySelectorAll("#hbVideoChTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.hbVideoCh = btn.dataset.hbch || "all";
+        document.querySelectorAll("#hbVideoChTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        loadHotBoard(false);
+      };
+    });
+    $("hbRefreshBtn").onclick = () => loadHotBoard(true);
+    $("hbSearchInput").oninput = () => {
+      state.hbSearch = $("hbSearchInput").value;
+      renderHotBoard();
+    };
+
+    // Video Player Lossless FFmpeg Clip controls
+    $("clipUseCurrentBtn").onclick = () => {
+      const v = $("videoPlayerEl");
+      $("clipStartInput").value = String(Math.max(0, Math.floor(v.currentTime || 0)));
+    };
+    $("clipExportBtn").onclick = async () => {
+      if (!state.playingRecId) return;
+      const startSec = Math.max(0, Number($("clipStartInput").value || 0));
+      const durSec = Math.max(3, Math.min(600, Number($("clipDurInput").value || 45)));
+      const btn = $("clipExportBtn");
+      btn.disabled = true;
+      btn.textContent = "FFmpeg 无损切片中...";
+      try {
+        const resp = await fetch(`/api/recordings/${state.playingRecId}/clip`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start_sec: startSec, duration_sec: durSec }),
+        });
+        if (!resp.ok) {
+          const errJ = await resp.json().catch(() => ({}));
+          throw new Error(errJ.error || "FFmpeg 切片导出失败");
+        }
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `clip_${state.playingRecId}_${Math.floor(startSec)}s_${Math.floor(durSec)}s.mp4`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showToast("高光片段无损切片导出成功！", "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "无损导出切片 MP4";
+      }
+    };
 
     // Change password modal
     const closePwd = () => $("passwordModal").classList.add("hidden");

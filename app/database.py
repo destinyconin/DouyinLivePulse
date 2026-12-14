@@ -274,6 +274,57 @@ class Database:
                     UNIQUE(user_id, live_id, promotion_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_ecom_user_room_time ON ecom_products(user_id, live_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS room_lotteries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    lottery_id TEXT NOT NULL,
+                    award_name TEXT NOT NULL DEFAULT '',
+                    prize_count INTEGER NOT NULL DEFAULT 0,
+                    lucky_count INTEGER NOT NULL DEFAULT 0,
+                    candidates INTEGER NOT NULL DEFAULT 0,
+                    start_ts REAL NOT NULL DEFAULT 0,
+                    draw_ts REAL NOT NULL DEFAULT 0,
+                    viewers_start INTEGER NOT NULL DEFAULT 0,
+                    viewers_peak INTEGER NOT NULL DEFAULT 0,
+                    viewers_draw INTEGER NOT NULL DEFAULT 0,
+                    viewer_lift INTEGER NOT NULL DEFAULT 0,
+                    winners_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'drawn',
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    UNIQUE(user_id, live_id, lottery_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_lottery_user_room ON room_lotteries(user_id, live_id, start_ts DESC);
+
+                CREATE TABLE IF NOT EXISTS room_timeline_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    viewers INTEGER NOT NULL DEFAULT 0,
+                    rec_id INTEGER,
+                    rec_offset_sec INTEGER NOT NULL DEFAULT -1,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_tline_user_room_ts ON room_timeline_events(user_id, live_id, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_tline_rec ON room_timeline_events(user_id, rec_id, rec_offset_sec ASC);
+
+                CREATE TABLE IF NOT EXISTS short_video_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'creator',
+                    query_key TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_sv_user_time ON short_video_reports(user_id, created_at DESC);
                 """
             )
             # Mark any leftover 'recording' rows from an unclean previous crash as completed/failed cleanly
@@ -806,7 +857,246 @@ class Database:
             conn.execute("DELETE FROM monitor_sessions WHERE started_at < ?", (cutoff,))
             conn.execute("DELETE FROM pk_battles WHERE started_at < ?", (cutoff,))
             conn.execute("DELETE FROM ecom_products WHERE updated_at < ?", (cutoff,))
+            conn.execute("DELETE FROM room_lotteries WHERE updated_at < ?", (cutoff,))
+            conn.execute("DELETE FROM room_timeline_events WHERE ts < ?", (cutoff,))
             conn.commit()
+
+    # ---------- Room Lotteries, Operational Timeline & Recording Highlights ----------
+
+    def upsert_room_lottery(self, user_id: int, live_id: str, rec: dict[str, Any]) -> None:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        lot_id = str(rec.get("lottery_id") or "").strip()
+        if not lid or not lot_id:
+            return
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO room_lotteries (
+                    user_id, live_id, lottery_id, award_name, prize_count, lucky_count,
+                    candidates, start_ts, draw_ts, viewers_start, viewers_peak, viewers_draw,
+                    viewer_lift, winners_count, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, live_id, lottery_id) DO UPDATE SET
+                    award_name = CASE WHEN excluded.award_name != '' THEN excluded.award_name ELSE room_lotteries.award_name END,
+                    prize_count = MAX(room_lotteries.prize_count, excluded.prize_count),
+                    lucky_count = MAX(room_lotteries.lucky_count, excluded.lucky_count),
+                    candidates = MAX(room_lotteries.candidates, excluded.candidates),
+                    draw_ts = excluded.draw_ts,
+                    viewers_peak = MAX(room_lotteries.viewers_peak, excluded.viewers_peak),
+                    viewers_draw = excluded.viewers_draw,
+                    viewer_lift = excluded.viewer_lift,
+                    winners_count = MAX(room_lotteries.winners_count, excluded.winners_count),
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    uid, lid, lot_id,
+                    str(rec.get("award_name") or ""),
+                    int(rec.get("prize_count") or 0),
+                    int(rec.get("lucky_count") or 0),
+                    int(rec.get("candidates") or 0),
+                    float(rec.get("start_ts") or now),
+                    float(rec.get("draw_ts") or now),
+                    int(rec.get("viewers_start") or 0),
+                    int(rec.get("viewers_peak") or 0),
+                    int(rec.get("viewers_draw") or 0),
+                    int(rec.get("viewer_lift") or 0),
+                    int(rec.get("winners_count") or 0),
+                    str(rec.get("status") or "drawn"),
+                    now,
+                ),
+            )
+            conn.commit()
+
+    def get_room_lotteries(self, user_id: int, live_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM room_lotteries WHERE user_id=? AND live_id=? ORDER BY start_ts DESC LIMIT ?",
+                (uid, lid, max(1, min(100, int(limit or 30)))),
+            ).fetchall()
+        return [
+            {
+                "lottery_id": r["lottery_id"],
+                "award_name": r["award_name"],
+                "prize_count": int(r["prize_count"] or 0),
+                "lucky_count": int(r["lucky_count"] or 0),
+                "candidates": int(r["candidates"] or 0),
+                "start_ts": float(r["start_ts"] or 0.0),
+                "draw_ts": float(r["draw_ts"] or 0.0),
+                "start_str": datetime.fromtimestamp(float(r["start_ts"] or 0.0), BJ_TZ).strftime("%m-%d %H:%M") if r["start_ts"] else "",
+                "viewers_start": int(r["viewers_start"] or 0),
+                "viewers_peak": int(r["viewers_peak"] or 0),
+                "viewers_draw": int(r["viewers_draw"] or 0),
+                "viewer_lift": int(r["viewer_lift"] or 0),
+                "winners_count": int(r["winners_count"] or 0),
+                "status": r["status"],
+            }
+            for r in rows
+        ]
+
+    def insert_room_timeline_event(self, user_id: int, live_id: str, ev: dict[str, Any]) -> None:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        if not lid:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO room_timeline_events(user_id, live_id, ts, kind, label, detail, viewers, rec_id, rec_offset_sec)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid, lid,
+                    float(ev.get("ts") or time.time()),
+                    str(ev.get("kind") or "event"),
+                    str(ev.get("label") or "")[:80],
+                    str(ev.get("detail") or "")[:200],
+                    int(ev.get("viewers") or 0),
+                    int(ev["rec_id"]) if ev.get("rec_id") is not None else None,
+                    int(ev.get("rec_offset_sec") if ev.get("rec_offset_sec") is not None else -1),
+                ),
+            )
+            conn.commit()
+
+    def get_room_timeline_events(self, user_id: int, live_id: str, limit: int = 80) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM room_timeline_events WHERE user_id=? AND live_id=? ORDER BY ts DESC LIMIT ?",
+                (uid, lid, max(1, min(200, int(limit or 80)))),
+            ).fetchall()
+        out = [
+            {
+                "id": int(r["id"]),
+                "ts": float(r["ts"]),
+                "time_str": datetime.fromtimestamp(float(r["ts"]), BJ_TZ).strftime("%H:%M:%S"),
+                "kind": r["kind"],
+                "label": r["label"],
+                "detail": r["detail"],
+                "viewers": int(r["viewers"] or 0),
+                "rec_id": int(r["rec_id"]) if r["rec_id"] is not None else None,
+                "rec_offset_sec": int(r["rec_offset_sec"] if r["rec_offset_sec"] is not None else -1),
+            }
+            for r in reversed(rows)
+        ]
+        return out
+
+    def get_recording_highlights(self, user_id: int, rec_id: int) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        rid = int(rec_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM room_timeline_events
+                WHERE user_id=? AND rec_id=? AND rec_offset_sec >= 0
+                ORDER BY rec_offset_sec ASC
+                LIMIT 120
+                """,
+                (uid, rid),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "ts": float(r["ts"]),
+                "time_str": datetime.fromtimestamp(float(r["ts"]), BJ_TZ).strftime("%H:%M:%S"),
+                "kind": r["kind"],
+                "label": r["label"],
+                "detail": r["detail"],
+                "viewers": int(r["viewers"] or 0),
+                "offset_sec": int(r["rec_offset_sec"]),
+            }
+            for r in rows
+        ]
+
+    # ---------- Short-Video Analytics Reports ----------
+
+    def save_short_video_report(
+        self,
+        user_id: int,
+        mode: str,
+        query_key: str,
+        title: str,
+        report_data: dict[str, Any],
+    ) -> int:
+        uid = int(user_id)
+        now = time.time()
+        payload = json.dumps(report_data, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO short_video_reports(user_id, mode, query_key, title, summary_json, created_at)
+                VALUES(?, ?, ?, ?, ?, ?)
+                """,
+                (uid, str(mode or "creator"), str(query_key or "")[:120], str(title or "")[:160], payload, now),
+            )
+            rid = int(cur.lastrowid)
+            # Keep latest 50 reports per user
+            conn.execute(
+                """
+                DELETE FROM short_video_reports
+                WHERE user_id=? AND id NOT IN (
+                    SELECT id FROM short_video_reports WHERE user_id=? ORDER BY created_at DESC LIMIT 50
+                )
+                """,
+                (uid, uid),
+            )
+            conn.commit()
+            return rid
+
+    def list_short_video_reports(self, user_id: int, limit: int = 30) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, mode, query_key, title, created_at FROM short_video_reports WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                (uid, max(1, min(50, int(limit or 30)))),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "mode": r["mode"],
+                "query_key": r["query_key"],
+                "title": r["title"],
+                "created_at": datetime.fromtimestamp(float(r["created_at"]), BJ_TZ).strftime("%m-%d %H:%M"),
+            }
+            for r in rows
+        ]
+
+    def get_short_video_report(self, user_id: int, report_id: int) -> dict[str, Any] | None:
+        uid = int(user_id)
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM short_video_reports WHERE id=? AND user_id=? LIMIT 1",
+                (int(report_id), uid),
+            ).fetchone()
+        if not r:
+            return None
+        try:
+            data = json.loads(r["summary_json"] or "{}")
+        except Exception:
+            data = {}
+        return {
+            "id": int(r["id"]),
+            "mode": r["mode"],
+            "query_key": r["query_key"],
+            "title": r["title"],
+            "created_at": datetime.fromtimestamp(float(r["created_at"]), BJ_TZ).strftime("%Y-%m-%d %H:%M"),
+            "report": data,
+        }
+
+    def delete_short_video_report(self, user_id: int, report_id: int) -> bool:
+        uid = int(user_id)
+        with self._lock, self._connect() as conn:
+            n = conn.execute(
+                "DELETE FROM short_video_reports WHERE id=? AND user_id=?",
+                (int(report_id), uid),
+            ).rowcount
+            conn.commit()
+        return bool(n)
 
     # ---------- Live E-Commerce (小黄车) Persistence ----------
 
@@ -1389,6 +1679,14 @@ class Database:
                     "DELETE FROM ecom_products WHERE user_id=? AND live_id=? AND updated_at >= ?",
                     (uid, lid, since),
                 ).rowcount
+                conn.execute(
+                    "DELETE FROM room_lotteries WHERE user_id=? AND live_id=? AND start_ts >= ?",
+                    (uid, lid, since),
+                )
+                conn.execute(
+                    "DELETE FROM room_timeline_events WHERE user_id=? AND live_id=? AND ts >= ?",
+                    (uid, lid, since),
+                )
             else:
                 c1 = conn.execute(
                     "DELETE FROM monitor_snapshots WHERE user_id=? AND live_id=?",
@@ -1406,6 +1704,8 @@ class Database:
                     "DELETE FROM ecom_products WHERE user_id=? AND live_id=?",
                     (uid, lid),
                 ).rowcount
+                conn.execute("DELETE FROM room_lotteries WHERE user_id=? AND live_id=?", (uid, lid))
+                conn.execute("DELETE FROM room_timeline_events WHERE user_id=? AND live_id=?", (uid, lid))
             conn.commit()
         return {
             "snapshots": int(c1 or 0),

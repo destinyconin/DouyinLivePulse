@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Douyin Live Pulse — Multi-Tenant Cloud Live Monitor, PK & E-Commerce Analytics, FFmpeg Recorder."""
+"""Douyin Live Pulse — Multi-Tenant Cloud Live Monitor, PK & E-Commerce Analytics, Short-Video Portrait & Real-Time Hot Boards."""
 
 APP_NAME = "DouyinLivePulse"
 APP_TITLE = "抖韵直播看板 · Douyin Live Pulse"
-APP_VERSION = "3.0.1"
+APP_VERSION = "4.0.0"

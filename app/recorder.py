@@ -408,6 +408,7 @@ class FFmpegRecorder:
             dur = int(time.time() - self._started_at) if (active and self._started_at) else 0
             return {
                 "recording": active,
+                "rec_id": self._active_rec_id if active else None,
                 "duration_sec": dur,
                 "size_bytes": size,
                 "size_str": _format_bytes(size),
@@ -419,3 +420,11 @@ class FFmpegRecorder:
                 "segments_count": self._segments_count,
                 "last_error": self._last_error,
             }
+
+    def get_active_offset(self) -> tuple[int | None, int]:
+        with self._lock:
+            active = self._proc is not None and self._proc.poll() is None
+            if not active or not self._active_rec_id:
+                return None, -1
+            dur = max(0, int(time.time() - self._started_at)) if self._started_at else 0
+            return int(self._active_rec_id), dur

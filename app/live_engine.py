@@ -30,11 +30,13 @@ BJ_TZ = ZoneInfo("Asia/Shanghai")
 import websocket
 from loguru import logger
 
+from app.analytics_engine import LiveAnalyticsEngine, lookup_profile_cached
 from app.config import ConfigManager, normalize_room_task
 from app.ecom_tracker import EcomTracker
 from app.paths import ensure_vendor_on_path
 from app.pk_tracker import PKTracker
 from app.recorder import FFmpegRecorder, select_stream_url
+from app.short_video import fetch_user_profile_web
 from app.stats_aggregator import StatsAggregator, format_cn_number, parse_cn_score
 
 ensure_vendor_on_path()
@@ -91,6 +93,18 @@ METHOD_TO_CATEGORY: dict[str, str] = {
     "EcomBuyIntentionMessage": "ecom",
     "VideoLiveGoodsOrderMessage": "ecom",
     "AwemeShopExplainMessage": "ecom",
+    # Deep Live Analytics (P0+P1+P2): Rankings, WRDS Lucky Bags, Barrage NLP, Group Live, Anchor Intro
+    "RanklistHourEntranceMessage": "analytics",
+    "RoomDataSyncMessage": "analytics",
+    "RoomIntroMessage": "analytics",
+    "HotChatMessage": "analytics",
+    "ChatLikeMessage": "analytics",
+    "LotteryEventNewMessage": "analytics",
+    "LotteryEventMessage": "analytics",
+    "LotteryDrawResultEventMessage": "analytics",
+    "GroupLiveMemberChangeMessage": "analytics",
+    "GroupLiveIncomeChangeMessage": "analytics",
+    "RoomIndicatorMessage": "analytics",
 }
 
 WS_HOSTS: tuple[str, ...] = (
@@ -264,13 +278,29 @@ def _extract_user_info(u) -> dict[str, Any]:
     except Exception:
         pass
     uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "")
+    follow_status = -1
+    follower_count = 0
+    try:
+        fi = getattr(u, "follow_info", None)
+        if fi is not None:
+            fs = getattr(fi, "follow_status", None)
+            if fs is not None:
+                follow_status = int(fs)
+            follower_count = int(getattr(fi, "follower_count", 0) or 0)
+    except Exception:
+        pass
     return {
         "id": uid,
+        "sec_uid": str(getattr(u, "sec_uid", "") or ""),
+        "display_id": str(getattr(u, "display_id", "") or ""),
         "nickname": str(getattr(u, "nickname", "") or "匿名用户").replace(ZWSP, ""),
         "pay_level": pay_level,
         "fans_level": fans_level,
         "fans_club_name": fans_club_name,
         "gender": int(getattr(u, "gender", 0) or 0),
+        "follow_status": follow_status,
+        "follower_count": follower_count,
+        "city": str(getattr(u, "city", "") or ""),
     }
 
 
@@ -494,11 +524,30 @@ class RoomMonitorSession:
         self.stats = StatsAggregator()
         self._on_event = on_event
         self._on_status = on_status
+        self.analytics = LiveAnalyticsEngine(
+            live_id=self.live_id,
+            db=db,
+            user_id=user_id,
+            on_system_event=lambda cat, txt, meta: self._emit_event(cat, txt, meta=meta),
+            get_recording_offset=lambda: self.recorder.get_active_offset() if hasattr(self, "recorder") else (None, -1),
+        )
+
+        def _on_pk_ev(content: str, meta: dict[str, Any]) -> None:
+            self._emit_event("pk", content, meta=meta)
+            st_sub = str((meta or {}).get("sub_type") or "")
+            if st_sub in ("start", "finish") or "开始 PK" in content or "PK 结束" in content:
+                self.analytics.record_timeline_event(
+                    "pk_start" if ("开始" in content or st_sub == "start") else "pk_finish",
+                    f"⚔ {content[:26]}",
+                    content,
+                    viewers=self.stats.current_viewers,
+                )
+
         self.pk = PKTracker(
             live_id=self.live_id,
             db=db,
             user_id=user_id,
-            on_pk_event=lambda content, meta: self._emit_event("pk", content, meta=meta),
+            on_pk_event=_on_pk_ev,
             on_resolve_anchor=self._async_resolve_pk_anchor,
             on_pk_updated=lambda: self._set_status(self._status, self._status_message),
         )
@@ -507,6 +556,13 @@ class RoomMonitorSession:
             db=db,
             user_id=user_id,
             on_ecom_event=lambda content, meta: self._emit_event("ecom", content, meta=meta),
+            on_explain_switch=lambda info: self.analytics.record_timeline_event(
+                "explain_switch",
+                f"📦 讲解 #{info.get('index') or ''} {str(info.get('title') or '')[:18]}".strip(),
+                f"切换讲解商品：{info.get('title') or ''}（¥{float(info.get('price') or 0):.2f}）",
+                viewers=self.stats.current_viewers,
+            ),
+            get_current_viewers=lambda: self.stats.current_viewers,
         )
         self._last_ecom_sync_ts: float = 0.0
         # Heal any previously persisted PK records that still show placeholder 主播#xxxx
@@ -641,10 +697,13 @@ class RoomMonitorSession:
                 "stats": self.stats.compact_summary(),
                 "pk": self.pk.compact_summary(),
                 "ecom": self.ecom.compact_summary(),
+                "analytics": self.analytics.compact_summary(),
             }
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
+            stats_snap = self.stats.snapshot()
+            ecom_snap = self.ecom.snapshot()
             return {
                 "live_id": self.live_id,
                 "status": self._status,
@@ -660,9 +719,10 @@ class RoomMonitorSession:
                     set(list((self._stream_urls.get("flv") or {}).keys()) + list((self._stream_urls.get("hls") or {}).keys()))
                 ),
                 "recording": self.recorder.status(),
-                "stats": self.stats.snapshot(),
+                "stats": stats_snap,
                 "pk": self.pk.snapshot(),
-                "ecom": self.ecom.snapshot(),
+                "ecom": ecom_snap,
+                "analytics": self.analytics.snapshot(stats_snap=stats_snap, ecom_snap=ecom_snap),
             }
 
     def get_history(self, limit: int = 250) -> list[dict[str, Any]]:
@@ -1346,6 +1406,17 @@ class RoomMonitorSession:
                     self._last_history_flush_ts = now
                     self._flush_history_to_db(write_snapshot=True, ended=False)
 
+                # 5. Polite background audience portrait sampler (1 profile every 3s, capped at 80/session)
+                if not self._removed and not self._stop_event.is_set():
+                    next_su = self.analytics.pop_next_sample_sec_uid()
+                    if next_su:
+                        try:
+                            prof = lookup_profile_cached(next_su, lambda s: fetch_user_profile_web(auth, s, timeout=6))
+                            if prof and not self._removed:
+                                self.analytics.ingest_sampled_profile(prof)
+                        except Exception:
+                            pass
+
         threading.Thread(target=_aux_loop, name=f"AuxMonitor-{self.live_id}", daemon=True).start()
 
     def _connect_ws(self, auth: DouyinAuth, room_info: dict[str, Any]) -> None:
@@ -1527,7 +1598,7 @@ class RoomMonitorSession:
             category = METHOD_TO_CATEGORY.get(method)
             if not category:
                 continue
-            if deep_mute and category not in ("system", "pk", "ecom") and not switches.get(category, True):
+            if deep_mute and category not in ("system", "pk", "ecom", "analytics") and not switches.get(category, True):
                 continue
             try:
                 self._dispatch_protobuf(method, msg.payload, ws_conn)
@@ -1560,9 +1631,18 @@ class RoomMonitorSession:
         if method == "ChatMessage":
             u = _extract_user_info(m.user)
             self.stats.note_active_fan(u["id"], u["fans_level"], u["fans_club_name"])
+            app_id_s = str(getattr(getattr(m, "common", None), "app_id", "") or "")
+            msg_id_s = str(getattr(getattr(m, "common", None), "msg_id", "") or "")
+            self.analytics.ingest_audience_user(
+                user_id=u["id"], nickname=u["nickname"], gender=u["gender"],
+                pay_level=u["pay_level"], follow_status=u["follow_status"],
+                follower_count=u["follower_count"], app_id=app_id_s,
+                sec_uid=u["sec_uid"], city=u["city"], action_label="发言",
+            )
             content = str(m.content or "").strip()
             if content:
                 self.stats.record_chat()
+                self.analytics.ingest_chat_text(msg_id_s, u["id"], u["nickname"], content)
                 if self._allow_ui_display("chat"):
                     self._emit_event("chat", content, user=u, meta={"sub_type": "text"})
 
@@ -1634,6 +1714,20 @@ class RoomMonitorSession:
             end_tag = "（连击结束）" if (repeat_end and combo_count > 1) else ""
             diamond_str = f" · {calc['combo_diamonds']} 音浪" if calc["combo_diamonds"] > 0 else ""
             content = f"送出 {gift_name} {qty_label}{to_hint}{diamond_str}{end_tag}"
+            self.analytics.ingest_audience_user(
+                user_id=u["id"], nickname=u["nickname"], gender=u["gender"],
+                pay_level=u["pay_level"], follow_status=u["follow_status"],
+                follower_count=u["follower_count"],
+                app_id=str(getattr(getattr(m, "common", None), "app_id", "") or ""),
+                sec_uid=u["sec_uid"], city=u["city"], action_label="送礼",
+            )
+            if calc["combo_diamonds"] >= 1000 and (repeat_end or combo_count == 1):
+                self.analytics.record_timeline_event(
+                    "big_gift",
+                    f"💎 {u['nickname'][:10]} 送 {gift_name} ({calc['combo_diamonds']:,}浪)",
+                    content,
+                    viewers=self.stats.current_viewers,
+                )
             self._emit_event("gift", content, user=u, meta={"gift_name": gift_name, "combo_count": calc["combo_units"], "combo_diamonds": calc["combo_diamonds"]})
 
         elif method == "LightGiftMessage":
@@ -1702,6 +1796,13 @@ class RoomMonitorSession:
             u = _extract_user_info(m.user)
             self.stats.note_active_fan(u["id"], u["fans_level"], u["fans_club_name"])
             self.stats.record_member()
+            self.analytics.ingest_audience_user(
+                user_id=u["id"], nickname=u["nickname"], gender=u["gender"],
+                pay_level=u["pay_level"], follow_status=u["follow_status"],
+                follower_count=u["follower_count"],
+                app_id=str(getattr(getattr(m, "common", None), "app_id", "") or ""),
+                sec_uid=u["sec_uid"], city=u["city"], action_label="进房",
+            )
             # IMPORTANT: Do NOT overwrite current_viewers with sampled MemberMessage.member_count
             # (fixes massive viewer oscillation on 2M+ mega-rooms!)
             if self._allow_ui_display("member"):
@@ -1766,6 +1867,7 @@ class RoomMonitorSession:
             self.stats.record_social()
             action = int(getattr(m, "action", 0) or 0)
             follow_count = int(getattr(m, "follow_count", 0) or 0)
+            self.analytics.ingest_social(action, follow_count)
             text = _safe_render_text(m.common.display_text)
             if not text:
                 text = "关注了主播" if action == 1 else "分享了直播间"
@@ -1789,6 +1891,11 @@ class RoomMonitorSession:
                 current_str=current_str,
                 total=total_uv if total_uv > 0 else None,
                 total_str=total_str,
+            )
+            self.analytics.note_viewer_tick(
+                self.stats.current_viewers,
+                self.stats.total_viewers,
+                session_gmv=self.ecom.compact_summary().get("session_gmv", 0.0),
             )
             try:
                 ws_ranks = []
@@ -1881,6 +1988,145 @@ class RoomMonitorSession:
 
         elif METHOD_TO_CATEGORY.get(method) == "ecom":
             self._dispatch_ecom_protobuf(method, m)
+
+        elif METHOD_TO_CATEGORY.get(method) == "analytics":
+            self._dispatch_analytics_protobuf(method, m)
+
+    def _dispatch_analytics_protobuf(self, method: str, m) -> None:
+        if method == "RanklistHourEntranceMessage":
+            info = getattr(m, "info", None)
+            if info is None:
+                return
+            entries: list[dict[str, Any]] = []
+            for bucket_attr, bucket_name in (("global_infos", "global"), ("vertical_infos", "vertical")):
+                for grp in (getattr(info, bucket_attr, None) or []):
+                    for det in (getattr(grp, "details", None) or []):
+                        pages = [str(getattr(pg, "content", "") or "").strip() for pg in (getattr(det, "pages", None) or [])]
+                        entries.append({
+                            "bucket": bucket_name,
+                            "ranklist_type": getattr(det, "ranklist_type", ""),
+                            "title": str(getattr(det, "title", "") or ""),
+                            "pages": pages,
+                        })
+            if entries:
+                self.analytics.ingest_ranklist_entrance(entries, current_viewers=self.stats.current_viewers)
+
+        elif method == "RoomIntroMessage":
+            u = getattr(m, "user", None)
+            if u is not None:
+                fi = getattr(u, "follow_info", None)
+                fc = int(getattr(fi, "follower_count", 0) or 0) if fi is not None else 0
+                disp_id = str(getattr(u, "display_id", "") or "")
+                self.analytics.ingest_anchor_intro(fc, display_id=disp_id)
+
+        elif method == "HotChatMessage":
+            title = str(getattr(m, "title", "") or "大家说")
+            content = str(getattr(m, "content", "") or "").strip()
+            nums = list(getattr(m, "num", None) or [])
+            top_n = 1
+            for n in nums:
+                try:
+                    top_n = max(top_n, int(n))
+                except Exception:
+                    pass
+            if content:
+                self.analytics.ingest_hot_chat(title, content, top_n)
+
+        elif method == "ChatLikeMessage":
+            tmd = getattr(m, "total_msg_data", None)
+            if tmd:
+                like_map: dict[str, int] = {}
+                for mid, info_obj in tmd.items():
+                    try:
+                        like_map[str(mid)] = int(getattr(info_obj, "count", 0) or 0)
+                    except Exception:
+                        pass
+                if like_map:
+                    self.analytics.ingest_chat_likes(like_map)
+
+        elif method in ("LotteryEventNewMessage", "LotteryEventMessage"):
+            lid = str(getattr(m, "lottery_id", "") or "")
+            if lid and lid != "0":
+                self.analytics.ingest_lottery_sync(
+                    lottery_id=lid,
+                    prize_count=int(getattr(m, "prize_count", 0) or 0),
+                    lucky_count=int(getattr(m, "lucky_count", 0) or 0),
+                    start_time=int(getattr(m, "lottery_start_time", 0) or 0),
+                    draw_time=int(getattr(m, "lottery_draw_time", 0) or 0),
+                    award_name=str(getattr(m, "award_name", "") or ""),
+                    current_viewers=self.stats.current_viewers,
+                )
+
+        elif method == "LotteryDrawResultEventMessage":
+            lid = str(getattr(m, "lottery_id", "") or "")
+            uids = [str(x) for x in (getattr(m, "user_ids", None) or [])]
+            if lid and lid != "0":
+                self.analytics.ingest_lottery_draw(lid, uids, current_viewers=self.stats.current_viewers)
+
+        elif method == "RoomDataSyncMessage":
+            sk = str(getattr(m, "syncKey", "") or getattr(m, "sync_key", "") or "")
+            raw_b = bytes(getattr(m, "payload", b"") or b"")
+            if not sk or not raw_b:
+                return
+            if sk == "LotteryInfoSyncData":
+                cls = getattr(im, "LotteryInfoSyncData", None)
+                if cls:
+                    obj = cls.FromString(raw_b)
+                    self.analytics.ingest_lottery_sync(
+                        lottery_id=str(getattr(obj, "lottery_id", "") or ""),
+                        prize_count=int(getattr(obj, "prize_count", 0) or 0),
+                        lucky_count=int(getattr(obj, "lucky_count", 0) or 0),
+                        candidates=int(getattr(obj, "candidate_total_count", 0) or 0),
+                        start_time=int(getattr(obj, "start_time", 0) or 0),
+                        draw_time=int(getattr(obj, "draw_time", 0) or 0),
+                        current_viewers=self.stats.current_viewers,
+                    )
+            elif sk == "HighlightContainerSyncData":
+                cls = getattr(im, "HighlightContainerSyncData", None)
+                if cls:
+                    obj = cls.FromString(raw_b)
+                    for hi in (getattr(obj, "highlight_items", None) or []):
+                        cd = getattr(hi, "comment_data", None)
+                        if cd is not None:
+                            c_txt = str(getattr(cd, "content", "") or "").strip()
+                            c_nick = str(getattr(cd, "nick_name", "") or "").strip()
+                            if c_txt:
+                                self.analytics.ingest_featured_comment(c_nick, c_txt, scene="官方精选")
+            elif sk == "PreviewFeaturedChatSyncData":
+                cls = getattr(im, "PreviewFeaturedChatSyncData", None)
+                if cls:
+                    obj = cls.FromString(raw_b)
+                    for fc in (getattr(obj, "featured_chat_list", None) or []):
+                        c_txt = str(getattr(fc, "content", "") or "").strip()
+                        u_obj = getattr(fc, "user", None)
+                        c_nick = str(getattr(u_obj, "nickname", "") or "") if u_obj else ""
+                        if c_txt:
+                            self.analytics.ingest_featured_comment(c_nick, c_txt, scene="高光评论")
+            elif sk == "DoubleLikeSyncData":
+                cls = getattr(im, "DoubleLikeSyncData", None)
+                if cls:
+                    obj = cls.FromString(raw_b)
+                    dt_txt = _safe_render_text(getattr(obj, "self_display_text", None))
+                    m_num = re.search(r"(\d+)", dt_txt.replace(",", ""))
+                    if m_num:
+                        self.analytics.ingest_double_like(int(m_num.group(1)))
+
+        elif method == "GroupLiveMemberChangeMessage":
+            members_out = []
+            for mb in (getattr(m, "members", None) or []):
+                u = getattr(mb, "user", None)
+                uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "") if u else ""
+                nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "") if u else ""
+                av = ""
+                try:
+                    av = str((getattr(getattr(u, "avatar_thumb", None), "url_list", None) or [""])[0])
+                except Exception:
+                    pass
+                sc = int(getattr(mb, "score", 0) or 0)
+                if uid or nick:
+                    members_out.append({"user_id": uid, "nickname": nick, "avatar": av, "score": sc})
+            if members_out:
+                self.analytics.ingest_group_live_members(members_out)
 
     def _dispatch_ecom_protobuf(self, method: str, m) -> None:
         if method == "LiveShoppingMessage":
@@ -1994,9 +2240,12 @@ class RoomMonitorSession:
 
         elif method == "LiveEcomGeneralMessage":
             ct = str(getattr(m, "content_type", "") or "")
-            if ct == "LivePopMessage" and self.ecom.has_cart and (time.time() - self._last_ecom_sync_ts) >= 8.0:
+            if ct == "LivePopMessage" and self.ecom.has_cart and (time.time() - self._last_ecom_sync_ts) >= 2.0:
                 self._last_ecom_sync_ts = time.time()
                 threading.Thread(target=self.refresh_ecom_cart, args=(False,), daemon=True).start()
+            elif ct == "ProductListRefreshMessage" and self.ecom.has_cart and (time.time() - self._last_ecom_sync_ts) >= 4.0:
+                self._last_ecom_sync_ts = time.time()
+                threading.Thread(target=self.refresh_ecom_cart, args=(True,), daemon=True).start()
 
     def _extract_battle_participants(self, msg_obj) -> list[dict[str, Any]]:
         participants: list[dict[str, Any]] = []
@@ -2519,6 +2768,7 @@ class MultiRoomManager:
                     sess._db_session_id = None
                 sess.pk._db = None
                 sess.ecom._db = None
+                sess.analytics._db = None
             sess.stop(
                 reason="已移除直播间监控",
                 disarm_schedule=True,

@@ -76,11 +76,15 @@ class EcomTracker:
         db: Any = None,
         user_id: int | None = None,
         on_ecom_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_explain_switch: Callable[[dict[str, Any]], None] | None = None,
+        get_current_viewers: Callable[[], int] | None = None,
     ) -> None:
         self.live_id = str(live_id).strip()
         self._db = db
         self._user_id = user_id
         self._on_ecom_event = on_ecom_event
+        self._on_explain_switch = on_explain_switch
+        self._get_current_viewers = get_current_viewers
         self._lock = threading.RLock()
 
         self.has_cart: bool = False
@@ -90,6 +94,10 @@ class EcomTracker:
         self.order_event_count: int = 0
         self.buy_intention_total: int = 0
         self.shelf_top_metrics: list[dict[str, str]] = []
+        self.categories: list[dict[str, Any]] = []
+        self.author_reputation: dict[str, Any] = {}
+        self.explain_segments: list[dict[str, Any]] = []
+        self._active_segment: dict[str, Any] | None = None
         self.last_sync_at: str = ""
         self._last_db_sync_ts: float = 0.0
         self._dirty_pids: set[str] = set()
@@ -185,6 +193,10 @@ class EcomTracker:
             "buy_intention": 0,
             "explain_count": 0,
             "detail_url": "",
+            "benefit_tags": [],
+            "campaign_label": "",
+            "sell_points": [],
+            "add_cart_count": 0,
             "first_seen_ts": now,
             "updated_ts": now,
         }
@@ -260,6 +272,22 @@ class EcomTracker:
                 self.has_cart = True
             if total > 0:
                 self.cart_total = total
+            # Extract live cart categories (page_category.categories) & author reputation
+            pcat = payload.get("page_category") if isinstance(payload.get("page_category"), dict) else {}
+            raw_cats = pcat.get("categories") or []
+            if raw_cats:
+                self.categories = [
+                    {"id": str(c.get("id") or ""), "name": str(c.get("name") or "").strip()}
+                    for c in raw_cats
+                    if isinstance(c, dict) and str(c.get("name") or "").strip() and str(c.get("name") or "").strip() != "全部"
+                ][:20]
+            phdr = payload.get("page_header") if isinstance(payload.get("page_header"), dict) else {}
+            if isinstance(phdr.get("author_reputation"), dict) and phdr["author_reputation"]:
+                self.author_reputation = {
+                    "level": int(phdr["author_reputation"].get("level") or 0),
+                    "score": float(phdr["author_reputation"].get("score") or 0.0),
+                    "text": str(phdr["author_reputation"].get("text") or "带货口碑"),
+                }
             self.last_sync_at = datetime.now(BJ_TZ).strftime("%H:%M:%S")
             for raw in promos:
                 if not isinstance(raw, dict):
@@ -299,6 +327,45 @@ class EcomTracker:
                 du = str(raw.get("detail_url") or raw.get("directly_jump_url") or "").strip()
                 if du:
                     p["detail_url"] = du
+                # Extract coupons / benefit labels / flash-sale campaign / sell points & real add-to-cart count
+                btags: list[str] = []
+                for bl in (raw.get("benefit_labels") or []):
+                    if isinstance(bl, dict):
+                        lt = str(bl.get("left_text") or "").strip()
+                        rt = str(bl.get("right_text") or "").strip()
+                        txt = f"{lt} {rt}".strip()
+                        if txt and txt not in btags:
+                            btags.append(txt[:24])
+                for dl in (raw.get("discount_label") or []):
+                    if isinstance(dl, dict):
+                        th = str(dl.get("tag_header") or "").strip()
+                        tg = str(dl.get("tag") or "").strip()
+                        txt = f"{th} {tg}".strip()
+                        if txt and txt not in btags:
+                            btags.append(txt[:24])
+                if btags:
+                    p["benefit_tags"] = btags[:4]
+                ci = raw.get("campaign_info") if isinstance(raw.get("campaign_info"), dict) else {}
+                clbl = str(ci.get("label") or "").strip()
+                if clbl:
+                    p["campaign_label"] = clbl[:16]
+                sp_obj = raw.get("sell_point_data") if isinstance(raw.get("sell_point_data"), dict) else {}
+                sp_list: list[str] = []
+                for spd in (sp_obj.get("data") or []):
+                    if not isinstance(spd, dict):
+                        continue
+                    sc = str(spd.get("content") or "").strip()
+                    if not sc:
+                        continue
+                    if sc not in sp_list:
+                        sp_list.append(sc[:28])
+                    m_cart = re.search(r"加购\s*(\d+(?:\.\d+)?\s*[万wW]?)\s*件", sc)
+                    if m_cart:
+                        ac = _parse_int_num(m_cart.group(1))
+                        if ac > int(p.get("add_cart_count") or 0):
+                            p["add_cart_count"] = ac
+                if sp_list:
+                    p["sell_points"] = sp_list[:4]
                 # Hot atmosphere sales if present
                 ha = raw.get("hot_atmosphere") if isinstance(raw.get("hot_atmosphere"), dict) else {}
                 s_num = _parse_int_num(ha.get("sale_num") or ha.get("num"))
@@ -368,6 +435,7 @@ class EcomTracker:
             self._mark_explaining_locked(pid, announce=True)
             p["updated_ts"] = now
             self._recompute_product(p)
+            self._update_active_segment_locked(p)
             self._dirty_pids.add(pid)
             emit_title = p["title"] or f"商品#{pid[-4:]}"
             emit_sales = p["sales_total"]
@@ -382,15 +450,79 @@ class EcomTracker:
         self._persist_dirty(force=False)
         return True
 
+    def _update_active_segment_locked(self, p: dict[str, Any]) -> None:
+        seg = self._active_segment
+        if not seg or seg.get("promotion_id") != p.get("promotion_id"):
+            return
+        now = time.time()
+        cv = int(self._get_current_viewers()) if self._get_current_viewers else 0
+        seg["end_ts"] = now
+        seg["duration_sec"] = max(1, int(now - seg["start_ts"]))
+        if p.get("title"):
+            seg["title"] = p["title"]
+        if float(p.get("price") or 0.0) > 0:
+            seg["price"] = float(p["price"])
+        if int(p.get("index") or 0) > 0:
+            seg["index"] = int(p["index"])
+        cur_sales = int(p.get("sales_total") or 0)
+        cur_ws = int(p.get("ws_order_units") or 0)
+        if seg["sales_start"] < 0 and cur_sales > 0:
+            seg["sales_start"] = cur_sales
+        s_diff = max(0, cur_sales - seg["sales_start"]) if seg["sales_start"] >= 0 and cur_sales > 0 else 0
+        ws_diff = max(0, cur_ws - seg["ws_start"])
+        seg["sales_delta"] = max(s_diff, ws_diff)
+        seg["gmv_delta"] = round(seg["sales_delta"] * float(seg["price"] or 0.0), 2)
+        seg["gmv_per_min"] = round(seg["gmv_delta"] / max(1.0 / 6.0, seg["duration_sec"] / 60.0), 2) if seg["gmv_delta"] > 0 else 0.0
+        if cv > 0:
+            seg["viewer_samples"] = int(seg.get("viewer_samples") or 0) + 1
+            seg["viewer_sum"] = int(seg.get("viewer_sum") or 0) + cv
+            seg["viewers_avg"] = int(round(seg["viewer_sum"] / seg["viewer_samples"]))
+            seg["viewers_peak"] = max(int(seg.get("viewers_peak") or 0), cv)
+
     def _mark_explaining_locked(self, pid: str, announce: bool = True) -> bool:
         changed = self.explaining_promotion_id != pid
+        now = time.time()
         if changed:
+            # Close previous explaining segment
+            if self._active_segment:
+                prev_p = self._products.get(self._active_segment["promotion_id"])
+                if prev_p:
+                    self._update_active_segment_locked(prev_p)
+                self._active_segment["is_active"] = False
+                self._active_segment["end_str"] = datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S")
+                self._active_segment = None
             if self.explaining_promotion_id and self.explaining_promotion_id in self._products:
                 self._products[self.explaining_promotion_id]["is_explaining"] = False
             self.explaining_promotion_id = pid
             p = self._get_or_create_product(pid)
             p["is_explaining"] = True
             p["explain_count"] = int(p.get("explain_count") or 0) + 1
+            cv = int(self._get_current_viewers()) if self._get_current_viewers else 0
+            seg = {
+                "promotion_id": pid,
+                "index": int(p.get("index") or 0),
+                "title": p.get("title") or f"商品#{pid[-4:]}",
+                "price": float(p.get("price") or 0.0),
+                "start_ts": now,
+                "end_ts": now,
+                "start_str": datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S"),
+                "end_str": "讲解中",
+                "duration_sec": 1,
+                "sales_start": int(p.get("sales_total") or 0) if int(p.get("sales_total") or 0) > 0 else -1,
+                "ws_start": int(p.get("ws_order_units") or 0),
+                "sales_delta": 0,
+                "gmv_delta": 0.0,
+                "gmv_per_min": 0.0,
+                "viewers_avg": cv,
+                "viewers_peak": cv,
+                "viewer_samples": 1 if cv > 0 else 0,
+                "viewer_sum": cv,
+                "is_active": True,
+            }
+            self._active_segment = seg
+            self.explain_segments.insert(0, seg)
+            if len(self.explain_segments) > 40:
+                self.explain_segments = self.explain_segments[:40]
             if announce and p.get("title"):
                 idx_s = f"#{p['index']} " if p.get("index") else ""
                 p_str = f" · ¥{p['price']:.2f}" if p.get("price", 0) > 0 else ""
@@ -398,9 +530,20 @@ class EcomTracker:
                     f"🛒 主播切换讲解：{idx_s}{p['title'][:36]}{p_str}",
                     meta={"promotion_id": pid, "sub_type": "explain"},
                 )
+            if self._on_explain_switch and p.get("title"):
+                try:
+                    self._on_explain_switch({
+                        "promotion_id": pid,
+                        "index": int(p.get("index") or 0),
+                        "title": p.get("title"),
+                        "price": float(p.get("price") or 0.0),
+                    })
+                except Exception:
+                    pass
         else:
             if pid in self._products:
                 self._products[pid]["is_explaining"] = True
+                self._update_active_segment_locked(self._products[pid])
         return changed
 
     def ingest_ws_shopping(
@@ -605,6 +748,10 @@ class EcomTracker:
                     "buy_intention": int(p.get("buy_intention") or 0),
                     "explain_count": int(p.get("explain_count") or 0),
                     "detail_url": p.get("detail_url", ""),
+                    "benefit_tags": list(p.get("benefit_tags") or []),
+                    "campaign_label": str(p.get("campaign_label") or ""),
+                    "sell_points": list(p.get("sell_points") or []),
+                    "add_cart_count": int(p.get("add_cart_count") or 0),
                     "updated_at": datetime.fromtimestamp(float(p.get("updated_ts") or time.time()), BJ_TZ).strftime("%H:%M:%S"),
                 }
                 items.append(row)
@@ -618,6 +765,14 @@ class EcomTracker:
                 -x["sales_total"],
                 x["index"] if x["index"] > 0 else 99999,
             ))
+
+            # Refresh duration of active explaining segment for live snapshot
+            if self._active_segment and self._active_segment["promotion_id"] in self._products:
+                self._update_active_segment_locked(self._products[self._active_segment["promotion_id"]])
+            segments_out = [
+                {k: v for k, v in seg.items() if k not in ("viewer_samples", "viewer_sum", "sales_start", "ws_start")}
+                for seg in self.explain_segments[:25]
+            ]
 
             return {
                 "has_cart": self.has_cart,
@@ -633,6 +788,9 @@ class EcomTracker:
                 "order_event_count": self.order_event_count,
                 "buy_intention_total": self.buy_intention_total,
                 "shelf_top_metrics": list(self.shelf_top_metrics),
+                "categories": list(self.categories),
+                "author_reputation": dict(self.author_reputation),
+                "explain_segments": segments_out,
                 "last_sync_at": self.last_sync_at,
                 "products": items[:100],
             }

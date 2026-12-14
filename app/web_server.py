@@ -20,7 +20,9 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -36,13 +38,22 @@ from loguru import logger
 from app import APP_TITLE, APP_VERSION
 from app.database import TIER_CONFIG, Database
 from app.live_engine import (
+    DIRECT_PROXIES,
+    DouyinAuth,
     MultiRoomManager,
     auto_fetch_guest_cookie,
     lookup_douyin_user_profile,
     normalize_cookie_input,
     validate_cookie_string,
 )
-from app.paths import get_resource_path
+from app.paths import detect_ffmpeg_binary, get_resource_path
+from app.short_video import (
+    analyze_creator_and_videos,
+    analyze_short_video_deep,
+    fetch_hot_search_board,
+    fetch_hot_video_board,
+    fetch_rising_combined_board,
+)
 from app.recorder import check_ffmpeg_status
 from app.tenant_config import UserConfigManager
 
@@ -263,6 +274,8 @@ class LocalAppServer:
         app.router.add_get("/api/rooms/{live_id}/ecom", self._handle_room_ecom)
         app.router.add_post("/api/rooms/{live_id}/ecom_clear", self._handle_room_ecom_clear)
         app.router.add_get("/api/rooms/{live_id}/export_ecom.csv", self._handle_export_ecom_csv)
+        app.router.add_get("/api/rooms/{live_id}/analytics", self._handle_room_analytics)
+        app.router.add_get("/api/rooms/{live_id}/export_analytics.csv", self._handle_export_analytics_csv)
         app.router.add_get("/api/rooms/{live_id}/export.csv", self._handle_export_csv)
         app.router.add_get("/api/rooms/{live_id}/export_ranklist.csv", self._handle_export_ranklist_csv)
 
@@ -279,7 +292,19 @@ class LocalAppServer:
         app.router.add_get("/api/recordings", self._handle_list_recordings)
         app.router.add_get("/api/recordings/{rec_id}/download", self._handle_download_recording)
         app.router.add_get("/api/recordings/{rec_id}/stream", self._handle_stream_recording)
+        app.router.add_get("/api/recordings/{rec_id}/highlights", self._handle_recording_highlights)
+        app.router.add_post("/api/recordings/{rec_id}/clip", self._handle_recording_clip)
         app.router.add_delete("/api/recordings/{rec_id}", self._handle_delete_recording)
+
+        # Short-Video & Audience Portrait Analytics + Real-Time Douyin Hot Boards
+        app.router.add_post("/api/shortvideo/analyze_creator", self._handle_sv_analyze_creator)
+        app.router.add_post("/api/shortvideo/analyze_video", self._handle_sv_analyze_video)
+        app.router.add_get("/api/shortvideo/reports", self._handle_sv_list_reports)
+        app.router.add_get("/api/shortvideo/reports/{report_id}", self._handle_sv_get_report)
+        app.router.add_delete("/api/shortvideo/reports/{report_id}", self._handle_sv_delete_report)
+        app.router.add_get("/api/boards/hot_search", self._handle_board_hot_search)
+        app.router.add_get("/api/boards/hot_videos", self._handle_board_hot_videos)
+        app.router.add_get("/api/boards/rising", self._handle_board_rising)
 
         # 7-Day Monitoring History Analytics & Historical Room Management
         app.router.add_get("/api/history/rooms", self._handle_history_rooms)
@@ -681,7 +706,7 @@ class LocalAppServer:
         summary = await asyncio.to_thread(self.db.get_room_data_summary, user["id"], lid)
         sess = tenant.manager.get_room(lid)
         saved_ids = {r.get("live_id") for r in tenant.config.get_saved_rooms()}
-        rec_state = sess.recorder.get_state() if sess is not None else {}
+        rec_state = sess.recorder.status() if sess is not None else {}
         return web.json_response({
             "ok": True,
             "live_id": lid,
@@ -1180,6 +1205,279 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": str(exc)}, status=404)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    # ---------- Deep Live Analytics, Recording Highlights & Lossless FFmpeg Clip ----------
+
+    async def _handle_room_analytics(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        sess = tenant.manager.get_room(lid)
+        if sess is not None:
+            stats_s = sess.stats.snapshot()
+            ecom_s = sess.ecom.snapshot()
+            return web.json_response({
+                "ok": True,
+                "live_id": lid,
+                "analytics": sess.analytics.snapshot(stats_snap=stats_s, ecom_snap=ecom_s),
+                "ecom": ecom_s,
+            })
+        lots = await asyncio.to_thread(self.db.get_room_lotteries, user["id"], lid, 30)
+        evs = await asyncio.to_thread(self.db.get_room_timeline_events, user["id"], lid, 80)
+        return web.json_response({
+            "ok": True,
+            "live_id": lid,
+            "analytics": {
+                "rankings": [],
+                "best_rank": "",
+                "derived": {},
+                "lotteries": {"active": None, "history": lots, "total_count": len(lots)},
+                "portrait": {},
+                "barrage_nlp": {},
+                "timeline_events": evs,
+                "group_live": {"active": False, "members": []},
+            },
+        })
+
+    async def _handle_export_analytics_csv(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        sess = tenant.manager.get_room(lid)
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["类型", "时间", "标题/词条", "详情/指标", "数值/拉流/GMV"])
+        if sess is not None:
+            snap = sess.analytics.snapshot(sess.stats.snapshot(), sess.ecom.snapshot())
+            ecom_snap = sess.ecom.snapshot()
+            for seg in (ecom_snap.get("explain_segments") or []):
+                w.writerow([
+                    "讲解切片", seg.get("start_str", ""),
+                    f"#{seg.get('index', '')} {seg.get('title', '')}".strip(),
+                    f"时长 {seg.get('duration_sec', 0)}s · 均在线 {seg.get('viewers_avg', 0)}",
+                    f"销量 +{seg.get('sales_delta', 0)} · GMV ¥{seg.get('gmv_delta', 0):.2f} (¥{seg.get('gmv_per_min', 0):.1f}/分)",
+                ])
+            for lot in (snap.get("lotteries", {}).get("history") or []):
+                w.writerow([
+                    "福袋记录", lot.get("start_str", ""),
+                    lot.get("award_name", "福袋"),
+                    f"参与 {lot.get('candidates', 0)} 人 · 中奖 {lot.get('winners_count', 0)} 人",
+                    f"拉流 {lot.get('viewer_lift', 0):+d} 人 (起 {lot.get('viewers_start', 0)} -> 峰 {lot.get('viewers_peak', 0)})",
+                ])
+            for wd in (snap.get("barrage_nlp", {}).get("top_words") or []):
+                w.writerow(["弹幕热词", "", wd.get("word", ""), "频次", wd.get("count", 0)])
+            for ev in (snap.get("timeline_events") or []):
+                w.writerow(["节奏节点", ev.get("time_str", ""), ev.get("label", ""), ev.get("detail", ""), f"在线 {ev.get('viewers', 0)}"])
+        else:
+            for ev in await asyncio.to_thread(self.db.get_room_timeline_events, user["id"], lid, 100):
+                w.writerow(["节奏节点", ev.get("time_str", ""), ev.get("label", ""), ev.get("detail", ""), f"在线 {ev.get('viewers', 0)}"])
+        return web.Response(
+            body=("\ufeff" + buf.getvalue()).encode("utf-8"),
+            content_type="text/csv",
+            charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="douyin_analytics_{lid}.csv"'},
+        )
+
+    async def _handle_recording_highlights(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rec_id = int(request.match_info["rec_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
+        row = await asyncio.to_thread(self.db.get_user_recording_row, user["id"], rec_id)
+        if not row:
+            return web.json_response({"ok": False, "error": "未找到该录制记录"}, status=404)
+        highlights = await asyncio.to_thread(self.db.get_recording_highlights, user["id"], rec_id)
+        return web.json_response({"ok": True, "rec_id": rec_id, "highlights": highlights})
+
+    async def _handle_recording_clip(self, request: web.Request) -> web.StreamResponse:
+        user, _ = self._require_user(request)
+        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        start_sec = max(0.0, float(body.get("start_sec") or 0.0))
+        duration_sec = max(3.0, min(600.0, float(body.get("duration_sec") or 45.0)))
+        ff = detect_ffmpeg_binary("")
+        if not ff:
+            return web.json_response({"ok": False, "error": "服务器未安装 FFmpeg，无法切片"}, status=500)
+
+        fd, tmp_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
+        os.close(fd)
+
+        def _do_clip() -> bytes:
+            cmd = [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start_sec:.2f}",
+                "-i", str(target),
+                "-t", f"{duration_sec:.2f}",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-avoid_negative_ts", "make_zero",
+                tmp_path,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
+            if proc.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+                err = proc.stderr.decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(err or "FFmpeg 切片失败，请确认起止时间在视频总时长范围内")
+            with open(tmp_path, "rb") as f:
+                return f.read()
+
+        try:
+            clip_bytes = await asyncio.to_thread(_do_clip)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except Exception:
+                pass
+
+        from urllib.parse import quote
+        stem = target.stem[:40]
+        fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
+        disp = f"attachment; filename=\"clip.mp4\"; filename*=UTF-8''{quote(fname)}"
+        return web.Response(
+            body=clip_bytes,
+            content_type="video/mp4",
+            headers={"Content-Disposition": disp},
+        )
+
+    # ---------- Short-Video & Audience Portrait Analytics ----------
+
+    def _build_sv_auth(self, tenant: UserTenant) -> DouyinAuth:
+        auth = DouyinAuth()
+        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
+        auth._proxies = None if use_proxy else dict(DIRECT_PROXIES)
+        auth.perepare_auth(tenant.config.get_cookie())
+        return auth
+
+    async def _handle_sv_analyze_creator(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        query = str(body.get("query") or "").strip()
+        sec_uid = str(body.get("sec_uid") or "").strip()
+        if not query and not sec_uid:
+            return web.json_response({"ok": False, "error": "请输入达人昵称、抖音号或关键词"}, status=400)
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            report = await asyncio.to_thread(analyze_creator_and_videos, auth, query, sec_uid)
+            title = (report.get("creator") or {}).get("nickname") or query
+            rep_id = await asyncio.to_thread(
+                self.db.save_short_video_report,
+                user["id"],
+                "creator",
+                query or sec_uid,
+                f"达人/关键词：{title}",
+                report,
+            )
+            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+            return web.json_response({"ok": True, "report_id": rep_id, "report": report, "reports": reports_list})
+        except Exception as exc:
+            logger.warning(f"短视频达人分析异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_sv_analyze_video(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_input = str(body.get("input") or body.get("aweme_id") or "").strip()
+        video_meta = body.get("video_meta") if isinstance(body.get("video_meta"), dict) else None
+        sample_profiles = max(4, min(30, int(body.get("sample_profiles") or 24)))
+        if not raw_input:
+            return web.json_response({"ok": False, "error": "请粘贴抖音短视频链接、分享文案或视频 ID"}, status=400)
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            report = await asyncio.to_thread(
+                analyze_short_video_deep,
+                auth,
+                raw_input,
+                video_meta,
+                80,
+                sample_profiles,
+            )
+            v = report.get("video") or {}
+            title = str(v.get("desc") or f"视频 {report.get('aweme_id')}")[:50]
+            rep_id = await asyncio.to_thread(
+                self.db.save_short_video_report,
+                user["id"],
+                "video",
+                str(report.get("aweme_id") or raw_input),
+                f"视频深度拆解：{title}",
+                report,
+            )
+            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+            return web.json_response({"ok": True, "report_id": rep_id, "report": report, "reports": reports_list})
+        except Exception as exc:
+            logger.warning(f"短视频深度拆解异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_sv_list_reports(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+        return web.json_response({"ok": True, "reports": reports})
+
+    async def _handle_sv_get_report(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rid = int(request.match_info["report_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的报告 ID"}, status=400)
+        rec = await asyncio.to_thread(self.db.get_short_video_report, user["id"], rid)
+        if not rec:
+            return web.json_response({"ok": False, "error": "未找到该分析报告"}, status=404)
+        return web.json_response({"ok": True, **rec})
+
+    async def _handle_sv_delete_report(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rid = int(request.match_info["report_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的报告 ID"}, status=400)
+        ok = await asyncio.to_thread(self.db.delete_short_video_report, user["id"], rid)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+        return web.json_response({"ok": ok, "reports": reports})
+
+    async def _handle_board_hot_search(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        sub = str(request.query.get("sub") or "total").strip()
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_hot_search_board, auth, sub, force)
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取抖音实时热点榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_board_hot_videos(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        channel = str(request.query.get("channel") or "all").strip()
+        mode = str(request.query.get("mode") or "hot").strip()
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_hot_video_board, auth, channel, mode, force)
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取抖音实时视频热度榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_board_rising(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_rising_combined_board, auth, force)
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取抖音上升热度榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     # ---------- 7-Day Monitoring History Analytics ----------
 

@@ -96,6 +96,14 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
           <span>近一周数据</span>
         </button>
+        <button class="cl-nav-item" data-view="shortvideo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+          <span>短视频分析</span>
+        </button>
+        <button class="cl-nav-item" data-view="hotboards">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
+          <span>抖音实时榜单</span>
+        </button>
         <button class="cl-nav-item" data-view="recordings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
           <span>我的录制</span>
@@ -209,6 +217,8 @@
               <span class="mono-text" id="roomUptime">00:00:00</span>
               <span class="rec-live-pill hidden" id="recStatusPill">● REC 00:00:00 · 0 MB</span>
               <span class="pill-muted" id="throughputPill">0.0 msg/s</span>
+              <span class="badge badge-warm hidden" id="roomFollowerBadge"></span>
+              <span class="room-rank-badges" id="roomRankBadges"></span>
             </div>
             <h2 class="room-banner-anchor" id="roomAnchor">请先添加或选择一个直播间</h2>
             <p class="room-banner-sub" id="roomTitle">支持多房间后台 24 小时并发监控、定时启停、精准音浪与送礼人数统计及 FFmpeg 无损录制</p>
@@ -218,6 +228,7 @@
             <button class="btn btn-primary btn-sm" id="roomStartStopBtn" disabled>启动监控</button>
             <button class="btn btn-outline-danger btn-sm" id="roomRecordBtn" disabled>开始录制</button>
             <button class="btn btn-secondary btn-sm" id="roomEditTaskBtn" disabled>定时 / 规则</button>
+            <button class="btn btn-secondary btn-sm" id="roomSvJumpBtn" disabled title="一键分析该主播的短视频与受众画像">短视频分析</button>
             <button class="btn btn-outline-danger btn-sm" id="roomDeleteBtn" disabled title="删除该房间及全部监控数据">删除房间</button>
           </div>
         </section>
@@ -260,6 +271,16 @@
               <div class="kpi-value" id="kpiTotalLikes">0</div>
               <div class="kpi-foot"><span>权威新增</span><strong id="kpiSessionLikes">+0</strong></div>
             </div>
+          </div>
+
+          <!-- P0 Derived Business Metrics Strip (Douchacha-grade Live KPIs) -->
+          <div class="derived-kpi-strip" id="derivedKpiStrip">
+            <div class="dk-item" title="基于 Little 定律积分法估算的平均观看停留时长"><span>平均停留(估)</span><strong id="dkStay">-</strong></div>
+            <div class="dk-item" title="活跃互动人次（评论/点赞/关注/分享/送礼）÷ 场观"><span>互动率</span><strong id="dkInteract">0%</strong></div>
+            <div class="dk-item" title="基于 RoomIntro + SocialMessage 计算的本场精准净涨粉及转粉率"><span>精准涨粉 / 转粉率</span><strong id="dkFollow">+0 · 0%</strong></div>
+            <div class="dk-item" title="估算千次观看成交额 = 估算GMV ÷ 场观 × 1000"><span>GPM (千次成交)</span><strong class="text-accent" id="dkGpm">¥0.0</strong></div>
+            <div class="dk-item" title="单次观看 UV 价值 = 估算GMV ÷ 场观"><span>UV 价值</span><strong id="dkUv">¥0.00</strong></div>
+            <div class="dk-item" title="WRDS 实时监控的本场发放福袋次数与拉流状态"><span>福袋监控</span><strong id="dkLottery">0 场</strong></div>
           </div>
 
           <!-- Real-Time Dual-Track Trend Chart (Collapsible) -->
@@ -418,7 +439,10 @@
               <div class="pk-stat-box"><span>已捕捉累计销量 / GMV</span><strong id="ecomKpiObserved">0 件 · ¥0</strong></div>
             </div>
 
-            <!-- Collapsible Full Cart Products List -->
+            <!-- Ecom Cart Categories Strip -->
+            <div class="ecom-cats-row hidden" id="ecomCategoriesRow"></div>
+
+            <!-- Collapsible Full Cart Products List & Explain Timeline -->
             <div class="ecom-list-wrap hidden" id="ecomProductsWrap">
               <div class="drawer-toolbar" style="margin-top:10px">
                 <div class="gift-subtabs" id="ecomFilterTabs">
@@ -426,15 +450,16 @@
                   <button class="sub-pill" data-efilter="hot">有销量/热卖</button>
                   <button class="sub-pill" data-efilter="instock">在售</button>
                   <button class="sub-pill" data-efilter="soldout">已抢光</button>
+                  <button class="sub-pill" data-efilter="segments">讲解切片复盘</button>
                 </div>
                 <input id="ecomSearchInput" class="input-sm" type="text" placeholder="搜索商品名称 / 卖点..." style="width:190px !important" />
               </div>
-              <div class="table-scroll" style="max-height:300px">
+              <div class="table-scroll" id="ecomProductsTableWrap" style="max-height:300px">
                 <table class="cl-table ecom-table">
                   <thead>
                     <tr>
                       <th>序号</th>
-                      <th>商品名称</th>
+                      <th>商品名称 · 优惠 / 卖点 / 加购</th>
                       <th style="text-align:right">售价 / 原价</th>
                       <th>状态</th>
                       <th style="text-align:right">累计已售</th>
@@ -447,6 +472,143 @@
                     <tr><td colspan="8" class="empty-mini">等待同步小黄车商品橱窗...</td></tr>
                   </tbody>
                 </table>
+              </div>
+              <div class="table-scroll hidden" id="ecomSegmentsWrap" style="max-height:300px">
+                <table class="cl-table">
+                  <thead>
+                    <tr>
+                      <th>时段</th>
+                      <th>讲解商品</th>
+                      <th style="text-align:right">时长</th>
+                      <th style="text-align:right">均在线 / 峰值</th>
+                      <th style="text-align:right">讲解期销量</th>
+                      <th style="text-align:right">讲解期 GMV</th>
+                      <th style="text-align:right">每分钟产值</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ecomSegmentsBody">
+                    <tr><td colspan="7" class="empty-mini">暂无商品讲解切片记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- P0+P1+P2 Deep Live Intelligence Workbench (Collapsible Tabbed Card) -->
+          <div class="cl-card insight-card" id="deepInsightsCard">
+            <div class="section-head" style="margin-bottom:8px">
+              <div class="head-inline">
+                <h3>深度洞察 · 运营工作台</h3>
+                <span class="pill-muted" id="insightSamplePill">已观测 0 人</span>
+                <span class="badge badge-danger hidden" id="insightNegAlertPill">负评预警 0</span>
+                <span class="badge badge-warm hidden" id="insightGroupLivePill">🎭 团播实时榜</span>
+              </div>
+              <div class="head-actions">
+                <div class="gift-subtabs" id="insightTabs">
+                  <button class="sub-pill active" data-itab="portrait">👥 观众画像 &amp; 大V</button>
+                  <button class="sub-pill" data-itab="barrage">💬 弹幕热词 &amp; 语义</button>
+                  <button class="sub-pill" data-itab="lottery">🎁 福袋拉流</button>
+                  <button class="sub-pill" data-itab="timeline">⚡ 节奏节点 &amp; 团播</button>
+                </div>
+                <button class="btn btn-ghost btn-xs" id="exportAnalyticsBtn">导出复盘 CSV</button>
+                <button class="btn btn-ghost btn-xs" id="toggleInsightsBtn">展开 ▾</button>
+              </div>
+            </div>
+
+            <div class="insight-body hidden" id="deepInsightsBody">
+              <!-- Tab 1: Audience Portrait & KOL Radar -->
+              <div class="insight-pane" id="insPanePortrait">
+                <div class="portrait-grid">
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>性别比例</strong><span class="sub-text" id="ptGenderMeta">实时 WS</span></div>
+                    <div class="split-bar" id="ptGenderBar"><div class="sb-f" style="width:50%"></div><div class="sb-m" style="width:50%"></div></div>
+                    <div class="pbox-legend" id="ptGenderLegend"><span>女 0%</span><span>男 0%</span></div>
+
+                    <div class="pbox-head" style="margin-top:12px"><strong>老粉 vs 新客占比</strong><span class="sub-text" id="ptFanMeta">实时 WS</span></div>
+                    <div class="split-bar" id="ptFanBar"><div class="sb-old" style="width:50%"></div><div class="sb-new" style="width:50%"></div></div>
+                    <div class="pbox-legend" id="ptFanLegend"><span>老粉 0%</span><span>新客 0%</span></div>
+
+                    <div class="pbox-head" style="margin-top:12px"><strong>客户端来源 &amp; 系统信号</strong></div>
+                    <div class="hbar-list" id="ptAppsList"></div>
+                    <div class="sub-text" id="ptAppleNote" style="margin-top:6px;font-size:11.5px"></div>
+                  </div>
+
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>财富消费等级 (PayGrade)</strong><span class="sub-text">实时 WS</span></div>
+                    <div class="hbar-list" id="ptPayGradeList"></div>
+                    <div class="pbox-head" style="margin-top:12px"><strong>真实年龄分布</strong><span class="sub-text" id="ptAgeMeta">抽样 0 人</span></div>
+                    <div class="hbar-list" id="ptAgeList"></div>
+                  </div>
+
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>真实地域分布 Top 12</strong><span class="sub-text" id="ptRegionMeta">主页抽样</span></div>
+                    <div class="hbar-list" id="ptRegionList"></div>
+                    <div class="pbox-head" style="margin-top:12px"><strong>大V / 达人进房雷达 (≥1万粉)</strong></div>
+                    <div class="kol-list" id="ptKolList"><div class="empty-mini">等待万粉以上达人进入或互动...</div></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Barrage NLP & Hot Words -->
+              <div class="insight-pane hidden" id="insPaneBarrage">
+                <div class="barrage-nlp-grid">
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>高频弹幕热词 &amp; 官方聚合</strong><span class="badge badge-success" id="nlpBuyIntentPill">下单意愿 0</span></div>
+                    <div class="word-cloud" id="nlpWordCloud"><div class="empty-mini">等待弹幕数据...</div></div>
+                    <div class="pbox-head" style="margin-top:12px"><strong>官方精选好评 / 高赞热评</strong></div>
+                    <div class="mini-feed-list" id="nlpFeaturedList"><div class="empty-mini">暂无精选/高赞热评</div></div>
+                  </div>
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>购前提问聚类</strong><span class="sub-text" id="nlpPresaleTotal">共 0 条</span></div>
+                    <div class="hbar-list" id="nlpPresaleBars"></div>
+                    <div class="mini-feed-list" id="nlpPresaleSamples" style="margin-top:8px"></div>
+                    <div class="pbox-head" style="margin-top:12px"><strong class="text-danger">负评 / 直播事故预警</strong><span class="sub-text" id="nlpNegTotal">0 条</span></div>
+                    <div class="mini-feed-list" id="nlpNegList"><div class="empty-mini">当前舆情平稳，无异常告警</div></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: WRDS Lucky Bag Telemetry -->
+              <div class="insight-pane hidden" id="insPaneLottery">
+                <div class="lottery-active-box hidden" id="lotteryActiveBox"></div>
+                <div class="table-scroll" style="max-height:260px">
+                  <table class="cl-table">
+                    <thead>
+                      <tr>
+                        <th>发包时间</th>
+                        <th>福袋内容</th>
+                        <th style="text-align:right">参与人数</th>
+                        <th style="text-align:right">中奖名额</th>
+                        <th style="text-align:right">发包在线</th>
+                        <th style="text-align:right">期间峰值</th>
+                        <th style="text-align:right">拉流增幅</th>
+                        <th>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="lotteryHistoryBody">
+                      <tr><td colspan="8" class="empty-mini">暂未监测到本场福袋发放（WRDS 实时监听中）</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Tab 4: Operational Rhythm Timeline & Group Live Scoreboard -->
+              <div class="insight-pane hidden" id="insPaneTimeline">
+                <div class="barrage-nlp-grid">
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>运营节奏事件时间轴</strong><span class="sub-text">切品 / 福袋 / PK / 冲榜 / 飙升</span></div>
+                    <div class="mini-feed-list" id="insTimelineList" style="max-height:260px"><div class="empty-mini">等待关键运营事件触发...</div></div>
+                  </div>
+                  <div class="portrait-box">
+                    <div class="pbox-head"><strong>🎭 团播成员实时音浪榜</strong><span class="sub-text" id="groupLiveMeta">团播间自动激活</span></div>
+                    <div class="table-scroll" style="max-height:260px">
+                      <table class="cl-table">
+                        <thead><tr><th>名次</th><th>团员</th><th style="text-align:right">实时音浪</th></tr></thead>
+                        <tbody id="groupLiveBody"><tr><td colspan="3" class="empty-mini">当前房间非团播模式或暂未收到团员分值推送</td></tr></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -688,6 +850,276 @@
                 <tbody id="historyEcomBody"><tr><td colspan="8" class="empty-mini">该区间暂无小黄车卖货记录</td></tr></tbody>
               </table>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 3.5: Short-Video & Audience Portrait Analytics -->
+      <div class="view-pane hidden" id="viewShortVideo">
+        <div class="page-head">
+          <div>
+            <h2>短视频与受众画像分析</h2>
+            <p class="sub-text">支持达人/关键词作品拆解、单条短视频深度分析，获取真实评论 IP 地区分布、抽样年龄/性别/粉丝量级画像与评论热词。</p>
+          </div>
+          <div class="head-actions">
+            <div class="gift-subtabs" id="svModeTabs">
+              <button class="sub-pill active" data-svmode="creator">达人 / 关键词分析</button>
+              <button class="sub-pill" data-svmode="video">单条视频深度拆解</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Search & Quick-Pick Bar -->
+        <div class="cl-card sv-search-card">
+          <div class="sv-search-row">
+            <input id="svQueryInput" class="input-sm" type="text" placeholder="输入达人昵称、抖音号或关键词（如：东方甄选、与辉同行）..." style="flex:1;min-width:240px" />
+            <button class="btn btn-primary btn-sm" id="svAnalyzeBtn">开始分析</button>
+          </div>
+          <div class="sv-quick-row">
+            <span class="sub-text">快速分析正在监控的主播：</span>
+            <div class="sv-quick-chips" id="svQuickAnchors"></div>
+          </div>
+        </div>
+
+        <!-- Creator Analytics Result -->
+        <div class="hidden" id="svCreatorPane">
+          <div class="cl-card sv-creator-head" id="svCreatorCard"></div>
+          <div class="pk-stats-strip" id="svCreatorKpis" style="margin-top:12px"></div>
+          <div class="portrait-grid" style="margin-top:12px">
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>24h 发布时段与均赞</h3></div>
+              <div class="sv-hours-grid" id="svHoursBar"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>高频话题标签 Top 16</h3></div>
+              <div class="word-cloud" id="svHashtagCloud"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>视频时长分布</h3></div>
+              <div class="hbar-list" id="svDurBars"></div>
+            </div>
+          </div>
+          <div class="cl-card table-card" style="margin-top:12px">
+            <div class="section-head"><h3>近期 / 热门短视频列表（点击「深度拆解」获取该视频评论地域与人群画像）</h3></div>
+            <div class="table-scroll" style="max-height:420px">
+              <table class="cl-table">
+                <thead>
+                  <tr>
+                    <th>视频内容 / 话题</th>
+                    <th>发布时间</th>
+                    <th style="text-align:right">时长</th>
+                    <th style="text-align:right">点赞</th>
+                    <th style="text-align:right">评论</th>
+                    <th style="text-align:right">收藏</th>
+                    <th style="text-align:right">分享</th>
+                    <th style="text-align:right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="svWorksBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Single Video Deep-Dive & Portrait Result -->
+        <div class="hidden" id="svVideoPane">
+          <div class="cl-card" id="svVideoHeadCard"></div>
+          <div class="portrait-grid" style="margin-top:12px">
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>真实地区 / 省份分布</h3><span class="sub-text" id="svRegionSrc">-</span></div>
+              <div class="hbar-list" id="svRegionBars"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>受众性别 &amp; 真实年龄画像</h3><span class="sub-text" id="svSampleMeta">-</span></div>
+              <div class="split-bar" id="svGenderBar"><div class="sb-f" style="width:50%"></div><div class="sb-m" style="width:50%"></div></div>
+              <div class="pbox-legend" id="svGenderLegend"></div>
+              <div class="pbox-head" style="margin-top:12px"><strong>真实年龄段分布</strong><span class="sub-text" id="svAvgAge">-</span></div>
+              <div class="hbar-list" id="svAgeBars"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>受众粉丝量级 &amp; 终端信号</h3></div>
+              <div class="hbar-list" id="svTierBars"></div>
+              <div class="del-summary-box" id="svAppleBox" style="margin-top:10px;background:var(--surface-subtle);border-color:var(--border)"></div>
+            </div>
+          </div>
+          <div class="barrage-nlp-grid" style="margin-top:12px">
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>评论区热词 &amp; 情感倾向</h3><span class="badge badge-warm" id="svSentBadge">-</span></div>
+              <div class="word-cloud" id="svCmtWords"></div>
+              <div class="pbox-head" style="margin-top:12px"><strong>购前提问聚类</strong></div>
+              <div class="mini-feed-list" id="svPresaleList"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>高赞神评 Top 12</h3><span class="sub-text" id="svCmtCount">-</span></div>
+              <div class="mini-feed-list" id="svTopComments" style="max-height:300px"></div>
+            </div>
+          </div>
+          <div class="cl-card table-card" style="margin-top:12px" id="svRelatedCard">
+            <div class="section-head"><h3>相关同款 / 引流短视频</h3></div>
+            <div class="table-scroll" style="max-height:240px">
+              <table class="cl-table">
+                <thead><tr><th>视频</th><th>作者</th><th style="text-align:right">点赞</th><th style="text-align:right">评论</th><th style="text-align:right">操作</th></tr></thead>
+                <tbody id="svRelatedBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Saved Short-Video Reports History -->
+        <div class="cl-card table-card" style="margin-top:14px">
+          <div class="section-head">
+            <h3>历史短视频分析报告</h3>
+            <button class="btn btn-ghost btn-xs" id="svRefreshReportsBtn">刷新</button>
+          </div>
+          <div class="table-scroll" style="max-height:220px">
+            <table class="cl-table">
+              <thead><tr><th>类型</th><th>报告标题</th><th>时间</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody id="svReportsBody"><tr><td colspan="4" class="empty-mini">暂无历史分析报告</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 3.6: Douyin Real-Time Hot Boards (热点榜 / 上升热度榜 / 视频热度榜) -->
+      <div class="view-pane hidden" id="viewHotBoards">
+        <div class="page-head">
+          <div>
+            <h2>抖音实时热度排行榜</h2>
+            <p class="sub-text">实时同步抖音官方热点总榜、上升热度榜与全站视频热度榜，任意榜单支持一键跳转「短视频分析」或「单视频受众画像深度拆解」。</p>
+          </div>
+          <div class="head-actions">
+            <span class="pill-muted mono-text" id="hbUpdatedAt">等待加载</span>
+            <input id="hbSearchInput" class="input-sm" type="text" placeholder="筛选词条 / 视频 / 作者..." style="width:185px !important" />
+            <button class="btn btn-primary btn-sm" id="hbRefreshBtn">刷新榜单</button>
+          </div>
+        </div>
+
+        <!-- 3 Main Board Tabs -->
+        <div class="cl-card" style="padding:12px 14px;margin-bottom:12px">
+          <div class="hb-main-tabs" id="hbMainTabs">
+            <button class="tab-pill active" data-hbtab="hot_search">🔥 抖音实时热点榜</button>
+            <button class="tab-pill" data-hbtab="rising">📈 上升热度排行榜</button>
+            <button class="tab-pill" data-hbtab="hot_videos">🎬 实时视频热度榜</button>
+          </div>
+
+          <!-- Sub-filters for Hot Search -->
+          <div class="hb-sub-row" id="hbHotSearchSubs">
+            <div class="gift-subtabs" id="hbHotSubTabs">
+              <button class="sub-pill active" data-hbsub="total">实时总热榜</button>
+              <button class="sub-pill" data-hbsub="seeding">种草带货榜</button>
+              <button class="sub-pill" data-hbsub="ent">娱乐榜</button>
+              <button class="sub-pill" data-hbsub="social">社会榜</button>
+              <button class="sub-pill" data-hbsub="challenge">挑战榜</button>
+            </div>
+            <span class="sub-text mono-text" id="hbHotActiveTime"></span>
+          </div>
+
+          <!-- Sub-filters for Rising Board -->
+          <div class="hb-sub-row hidden" id="hbRisingSubs">
+            <div class="gift-subtabs" id="hbRisingModeTabs">
+              <button class="sub-pill active" data-hbrising="words">官方上升热点 Top 50</button>
+              <button class="sub-pill" data-hbrising="videos">实时飙升视频速度榜</button>
+            </div>
+            <span class="sub-text">结合官方上升榜与单位小时互动增速，第一时间发现爆发内容</span>
+          </div>
+
+          <!-- Sub-filters for Hot Video Board -->
+          <div class="hb-sub-row hidden" id="hbVideoSubs">
+            <div class="gift-subtabs" id="hbVideoChTabs">
+              <button class="sub-pill active" data-hbch="all">全站热门</button>
+              <button class="sub-pill" data-hbch="300201">精选剧情</button>
+              <button class="sub-pill" data-hbch="300202">影视搞笑</button>
+              <button class="sub-pill" data-hbch="300203">知识科普</button>
+              <button class="sub-pill" data-hbch="300204">美食探店</button>
+              <button class="sub-pill" data-hbch="300205">游戏电竞</button>
+              <button class="sub-pill" data-hbch="300206">动漫娱乐</button>
+              <button class="sub-pill" data-hbch="300209">音乐文旅</button>
+              <button class="sub-pill" data-hbch="300215">时尚热影</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 1: Hot Search Table -->
+        <div class="cl-card table-card" id="hbPaneHotSearch">
+          <div class="table-scroll" style="max-height:68vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:56px">排名</th>
+                  <th>热点词条</th>
+                  <th style="text-align:right">官方热度值</th>
+                  <th style="text-align:right">在看人数</th>
+                  <th style="text-align:right">相关视频</th>
+                  <th>上榜时间</th>
+                  <th style="text-align:right">快捷分析</th>
+                </tr>
+              </thead>
+              <tbody id="hbHotSearchBody">
+                <tr><td colspan="7" class="empty-mini">点击进入后自动拉取抖音实时热点榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 2: Rising Board (Official Trending Words OR Rising Velocity Videos) -->
+        <div class="cl-card table-card hidden" id="hbPaneRising">
+          <div class="table-scroll" id="hbRisingWordsWrap" style="max-height:68vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:56px">排名</th>
+                  <th>实时上升热点</th>
+                  <th style="text-align:right">相关视频</th>
+                  <th>上升时间</th>
+                  <th style="text-align:right">快捷分析</th>
+                </tr>
+              </thead>
+              <tbody id="hbRisingWordsBody">
+                <tr><td colspan="5" class="empty-mini">正在加载官方实时上升热点榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-scroll hidden" id="hbRisingVideosWrap" style="max-height:68vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:54px">排名</th>
+                  <th>飙升视频 / 作者</th>
+                  <th>发布时间</th>
+                  <th style="text-align:right">飙升指数</th>
+                  <th style="text-align:right">点赞</th>
+                  <th style="text-align:right">评论</th>
+                  <th style="text-align:right">收藏 / 分享</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="hbRisingVideosBody">
+                <tr><td colspan="8" class="empty-mini">正在计算全站实时飙升视频速度榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 3: Real-Time Hot Video Board -->
+        <div class="cl-card table-card hidden" id="hbPaneHotVideos">
+          <div class="table-scroll" style="max-height:68vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:54px">排名</th>
+                  <th>热门视频 / 作者 / 分区</th>
+                  <th>发布时间</th>
+                  <th style="text-align:right">综合热度</th>
+                  <th style="text-align:right">点赞</th>
+                  <th style="text-align:right">评论</th>
+                  <th style="text-align:right">收藏 / 分享</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="hbHotVideosBody">
+                <tr><td colspan="8" class="empty-mini">正在拉取抖音实时视频热度排行榜...</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -1024,7 +1456,22 @@
         <button class="icon-btn" id="closePlayerModalBtn">✕</button>
       </div>
       <div class="modal-body">
-        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:65vh;border-radius:10px;background:#000"></video>
+        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:58vh;border-radius:10px;background:#000"></video>
+        <!-- P2.2 Auto Recording Highlights Timeline & Lossless FFmpeg Clip Bar -->
+        <div class="player-highlights-wrap" id="playerHighlightsWrap">
+          <div class="pbox-head" style="margin-top:10px;margin-bottom:6px">
+            <strong>⚡ 自动高光节点（点击秒跳对应画面）</strong>
+            <span class="sub-text" id="playerHighlightsMeta">加载中...</span>
+          </div>
+          <div class="highlight-chips" id="playerHighlightChips"></div>
+          <div class="clip-toolbar">
+            <span class="sub-text">✂️ FFmpeg 无损切片：</span>
+            <label class="clip-field">起始(秒) <input id="clipStartInput" type="number" min="0" value="0" class="input-sm" style="width:78px !important" /></label>
+            <label class="clip-field">时长(秒) <input id="clipDurInput" type="number" min="5" max="600" value="45" class="input-sm" style="width:72px !important" /></label>
+            <button class="btn btn-secondary btn-xs" id="clipUseCurrentBtn">设为当前播放点</button>
+            <button class="btn btn-primary btn-xs" id="clipExportBtn">无损导出切片 MP4</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
