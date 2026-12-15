@@ -130,6 +130,9 @@ def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[st
         }
 
     norm = normalize_cookie_input(raw_input)
+    # Convenience: if user pastes a bare sessionid copied from F12 -> Application -> Cookies -> sessionid
+    if norm and "=" not in norm and " " not in norm and re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", norm):
+        norm = f"sessionid={norm}"
     cmap = parse_cookie_map(norm)
     keys = set(cmap.keys())
     session_id = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or cmap.get("sid_guard") or ""

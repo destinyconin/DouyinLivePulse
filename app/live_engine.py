@@ -372,8 +372,10 @@ def normalize_cookie_input(raw_input: str) -> str:
         # Match -b '...' / --cookie '...' / -H 'cookie: ...' (single or double quotes, with or without ^)
         cleaned = unfolded.replace('^"', '"').replace("^%", "%").replace("^&", "&")
         patterns = [
-            r"""(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]""",
-            r"""(?:^|\s)-H\s+['"]cookie\s*:\s*([^'"]+)['"]""",
+            r"""(?:^|\s)(?:-b|--cookie)\s+\$?'([^']+)'""",
+            r"""(?:^|\s)(?:-b|--cookie)\s+"([^"]+)\"""",
+            r"""(?:^|\s)-H\s+\$?'cookie\s*:\s*([^']+)'""",
+            r"""(?:^|\s)-H\s+"cookie\s*:\s*([^"]+)\"""",
         ]
         for pat in patterns:
             m = re.search(pat, cleaned, re.IGNORECASE)

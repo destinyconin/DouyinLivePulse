@@ -279,7 +279,6 @@ class QRLoginManager:
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
                         "--disable-gpu",
-                        "--disable-blink-features=AutomationControlled",
                     ],
                 )
                 context = await browser.new_context(
@@ -301,6 +300,7 @@ class QRLoginManager:
                     "raw_b64": "",
                     "redirect_url": "",
                     "last_token": "",
+                    "verify_reason": "",
                 }
 
                 async def _capture_tiktok_canvas() -> str:
@@ -389,15 +389,32 @@ class QRLoginManager:
                                 seen_qr_hosts.add(host)
                             raw_st = d.get("status")
                             err_code = int(d.get("error_code") or 0)
+                            desc_txt = str(d.get("description") or "").strip()
                             if str(raw_st or "").strip().lower() not in ("new", "1", "") or err_code != 0 or d.get("redirect_url") or d.get("client_secret"):
                                 logger.info(
                                     f"QR [{plat}] check_qrconnect host={host} http={resp.status} "
-                                    f"status={raw_st!r} err={err_code} has_redir={bool(d.get('redirect_url'))} "
-                                    f"has_secret={bool(d.get('client_secret'))} keys={sorted(d.keys())}"
+                                    f"status={raw_st!r} err={err_code} desc={desc_txt[:80]!r} "
+                                    f"has_redir={bool(d.get('redirect_url'))} has_secret={bool(d.get('client_secret'))} keys={sorted(d.keys())}"
                                 )
-                            if err_code in (1105, 1106, 1109) or str(d.get("captcha") or "").strip():
+                            # TikTok account SDK official error codes:
+                            # 2135 = IDV_REQUIRED (2FA / cross-region new-device identity verification)
+                            # 2022 = CAPTCHA_REQUIRED, 2032 = VERIFY_REQUIRED
+                            if err_code in (1105, 1106, 1109, 2022, 2032, 2135, 10002) or str(d.get("captcha") or "").strip():
                                 if not confirmed_by_api.is_set():
-                                    logger.warning(f"QR [{plat}] captcha err_code={err_code} host={host}")
+                                    if plat == "tiktok" and err_code == 2135:
+                                        region_hint = f"（账号所在区 {host}）" if host else ""
+                                        qr_meta["verify_reason"] = (
+                                            f"TikTok 触发了二次身份验证 (IDV / 错误码 2135){region_hint}："
+                                            "因为本云服务器为美国机房 IP 且为无痕新设备，您在 App 点击确定后 TikTok 要求在浏览器内额外完成安全/2FA 验证。"
+                                            "请直接点击下方「打开 TikTok 网页版」在您本人常用浏览器完成登录，再复制 cURL 或 sessionid 粘贴导入（最稳定且不触发异地风控）。"
+                                        )
+                                    else:
+                                        extra_desc = f"：{desc_txt}" if desc_txt else ""
+                                        qr_meta["verify_reason"] = (
+                                            f"{'抖音' if plat == 'douyin' else 'TikTok'} 触发了安全验证（错误码 {err_code}{extra_desc}），"
+                                            "系统不会自动绕过验证；请改用下方「打开网页版 → 复制 cURL / sessionid 粘贴」导入。"
+                                        )
+                                    logger.warning(f"QR [{plat}] verification required err_code={err_code} host={host}")
                                     captcha_triggered.set()
                                 return
                             st = _parse_qr_status(raw_st)
@@ -480,7 +497,7 @@ class QRLoginManager:
 
                 if captcha_triggered.is_set():
                     sess.status = "captcha"
-                    sess.message = (
+                    sess.message = qr_meta.get("verify_reason") or (
                         f"{'抖音' if plat == 'douyin' else 'TikTok'} 触发了安全图形验证，系统不会自动绕过验证；"
                         "请改用下方「F12 复制 cURL 粘贴」方式手动导入 Cookie。"
                     )
@@ -508,7 +525,7 @@ class QRLoginManager:
                 while time.time() < sess.expire_at and not sess.cancel_event.is_set():
                     if captcha_triggered.is_set():
                         sess.status = "captcha"
-                        sess.message = (
+                        sess.message = qr_meta.get("verify_reason") or (
                             f"{'抖音' if plat == 'douyin' else 'TikTok'} 扫码后触发二次安全验证，系统不绕过验证；"
                             "请改用下方 F12 cURL 粘贴方式导入。"
                         )

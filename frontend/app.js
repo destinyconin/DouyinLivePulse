@@ -4104,7 +4104,9 @@
         : "独立存储于 cookie 槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众画像分析。";
 
       $("ckManualHint").innerHTML = isTT
-        ? `<strong>备选手动方式（复制 TikTok cURL）：</strong><br/>1. 浏览器打开 <a href="https://www.tiktok.com/" target="_blank" rel="noopener">www.tiktok.com</a> 登录账号；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong>；<br/>3. 整段粘贴到下方保存（若误贴抖音 Cookie 会自动拦截，防止混淆）。`
+        ? `<strong>推荐：从您本人电脑浏览器 5 秒导入 TikTok Cookie（不触发异地 2135 验证）：</strong><br/>`
+          + `• <strong>方式 A（最简 · 仅复制 1 个值）</strong>：在 <a href="https://www.tiktok.com/login" target="_blank" rel="noopener">www.tiktok.com</a> 扫码登录后，按 <code>F12</code> → <strong>应用 (Application)</strong> → <strong>Cookie</strong> → <code>https://www.tiktok.com</code> → 复制 <code>sessionid</code> 的值直接粘贴到下方即可；<br/>`
+          + `• <strong>方式 B（完整 Cookie）</strong>：按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存（同时支持 Cookie-Editor JSON；误贴抖音会自动拦截）。`
         : `<strong>备选手动方式（复制抖音 cURL）：</strong><br/>1. 浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener">live.douyin.com</a> 登录抖音；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>live.douyin.com</code> 请求 → <strong>复制为 cURL (bash)</strong>（勿用 <code>document.cookie</code>，读不到 HttpOnly <code>sessionid</code>）；<br/>3. 整段粘贴到下方保存（若误贴 TikTok Cookie 会自动拦截，防止混淆）。`;
 
       $("openDouyinWebBtn").textContent = isTT ? "打开 TikTok 网页版" : "打开抖音网页版";
@@ -4172,8 +4174,11 @@
         ov.textContent = "二维码已过期 · 请刷新";
         ov.className = "qr-overlay";
       } else if (st === "captcha") {
-        ov.textContent = "触发安全验证 · 请改用下方 cURL";
+        ov.textContent = (sess.message || "").includes("2135") ? "需二次验证 · 请用下方导入" : "触发安全验证 · 请改用下方导入";
         ov.className = "qr-overlay warn";
+        if ($("cookieTextarea")) {
+          $("cookieTextarea").focus({ preventScroll: false });
+        }
       } else if (st === "error") {
         ov.textContent = "获取失败 · 可重试或粘贴 cURL";
         ov.className = "qr-overlay";
