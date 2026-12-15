@@ -3,4 +3,4 @@
 
 APP_NAME = "DouyinLivePulse"
 APP_TITLE = "抖韵直播看板 · Douyin Live Pulse"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"

@@ -405,6 +405,24 @@ def validate_cookie_string(
     test_network: bool = True,
     use_system_proxy: bool = False,
 ) -> dict[str, Any]:
+    from app.tiktok_engine import detect_cookie_platform
+
+    detected = detect_cookie_platform(cookie_str)
+    if detected == "tiktok":
+        return {
+            "ok": False,
+            "wrong_platform": "tiktok",
+            "token_count": 0,
+            "has_ttwid": False,
+            "has_login": False,
+            "has_web_id": False,
+            "normalized_cookie": "",
+            "details": ["检测到您粘贴的是 TikTok Cookie"],
+            "network_ok": False,
+            "network_msg": "",
+            "message": "⚠️ 检测到您粘贴的是【TikTok (国际版)】Cookie！请切换到「TikTok」标签页保存，避免与抖音 Cookie 混淆。",
+        }
+
     raw = normalize_cookie_input(cookie_str)
     parsed = trans_cookies(raw)
     keys = set(parsed.keys())
@@ -2857,7 +2875,15 @@ class MultiRoomManager:
         with self._lock:
             sessions = list(self._rooms.values())
         for sess in sessions:
-            sess.reload_cookie(cookie_str)
+            if getattr(sess, "platform", "douyin") == "douyin":
+                sess.reload_cookie(cookie_str)
+
+    def reload_tiktok_cookie(self, cookie_str: str) -> None:
+        with self._lock:
+            sessions = list(self._rooms.values())
+        for sess in sessions:
+            if getattr(sess, "platform", "douyin") == "tiktok" and hasattr(sess, "reload_tiktok_cookie"):
+                sess.reload_tiktok_cookie(cookie_str)
 
     def sample_trends(self) -> None:
         with self._lock:

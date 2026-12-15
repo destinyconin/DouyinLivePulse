@@ -86,6 +86,12 @@
     ecomSearch: "",
     trendCollapsed: false,
     sidebarSwitchesCollapsed: false,
+    cookieModalPlatform: "douyin",
+    qrSessionId: "",
+    qrPlatform: "",
+    qrPollTimer: null,
+    qrCountdownTimer: null,
+    qrRemainSec: 0,
     adminUsers: [],
     adminInvites: [],
   };
@@ -391,7 +397,26 @@
 
     $("mainFeed").classList.toggle("compact", Boolean(opt.compact_rows));
 
-    $("cookieLed").classList.toggle("ok", Boolean(state.config?.has_cookie));
+    const dyHas = Boolean(state.config?.has_cookie);
+    const dyLogin = Boolean(state.config?.has_douyin_login);
+    const ttHas = Boolean(state.config?.has_tiktok_cookie);
+    const ttLogin = Boolean(state.config?.has_tiktok_login);
+    $("cookieLed").classList.toggle("ok", dyLogin);
+    $("cookieLed").classList.toggle("warn", dyHas && !dyLogin);
+    if ($("ttCookieLed")) {
+      $("ttCookieLed").classList.toggle("ok", ttLogin);
+      $("ttCookieLed").classList.toggle("warn", ttHas && !ttLogin);
+    }
+    if ($("ckTabStatusDouyin")) {
+      const el = $("ckTabStatusDouyin");
+      el.textContent = dyLogin ? "已登录" : (dyHas ? "仅游客" : "未配置");
+      el.className = `ck-plat-state ${dyLogin ? "logged" : (dyHas ? "guest" : "")}`;
+    }
+    if ($("ckTabStatusTikTok")) {
+      const el = $("ckTabStatusTikTok");
+      el.textContent = ttLogin ? "已登录" : (ttHas ? "仅游客" : "未配置");
+      el.className = `ck-plat-state ${ttLogin ? "logged" : (ttHas ? "guest" : "")}`;
+    }
     $("ffmpegLed").classList.toggle("ok", Boolean(state.config?.recorder?.ffmpeg_available));
     renderRecentDropdown();
   }
@@ -1394,7 +1419,14 @@
     const rkCount = gifters.length;
     $("rankCountBadge").textContent = `当场 ${gifterCount}人`;
     $("rankCountBadge").title = `当场直播去重送礼人数：${gifterCount} 人（仅统计当场直播有实际音浪贡献的观众）`;
-    $("rankHiddenTip").classList.toggle("hidden", !(st.ranklist_score_hidden && !isTikTokRoom(state.active)));
+    const isTT = isTikTokRoom(state.active);
+    const tipEl = $("rankHiddenTip");
+    tipEl.classList.toggle("hidden", !st.ranklist_score_hidden);
+    if (st.ranklist_score_hidden) {
+      tipEl.textContent = isTT
+        ? "TikTok 在线贡献榜需登录态 · 点此扫码配置 TikTok Cookie"
+        : "当前隐藏贡献分 · 点此扫码或配置抖音登录 Cookie 解锁";
+    }
 
     const rkSig = `${state.activeRoomId}|${st.ranklist_score_hidden ? 1 : 0}|` + gifters.slice(0, 30).map((g) => `${g.user_id || g.nickname}:${g.score ?? g.diamonds ?? 0}`).join(",");
     if (rkSig !== state._sigs.rank) {
@@ -3495,56 +3527,338 @@
     $("exportRankCsvBtn").onclick = () => {
       if (state.activeRoomId) window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ranklist.csv`, "_blank");
     };
-    const openCookieModal = () => {
-      $("cookieTextarea").value = state.config.cookie || "";
+    // Dual-Platform Isolated Cookie & Mobile QR Login Modal
+    const stopQrTimers = () => {
+      if (state.qrPollTimer) { clearTimeout(state.qrPollTimer); state.qrPollTimer = null; }
+      if (state.qrCountdownTimer) { clearInterval(state.qrCountdownTimer); state.qrCountdownTimer = null; }
+    };
+
+    const resetQrBox = (plat) => {
+      stopQrTimers();
+      const isTT = plat === "tiktok";
+      const label = isTT ? "TikTok" : "抖音";
+      $("qrCodeImg").classList.add("hidden");
+      $("qrCodeImg").removeAttribute("src");
+      $("qrPlaceholder").classList.remove("hidden");
+      $("qrPlaceholder").innerHTML = `
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2"/></svg>
+        <span>点击生成${label}二维码</span>`;
+      $("qrOverlay").classList.add("hidden");
+      $("qrOverlay").className = "qr-overlay hidden";
+      $("qrCountdown").classList.add("hidden");
+      $("qrCancelBtn").classList.add("hidden");
+      $("qrStartBtn").disabled = false;
+      $("qrStartBtn").textContent = `生成${label}扫码二维码`;
+      $("qrCardTitle").textContent = isTT
+        ? "📱 手机「TikTok App」扫码一键登录"
+        : "📱 手机「抖音 App」扫码一键登录";
+      $("qrStatusText").className = "qr-status-text";
+      $("qrStatusText").textContent = isTT
+        ? "点击「生成 TikTok 扫码二维码」，打开手机 TikTok App 扫一扫确认登录，系统将自动提取并保存到 TikTok 独立槽位。"
+        : "点击「生成抖音扫码二维码」，打开手机抖音 App 扫一扫确认登录，系统将自动同步 live.douyin.com 完整登录态并保存到抖音独立槽位。";
+    };
+
+    const cancelActiveQrSession = async (silent = true) => {
+      const sid = state.qrSessionId;
+      state.qrSessionId = "";
+      state.qrPlatform = "";
+      stopQrTimers();
+      if (sid) {
+        try { await apiPost(`/api/cookie/qr/cancel/${encodeURIComponent(sid)}`); } catch (_) {}
+      }
+      if (!silent) {
+        resetQrBox(state.cookieModalPlatform);
+        showToast("已取消本次扫码登录", "info");
+      }
+    };
+
+    const setCookieModalPlatform = (plat) => {
+      const target = plat === "tiktok" ? "tiktok" : "douyin";
+      if (state.qrSessionId && state.qrPlatform !== target) {
+        cancelActiveQrSession(true);
+      } else if (state.qrSessionId) {
+        cancelActiveQrSession(true);
+      }
+      state.cookieModalPlatform = target;
+      const isTT = target === "tiktok";
+
+      document.querySelectorAll("#cookiePlatformTabs .ck-plat-tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.ckplat === target);
+      });
+
+      const banner = $("ckPlatformBanner");
+      banner.className = `ck-platform-banner ${isTT ? "ck-banner-tiktok" : "ck-banner-douyin"}`;
+      $("ckBannerTitle").textContent = isTT
+        ? "当前正在配置：【TikTok (国际版)】Cookie（与抖音完全隔离）"
+        : "当前正在配置：【抖音 (国内版)】Cookie（与 TikTok 完全隔离）";
+      $("ckBannerDesc").textContent = isTT
+        ? "独立存储于 tiktok_cookie 槽位，绝不影响抖音。公开弹幕/礼物/录制可免 Cookie，登录后可解锁在线贡献榜与更高并发稳定性。"
+        : "独立存储于 cookie 槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众画像分析。";
+
+      $("ckManualHint").innerHTML = isTT
+        ? `<strong>备选手动方式（复制 TikTok cURL）：</strong><br/>1. 浏览器打开 <a href="https://www.tiktok.com/" target="_blank" rel="noopener">www.tiktok.com</a> 登录账号；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong>；<br/>3. 整段粘贴到下方保存（若误贴抖音 Cookie 会自动拦截，防止混淆）。`
+        : `<strong>备选手动方式（复制抖音 cURL）：</strong><br/>1. 浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener">live.douyin.com</a> 登录抖音；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>live.douyin.com</code> 请求 → <strong>复制为 cURL (bash)</strong>（勿用 <code>document.cookie</code>，读不到 HttpOnly <code>sessionid</code>）；<br/>3. 整段粘贴到下方保存（若误贴 TikTok Cookie 会自动拦截，防止混淆）。`;
+
+      $("openDouyinWebBtn").textContent = isTT ? "打开 TikTok 网页版" : "打开抖音网页版";
+      $("autoGuestCookieBtn").classList.toggle("hidden", isTT);
+      $("ckTextareaLabel").textContent = isTT
+        ? "手动粘贴【TikTok】cURL 命令 / Cookie-Editor JSON / Cookie 请求头"
+        : "手动粘贴【抖音】cURL 命令 / Cookie-Editor JSON / Cookie 请求头";
+      $("cookieTextarea").value = isTT ? (state.config?.tiktok_cookie || "") : (state.config?.cookie || "");
+      $("saveCookieBtn").textContent = isTT ? "保存【TikTok】Cookie" : "保存【抖音】Cookie";
+      $("testCookieBtn").textContent = isTT ? "检测【TikTok】登录态" : "检测【抖音】登录态";
+      $("clearPlatformCookieBtn").textContent = isTT ? "清空 TikTok Cookie" : "清空抖音 Cookie";
       $("cookieDiag").classList.add("hidden");
       $("autoCookieStatus").classList.add("hidden");
+
+      resetQrBox(target);
+      applyConfigUI();
+    };
+
+    const openCookieModal = (plat) => {
+      const target = plat === "tiktok" || plat === "douyin"
+        ? plat
+        : (isTikTokRoom(state.active) ? "tiktok" : "douyin");
       $("cookieModal").classList.remove("hidden");
+      setCookieModalPlatform(target);
       closeMobileSidebar();
     };
-    $("rankHiddenTip").onclick = openCookieModal;
-    $("ecomLoginTip").onclick = openCookieModal;
-    $("rankUnlockCookieBtn").onclick = () => { $("rankModal").classList.add("hidden"); openCookieModal(); };
-    $("cookieBtn").onclick = openCookieModal;
-    $("closeCookieModalBtn").onclick = () => $("cookieModal").classList.add("hidden");
-    $("openDouyinWebBtn").onclick = () => window.open("https://live.douyin.com/", "_blank");
+
+    const closeCookieModal = () => {
+      cancelActiveQrSession(true);
+      $("cookieModal").classList.add("hidden");
+    };
+
+    const renderQrState = (sess) => {
+      if (!sess) return;
+      const st = sess.status || "starting";
+      const isTT = (sess.platform || state.cookieModalPlatform) === "tiktok";
+      const label = isTT ? "TikTok" : "抖音";
+
+      if (sess.qr_image) {
+        $("qrCodeImg").src = sess.qr_image;
+        $("qrCodeImg").classList.remove("hidden");
+        $("qrPlaceholder").classList.add("hidden");
+      }
+
+      if (typeof sess.remain_sec === "number") {
+        state.qrRemainSec = Math.max(0, Math.floor(sess.remain_sec));
+        $("qrCountdown").textContent = `有效 ${state.qrRemainSec}s`;
+        $("qrCountdown").classList.toggle("hidden", state.qrRemainSec <= 0 || ["confirmed", "expired", "captcha", "error", "cancelled"].includes(st));
+      }
+
+      const stEl = $("qrStatusText");
+      stEl.textContent = sess.message || "";
+      stEl.className = `qr-status-text ${st === "confirmed" ? "ok" : (["captcha", "error", "expired"].includes(st) ? "err" : "")}`;
+
+      const ov = $("qrOverlay");
+      if (st === "scanned") {
+        ov.textContent = "已扫码 · 请在手机确认登录";
+        ov.className = "qr-overlay warn";
+      } else if (st === "confirmed") {
+        ov.textContent = `✅ ${label} 登录成功并已保存`;
+        ov.className = "qr-overlay ok";
+      } else if (st === "expired") {
+        ov.textContent = "二维码已过期 · 请刷新";
+        ov.className = "qr-overlay";
+      } else if (st === "captcha") {
+        ov.textContent = "触发安全验证 · 请改用下方 cURL";
+        ov.className = "qr-overlay warn";
+      } else if (st === "error") {
+        ov.textContent = "获取失败 · 可重试或粘贴 cURL";
+        ov.className = "qr-overlay";
+      } else if (st === "cancelled") {
+        ov.textContent = "已取消";
+        ov.className = "qr-overlay";
+      } else {
+        ov.className = "qr-overlay hidden";
+      }
+
+      if (["confirmed", "expired", "captcha", "error", "cancelled"].includes(st)) {
+        stopQrTimers();
+        state.qrSessionId = "";
+        state.qrPlatform = "";
+        $("qrCancelBtn").classList.add("hidden");
+        $("qrStartBtn").disabled = false;
+        $("qrStartBtn").textContent = st === "confirmed" ? `重新扫码更新${label}` : `刷新${label}二维码`;
+      }
+    };
+
+    const pollQrStatus = async (sid) => {
+      if (!sid || state.qrSessionId !== sid) return;
+      try {
+        const res = await apiGet(`/api/cookie/qr/status/${encodeURIComponent(sid)}`);
+        if (state.qrSessionId !== sid) return;
+        const sess = res.session;
+        renderQrState(sess);
+        if (sess?.status === "confirmed") {
+          if (res.config) {
+            state.config = res.config;
+            applyConfigUI();
+            const isTT = sess.platform === "tiktok";
+            if (state.cookieModalPlatform === sess.platform) {
+              $("cookieTextarea").value = isTT ? (res.config.tiktok_cookie || "") : (res.config.cookie || "");
+            }
+          }
+          showToast(sess.message || "扫码登录成功并已自动保存！", "success");
+          if (state.activeRoomId) {
+            const activeIsTT = isTikTokRoom(state.active);
+            if ((sess.platform === "tiktok" && activeIsTT) || (sess.platform === "douyin" && !activeIsTT)) {
+              setTimeout(() => loadFullRanklist(true), 1000);
+            }
+          }
+          return;
+        }
+        if (["expired", "captcha", "error", "cancelled"].includes(sess?.status)) {
+          return;
+        }
+        state.qrPollTimer = setTimeout(() => pollQrStatus(sid), 1800);
+      } catch (err) {
+        if (state.qrSessionId === sid) {
+          stopQrTimers();
+          state.qrSessionId = "";
+          $("qrStatusText").className = "qr-status-text err";
+          $("qrStatusText").textContent = `状态轮询失败：${err.message}`;
+          $("qrStartBtn").disabled = false;
+          $("qrCancelBtn").classList.add("hidden");
+        }
+      }
+    };
+
+    $("qrStartBtn").onclick = async () => {
+      const plat = state.cookieModalPlatform;
+      const label = plat === "tiktok" ? "TikTok" : "抖音";
+      await cancelActiveQrSession(true);
+      $("qrStartBtn").disabled = true;
+      $("qrStartBtn").textContent = `正在获取${label}二维码...`;
+      $("qrCancelBtn").classList.remove("hidden");
+      $("qrOverlay").className = "qr-overlay hidden";
+      $("qrCodeImg").classList.add("hidden");
+      $("qrPlaceholder").classList.remove("hidden");
+      $("qrPlaceholder").innerHTML = `<span>正在连接${label}官方<br/>生成二维码...</span>`;
+      $("qrStatusText").className = "qr-status-text";
+      $("qrStatusText").textContent = `正在启动隔离云端浏览器向 ${label} 官方请求登录二维码（约需 4-8 秒）...`;
+
+      try {
+        const res = await apiPost("/api/cookie/qr/start", { platform: plat });
+        if (state.cookieModalPlatform !== plat) {
+          if (res.session?.session_id) apiPost(`/api/cookie/qr/cancel/${encodeURIComponent(res.session.session_id)}`).catch(() => {});
+          return;
+        }
+        const sess = res.session;
+        state.qrSessionId = sess.session_id;
+        state.qrPlatform = plat;
+        $("qrStartBtn").disabled = false;
+        $("qrStartBtn").textContent = `刷新${label}二维码`;
+        renderQrState(sess);
+
+        if (!["confirmed", "expired", "captcha", "error", "cancelled"].includes(sess.status)) {
+          state.qrCountdownTimer = setInterval(() => {
+            if (state.qrRemainSec > 0) {
+              state.qrRemainSec -= 1;
+              $("qrCountdown").textContent = `有效 ${state.qrRemainSec}s`;
+            }
+          }, 1000);
+          state.qrPollTimer = setTimeout(() => pollQrStatus(sess.session_id), 1600);
+        }
+      } catch (err) {
+        $("qrStartBtn").disabled = false;
+        $("qrStartBtn").textContent = `重试生成${label}二维码`;
+        $("qrCancelBtn").classList.add("hidden");
+        $("qrStatusText").className = "qr-status-text err";
+        $("qrStatusText").textContent = `生成二维码失败：${err.message}`;
+      }
+    };
+
+    $("qrCancelBtn").onclick = () => cancelActiveQrSession(false);
+
+    document.querySelectorAll("#cookiePlatformTabs .ck-plat-tab").forEach((btn) => {
+      btn.onclick = () => setCookieModalPlatform(btn.dataset.ckplat);
+    });
+
+    $("rankHiddenTip").onclick = () => openCookieModal(isTikTokRoom(state.active) ? "tiktok" : "douyin");
+    $("ecomLoginTip").onclick = () => openCookieModal("douyin");
+    $("rankUnlockCookieBtn").onclick = () => { $("rankModal").classList.add("hidden"); openCookieModal(isTikTokRoom(state.active) ? "tiktok" : "douyin"); };
+    $("cookieBtn").onclick = () => openCookieModal();
+    $("closeCookieModalBtn").onclick = closeCookieModal;
+    $("openDouyinWebBtn").onclick = () => {
+      window.open(state.cookieModalPlatform === "tiktok" ? "https://www.tiktok.com/login" : "https://live.douyin.com/", "_blank");
+    };
     $("autoGuestCookieBtn").onclick = async () => {
-      $("autoCookieStatus").textContent = "正在直连 live.douyin.com 获取游客 Cookie...";
+      if (state.cookieModalPlatform !== "douyin") return;
+      $("autoCookieStatus").textContent = "正在直连 live.douyin.com 获取抖音游客 Cookie...";
       $("autoCookieStatus").classList.remove("hidden");
       try {
         const res = await apiPost("/api/auto_guest_cookie");
         if (res.config) { state.config = res.config; applyConfigUI(); $("cookieTextarea").value = res.config.cookie || ""; }
-        $("autoCookieStatus").textContent = `已成功获取并保存游客 Cookie（${res.result?.token_count || 0} 个字段）`;
-        showToast("已刷新游客 Cookie", "success");
+        $("autoCookieStatus").textContent = `已成功获取并保存抖音游客 Cookie（${res.result?.token_count || 0} 个字段，不影响 TikTok）`;
+        showToast("已刷新抖音游客 Cookie", "success");
       } catch (err) { $("autoCookieStatus").textContent = err.message; }
     };
+    $("clearPlatformCookieBtn").onclick = async () => {
+      const plat = state.cookieModalPlatform;
+      const label = plat === "tiktok" ? "TikTok" : "抖音";
+      if (!confirm(`确定清空已保存的【${label}】Cookie 吗？（另一平台的 Cookie 不会受任何影响）`)) return;
+      try {
+        const payload = plat === "tiktok" ? { tiktok_cookie: "" } : { cookie: "" };
+        const res = await apiPost("/api/config", payload);
+        state.config = res.config;
+        applyConfigUI();
+        $("cookieTextarea").value = "";
+        $("cookieDiag").textContent = `已清空【${label}】Cookie`;
+        $("cookieDiag").classList.remove("hidden");
+        showToast(`已清空【${label}】Cookie`, "info");
+      } catch (err) { showToast(err.message, "error"); }
+    };
     $("testCookieBtn").onclick = async () => {
-      $("cookieDiag").textContent = "正在解析并检测登录态与连通性...";
+      const plat = state.cookieModalPlatform;
+      const label = plat === "tiktok" ? "TikTok" : "抖音";
+      $("cookieDiag").textContent = `正在解析并检测【${label}】登录态与平台归属...`;
       $("cookieDiag").classList.remove("hidden");
       try {
-        const res = await apiPost("/api/validate_cookie", { cookie: $("cookieTextarea").value.trim(), test_network: true });
+        const res = await apiPost("/api/validate_cookie", {
+          platform: plat,
+          cookie: $("cookieTextarea").value.trim(),
+          test_network: true,
+        });
         const r = res.result || {};
-        if (r.normalized_cookie) $("cookieTextarea").value = r.normalized_cookie;
-        $("cookieDiag").textContent = r.message || (r.ok ? "Cookie 检测通过" : "Cookie 检测异常");
+        if (r.normalized_cookie && !r.wrong_platform) $("cookieTextarea").value = r.normalized_cookie;
+        $("cookieDiag").textContent = r.message || (r.ok ? `${label} Cookie 检测通过` : `${label} Cookie 检测异常`);
       } catch (err) { $("cookieDiag").textContent = err.message; }
     };
     $("saveCookieBtn").onclick = async () => {
+      const plat = state.cookieModalPlatform;
+      const isTT = plat === "tiktok";
+      const label = isTT ? "TikTok" : "抖音";
+      const val = $("cookieTextarea").value.trim();
       try {
-        const res = await apiPost("/api/config", { cookie: $("cookieTextarea").value.trim() });
+        const payload = isTT ? { tiktok_cookie: val } : { cookie: val };
+        const res = await apiPost("/api/config", payload);
         state.config = res.config;
         applyConfigUI();
-        const diag = res.cookie_diag || {};
-        if (res.config?.cookie) $("cookieTextarea").value = res.config.cookie;
-        if (diag.has_login) {
-          $("cookieModal").classList.add("hidden");
-          showToast("✅ 已识别完整登录态 Cookie，正在刷新解锁贡献榜...", "success");
-          if (state.activeRoomId) setTimeout(() => loadFullRanklist(true), 800);
-        } else {
-          $("cookieDiag").textContent = diag.message || "已保存，但未检测到 sessionid 登录态（请用 F12 复制为 cURL 粘贴）";
-          $("cookieDiag").classList.remove("hidden");
-          showToast("已保存，但缺少登录态 sessionid（仍无法解锁隐藏贡献分）", "error");
+        const diag = (isTT ? res.tiktok_cookie_diag : res.cookie_diag) || {};
+        const savedVal = isTT ? (res.config?.tiktok_cookie || "") : (res.config?.cookie || "");
+        $("cookieTextarea").value = savedVal;
+        if (!val) {
+          showToast(`已清空【${label}】Cookie`, "info");
+          return;
         }
-      } catch (err) { showToast(err.message, "error"); }
+        if (diag.has_login) {
+          closeCookieModal();
+          showToast(`✅ 已保存【${label}】登录态 Cookie，正在热重载对应平台房间...`, "success");
+          if (state.activeRoomId && isTikTokRoom(state.active) === isTT) {
+            setTimeout(() => loadFullRanklist(true), 800);
+          }
+        } else {
+          $("cookieDiag").textContent = diag.message || `已保存【${label}】Cookie，但未检测到 sessionid 登录态（建议用上方手机扫码或 F12 复制 cURL）`;
+          $("cookieDiag").classList.remove("hidden");
+          showToast(`已保存【${label}】Cookie，但未含登录态 sessionid`, "error");
+        }
+      } catch (err) {
+        $("cookieDiag").textContent = err.message;
+        $("cookieDiag").classList.remove("hidden");
+        showToast(err.message, "error");
+      }
     };
 
     // Recorder preferences modal

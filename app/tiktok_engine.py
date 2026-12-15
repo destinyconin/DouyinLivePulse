@@ -91,10 +91,106 @@ def is_tiktok_room_id(live_id: str) -> bool:
     return str(live_id or "").strip().lower().startswith("tt:")
 
 
-def fetch_tiktok_room_info(unique_id: str, timeout: int = 12) -> dict[str, Any]:
+def parse_cookie_map(raw_cookie: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for seg in str(raw_cookie or "").split(";"):
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+    return out
+
+
+def detect_cookie_platform(raw_input: str) -> str:
+    """Detect whether a pasted cURL / Cookie clearly belongs to 'douyin', 'tiktok', or 'unknown'."""
+    low = str(raw_input or "").lower()
+    if any(d in low for d in ("tiktok.com", "tiktokv.com", "tt-target-idc=", "tt_chain_token=", "tiktok_webapp_theme=")):
+        if "douyin.com" not in low:
+            return "tiktok"
+    if any(d in low for d in ("douyin.com", "iesdouyin.com", "jinritemai.com", "__ac_nonce=", "d_ticket=", "login_status=")):
+        if "tiktok.com" not in low:
+            return "douyin"
+    return "unknown"
+
+
+def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[str, Any]:
+    """Normalize, guard against Douyin mix-up, and validate a TikTok login Cookie."""
+    from app.live_engine import normalize_cookie_input
+
+    detected = detect_cookie_platform(raw_input)
+    if detected == "douyin":
+        return {
+            "ok": False,
+            "wrong_platform": "douyin",
+            "has_login": False,
+            "token_count": 0,
+            "normalized_cookie": "",
+            "message": "⚠️ 检测到您粘贴的是【抖音 (国内版)】Cookie！请切换到「抖音」标签页保存，避免与 TikTok Cookie 混淆。",
+        }
+
+    norm = normalize_cookie_input(raw_input)
+    cmap = parse_cookie_map(norm)
+    keys = set(cmap.keys())
+    session_id = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or ""
+    has_login = bool(session_id)
+    tt_idc = cmap.get("tt-target-idc") or ""
+
+    account_name = ""
+    net_ok = None
+    net_msg = ""
+    if test_network and norm:
+        try:
+            s = creq.Session(impersonate="chrome124")
+            r = s.get(
+                "https://www.tiktok.com/passport/web/account/info/?aid=1459",
+                headers={"Cookie": norm, "Referer": "https://www.tiktok.com/", "Accept": "application/json"},
+                timeout=10,
+            )
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                j = r.json()
+                d = j.get("data") or {}
+                if j.get("message") == "success" and (d.get("username") or d.get("screen_name") or d.get("user_id_str")):
+                    account_name = str(d.get("username") or d.get("screen_name") or "").strip()
+                    net_ok = True
+                    net_msg = f"TikTok 登录态有效（账号 @{account_name}）" if account_name else "TikTok 登录态校验有效"
+                else:
+                    net_ok = False
+                    net_msg = f"TikTok 接口提示未登录或 Cookie 已过期（{d.get('description') or j.get('message') or '请重新扫码'}）"
+            else:
+                net_ok = False
+                net_msg = f"连通返回 HTTP {r.status_code}"
+        except Exception as exc:
+            net_ok = False
+            net_msg = f"TikTok 连通检测异常: {exc}"
+
+    login_hint = (
+        "✅ 已识别 TikTok 登录态（sessionid）"
+        if has_login
+        else "⚠ 未检测到 sessionid（仅游客 Cookie；建议用手机扫码或 F12 复制为 cURL）"
+    )
+    msg = f"已识别 {len(keys)} 个 TikTok Cookie 字段 · {login_hint}"
+    if tt_idc:
+        msg += f" · IDC={tt_idc}"
+    if net_msg:
+        msg += f" · {net_msg}"
+
+    return {
+        "ok": bool(net_ok) if (test_network and norm) else bool(keys),
+        "wrong_platform": "",
+        "token_count": len(keys),
+        "has_login": has_login and (net_ok is not False),
+        "account_name": account_name,
+        "tt_target_idc": tt_idc,
+        "normalized_cookie": norm,
+        "message": msg,
+    }
+
+
+def fetch_tiktok_room_info(unique_id: str, timeout: int = 12, cookie: str = "") -> dict[str, Any]:
     """
     Fetch TikTok live room metadata, viewer stats, and FLV/HLS stream pull URLs
-    using public TikTok web APIs (zero login / zero API key required).
+    using TikTok web APIs (works without login; optional TikTok Cookie unlocks richer ranklist/rooms).
     """
     uid = str(unique_id or "").strip().lstrip("@").lower()
     s = creq.Session(impersonate="chrome124")
@@ -103,6 +199,8 @@ def fetch_tiktok_room_info(unique_id: str, timeout: int = 12) -> dict[str, Any]:
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": f"https://www.tiktok.com/@{uid}/live",
     }
+    if cookie and cookie.strip():
+        hdrs["Cookie"] = cookie.strip()
 
     r1 = s.get(
         f"https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54&uniqueId={urllib.parse.quote(uid)}",
@@ -627,9 +725,46 @@ class TikTokRoomSession:
         return res
 
     def reload_cookie(self, cookie_str: str) -> None:
+        # Douyin cookie updates must NEVER affect TikTok sessions!
         return None
 
+    def reload_tiktok_cookie(self, cookie_str: str) -> None:
+        # Refresh TikTok online audience ranklist if running & connected
+        if self._running and self._room_meta.get("room_id"):
+            threading.Thread(target=self.refresh_ranklist, daemon=True).start()
+
+    def _get_tiktok_cookie(self) -> str:
+        if hasattr(self.config, "get_tiktok_cookie"):
+            return str(self.config.get_tiktok_cookie() or "").strip()
+        return ""
+
     def refresh_ranklist(self) -> dict[str, Any]:
+        tt_ck = self._get_tiktok_cookie()
+        with self._lock:
+            rid = str(self._room_meta.get("room_id") or "")
+            aid = str(self._room_meta.get("anchor_id") or "")
+        if not tt_ck:
+            with self.stats._lock:
+                self.stats._ranklist_score_hidden = True
+            return self.stats.get_full_ranklist()
+        if rid and aid:
+            try:
+                s = creq.Session(impersonate="chrome124")
+                r = s.get(
+                    f"https://webcast.tiktok.com/webcast/ranklist/online_audience/?aid=1988&room_id={rid}&anchor_id={aid}",
+                    headers={"Cookie": tt_ck, "Referer": f"https://www.tiktok.com/@{self.unique_id}/live", "Accept": "application/json"},
+                    timeout=10,
+                )
+                if r.status_code == 200 and r.text.strip().startswith("{"):
+                    j = r.json()
+                    sc = int(j.get("status_code", -1))
+                    if sc == 0 and isinstance(j.get("data"), dict):
+                        self.stats.update_rest_ranklist(j)
+                    elif sc == 20003:
+                        with self.stats._lock:
+                            self.stats._ranklist_score_hidden = True
+            except Exception as exc:
+                logger.debug(f"[{self.live_id}] TikTok ranklist sync skipped: {exc}")
         return self.stats.get_full_ranklist()
 
     def refresh_ecom_cart(self, fetch_list: bool = True) -> dict[str, Any]:
@@ -691,7 +826,8 @@ class TikTokRoomSession:
         poll_interval = 15.0
         while not self._stop_event.is_set():
             try:
-                info = await asyncio.to_thread(fetch_tiktok_room_info, self.unique_id, 12)
+                tt_ck = self._get_tiktok_cookie()
+                info = await asyncio.to_thread(fetch_tiktok_room_info, self.unique_id, 12, tt_ck)
                 if self._stop_event.is_set():
                     break
 
@@ -756,6 +892,15 @@ class TikTokRoomSession:
                         self._emit_event("system", f"[录制提示] {rec_res.get('error')}")
 
                 client = TikTokLiveClient(unique_id=self.unique_id)
+                if tt_ck:
+                    cmap = parse_cookie_map(tt_ck)
+                    sid = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or ""
+                    idc = cmap.get("tt-target-idc") or None
+                    if sid:
+                        try:
+                            client.web.set_session(sid, idc)
+                        except Exception as exc:
+                            logger.debug(f"[{self.live_id}] TikTok set_session skipped: {exc}")
                 self._tt_client = client
                 ended_evt = asyncio.Event()
 
@@ -766,6 +911,7 @@ class TikTokRoomSession:
                     self.stats.sample_trend_if_due(force=True)
                     self._set_status("connected", f"TikTok 实时监听中 · {anchor_name}")
                     self._emit_event("system", f"已连接 TikTok 直播实时推送（@{self.unique_id} · RoomID {ev.room_id or room_id}）")
+                    asyncio.create_task(asyncio.to_thread(self.refresh_ranklist))
 
                 @client.on(CommentEvent)
                 async def _on_comment(ev: CommentEvent):

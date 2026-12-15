@@ -48,6 +48,7 @@ from app.live_engine import (
 )
 from app.paths import detect_ffmpeg_binary, get_resource_path
 from app.product_analyzer import analyze_product_link
+from app.qr_login import QRLoginManager
 from app.short_video import (
     analyze_creator_and_videos,
     analyze_short_video_deep,
@@ -57,6 +58,7 @@ from app.short_video import (
 )
 from app.recorder import check_ffmpeg_status
 from app.tenant_config import UserConfigManager
+from app.tiktok_engine import validate_tiktok_cookie
 
 SESSION_COOKIE_NAME = "pulse_session"
 
@@ -149,6 +151,7 @@ class LocalAppServer:
 
         self._tenants_lock = threading.RLock()
         self._tenants: dict[int, UserTenant] = {}
+        self.qr_manager = QRLoginManager()
 
         # Restore all active users with saved rooms so scheduled & background monitors start on boot!
         self._restore_background_tenants()
@@ -280,11 +283,14 @@ class LocalAppServer:
         app.router.add_get("/api/rooms/{live_id}/export.csv", self._handle_export_csv)
         app.router.add_get("/api/rooms/{live_id}/export_ranklist.csv", self._handle_export_ranklist_csv)
 
-        # Per-user config, switches, Cookie, FFmpeg
+        # Per-user config, switches, Cookie (Douyin & TikTok isolated), QR Login, FFmpeg
         app.router.add_post("/api/switches", self._handle_switches)
         app.router.add_post("/api/config", self._handle_config)
         app.router.add_post("/api/validate_cookie", self._handle_validate_cookie)
         app.router.add_post("/api/auto_guest_cookie", self._handle_auto_guest_cookie)
+        app.router.add_post("/api/cookie/qr/start", self._handle_qr_start)
+        app.router.add_get("/api/cookie/qr/status/{session_id}", self._handle_qr_status)
+        app.router.add_post("/api/cookie/qr/cancel/{session_id}", self._handle_qr_cancel)
         app.router.add_get("/api/ffmpeg/check", self._handle_ffmpeg_check)
         app.router.add_get("/api/clipboard", self._handle_clipboard_read)
         app.router.add_post("/api/clipboard", self._handle_clipboard_write)
@@ -346,6 +352,10 @@ class LocalAppServer:
         logger.info(f"Multi-tenant UI server listening at {self.url}")
 
     async def _shutdown_aiohttp(self) -> None:
+        try:
+            await self.qr_manager.close_all()
+        except Exception:
+            pass
         with self._tenants_lock:
             tenants = list(self._tenants.values())
         for t in tenants:
@@ -1085,15 +1095,48 @@ class LocalAppServer:
         except Exception:
             body = {}
         cookie_diag = None
+        tiktok_cookie_diag = None
+
         if "cookie" in body:
-            normalized = normalize_cookie_input(str(body.get("cookie") or ""))
-            body["cookie"] = normalized
-            cookie_diag = validate_cookie_string(normalized, test_network=False)
+            raw_dy = str(body.get("cookie") or "")
+            if raw_dy.strip():
+                cookie_diag = validate_cookie_string(raw_dy, test_network=False)
+                if cookie_diag.get("wrong_platform"):
+                    return web.json_response(
+                        {"ok": False, "error": cookie_diag.get("message") or "平台不匹配：请切换到 TikTok 标签页保存", "cookie_diag": cookie_diag},
+                        status=400,
+                    )
+                body["cookie"] = cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_dy)
+            else:
+                body["cookie"] = ""
+                cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空抖音 Cookie"}
+
+        if "tiktok_cookie" in body:
+            raw_tt = str(body.get("tiktok_cookie") or "")
+            if raw_tt.strip():
+                tiktok_cookie_diag = validate_tiktok_cookie(raw_tt, test_network=False)
+                if tiktok_cookie_diag.get("wrong_platform"):
+                    return web.json_response(
+                        {"ok": False, "error": tiktok_cookie_diag.get("message") or "平台不匹配：请切换到抖音标签页保存", "tiktok_cookie_diag": tiktok_cookie_diag},
+                        status=400,
+                    )
+                body["tiktok_cookie"] = tiktok_cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_tt)
+            else:
+                body["tiktok_cookie"] = ""
+                tiktok_cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空 TikTok Cookie"}
+
         cfg = tenant.config.update(body)
         if "cookie" in body:
             tenant.manager.reload_cookie(cfg.get("cookie") or "")
+        if "tiktok_cookie" in body:
+            tenant.manager.reload_tiktok_cookie(cfg.get("tiktok_cookie") or "")
         await tenant.broadcast_json({"kind": "config", "data": cfg})
-        return web.json_response({"ok": True, "config": cfg, "cookie_diag": cookie_diag})
+        return web.json_response({
+            "ok": True,
+            "config": cfg,
+            "cookie_diag": cookie_diag,
+            "tiktok_cookie_diag": tiktok_cookie_diag,
+        })
 
     async def _handle_validate_cookie(self, request: web.Request) -> web.Response:
         _, tenant = self._require_user(request)
@@ -1101,11 +1144,61 @@ class LocalAppServer:
             body = await request.json()
         except Exception:
             body = {}
-        cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_cookie())
+        platform = str(body.get("platform") or "douyin").strip().lower()
         test_network = bool(body.get("test_network", True))
+        if platform == "tiktok":
+            cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_tiktok_cookie())
+            result = await asyncio.to_thread(validate_tiktok_cookie, cookie_str, test_network)
+            return web.json_response({"ok": True, "platform": "tiktok", "result": result})
+
+        cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_cookie())
         use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
         result = await asyncio.to_thread(validate_cookie_string, cookie_str, test_network, use_proxy)
-        return web.json_response({"ok": True, "result": result})
+        return web.json_response({"ok": True, "platform": "douyin", "result": result})
+
+    async def _handle_qr_start(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        platform = str(body.get("platform") or "douyin").strip().lower()
+        if platform not in ("douyin", "tiktok"):
+            return web.json_response({"ok": False, "error": "平台参数无效（仅支持 douyin / tiktok）"}, status=400)
+
+        async def _on_qr_success(plat: str, cookie_str: str, _diag: dict[str, Any]) -> None:
+            if plat == "douyin":
+                cfg = tenant.config.update({"cookie": cookie_str})
+                tenant.manager.reload_cookie(cookie_str)
+            else:
+                cfg = tenant.config.update({"tiktok_cookie": cookie_str})
+                tenant.manager.reload_tiktok_cookie(cookie_str)
+            await tenant.broadcast_json({"kind": "config", "data": cfg})
+
+        try:
+            snap = await self.qr_manager.start_session(user["id"], platform, _on_qr_success)
+            return web.json_response({"ok": True, "session": snap})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_qr_status(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        sid = str(request.match_info.get("session_id") or "").strip()
+        snap = await self.qr_manager.get_status(user["id"], sid)
+        if not snap:
+            return web.json_response({"ok": False, "error": "扫码会话不存在或已过期"}, status=404)
+        payload: dict[str, Any] = {"ok": True, "session": snap}
+        if snap.get("status") == "confirmed":
+            payload["config"] = tenant.config.public_snapshot()
+        return web.json_response(payload)
+
+    async def _handle_qr_cancel(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        sid = str(request.match_info.get("session_id") or "").strip()
+        cancelled = await self.qr_manager.cancel_session(user["id"], sid)
+        return web.json_response({"ok": True, "cancelled": cancelled})
 
     async def _handle_auto_guest_cookie(self, request: web.Request) -> web.Response:
         _, tenant = self._require_user(request)

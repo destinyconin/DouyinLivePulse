@@ -57,6 +57,7 @@ DEFAULT_ROOM_TASK: dict[str, Any] = {
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "cookie": "",
+    "tiktok_cookie": "",
     "last_room": "",
     "recent_rooms": [],
     "theme": "light",

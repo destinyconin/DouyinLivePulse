@@ -119,10 +119,13 @@
         </button>
 
         <div class="nav-group-label" style="margin-top:16px">配置与工具</div>
-        <button class="cl-nav-item" id="cookieBtn">
+        <button class="cl-nav-item" id="cookieBtn" title="配置抖音 / TikTok 独立登录态 Cookie（支持手机扫码）">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="9" r="1"/><circle cx="14" cy="15" r="1"/><circle cx="9" cy="15" r="1"/></svg>
-          <span>抖音 Cookie</span>
-          <span class="status-dot-sm" id="cookieLed"></span>
+          <span>Cookie</span>
+          <span class="cookie-led-pair" title="左：抖音登录态 · 右：TikTok 登录态">
+            <span class="status-dot-sm" id="cookieLed" title="抖音 Cookie"></span>
+            <span class="status-dot-sm" id="ttCookieLed" title="TikTok Cookie"></span>
+          </span>
         </button>
         <button class="cl-nav-item" id="recorderCfgBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
@@ -1479,30 +1482,6 @@
         </div>
       </div>
     </div>
-
-    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
-    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
-      <button class="mbn-item active" data-view="monitor">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-        <span>监控</span>
-      </button>
-      <button class="mbn-item" data-view="overview">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>总览</span>
-      </button>
-      <button class="mbn-item" data-view="hotboards">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
-        <span>榜单</span>
-      </button>
-      <button class="mbn-item" data-view="product">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-        <span>商品</span>
-      </button>
-      <button class="mbn-item" data-view="recordings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
-        <span>录制</span>
-      </button>
-    </nav>
   </div>
 
   <!-- Full Contributor Ranklist Modal -->
@@ -1535,63 +1514,81 @@
         </div>
       </div>
     </div>
-
-    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
-    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
-      <button class="mbn-item active" data-view="monitor">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-        <span>监控</span>
-      </button>
-      <button class="mbn-item" data-view="overview">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>总览</span>
-      </button>
-      <button class="mbn-item" data-view="hotboards">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
-        <span>榜单</span>
-      </button>
-      <button class="mbn-item" data-view="product">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-        <span>商品</span>
-      </button>
-      <button class="mbn-item" data-view="recordings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
-        <span>录制</span>
-      </button>
-    </nav>
   </div>
 
-  <!-- Cookie Configuration Modal -->
+  <!-- Dual-Platform Isolated Cookie & QR Login Modal -->
   <div class="modal-backdrop hidden" id="cookieModal">
-    <div class="modal-box">
+    <div class="modal-box cookie-modal-box">
       <div class="modal-head">
         <div>
-          <h3>配置抖音登录态 Cookie（云端解锁贡献分）</h3>
-          <p class="sub-text">因系统部署在云端，服务器无法弹出本地登录窗；按下面 3 步复制完整登录态 Cookie，立即解锁贡献榜精确音浪。</p>
+          <h3>双平台账号登录 &amp; Cookie 配置</h3>
+          <p class="sub-text">抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。</p>
         </div>
         <button class="icon-btn" id="closeCookieModalBtn">✕</button>
       </div>
       <div class="modal-body form-stack">
-        <div class="form-subcard" style="font-size:12.5px;line-height:1.65;color:var(--text-secondary)">
-          <strong style="color:var(--text)">云端获取含 sessionid 完整 Cookie 的最简单方法：</strong><br/>
-          1. 在你当前浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener" style="color:var(--accent)">live.douyin.com</a> 并扫码登录抖音账号；<br/>
-          2. 按 <code>F12</code> → 切到 <strong>网络 (Network)</strong> → 刷新页面 → 右键任意一条 <code>live.douyin.com</code> 请求 → <strong>复制 → 复制为 cURL (bash)</strong>（不要用 <code>document.cookie</code>，它读不到 HttpOnly 的 <code>sessionid</code>）；<br/>
-          3. <strong>直接整段粘贴到下方输入框</strong>点击「解析并保存」（同时支持 cURL / Cookie-Editor JSON / 原始 Cookie 请求头）。
+        <!-- Platform Isolation Switcher -->
+        <div class="ck-platform-tabs" id="cookiePlatformTabs">
+          <button type="button" class="ck-plat-tab active" data-ckplat="douyin">
+            <span class="ck-plat-title">🎵 抖音 (国内版)</span>
+            <span class="ck-plat-state" id="ckTabStatusDouyin">未配置</span>
+          </button>
+          <button type="button" class="ck-plat-tab" data-ckplat="tiktok">
+            <span class="ck-plat-title">🌍 TikTok (国际版)</span>
+            <span class="ck-plat-state" id="ckTabStatusTikTok">未配置</span>
+          </button>
         </div>
+
+        <div class="ck-platform-banner ck-banner-douyin" id="ckPlatformBanner">
+          <strong id="ckBannerTitle">当前正在配置：【抖音 (国内版)】Cookie</strong>
+          <div id="ckBannerDesc">独立存储于抖音槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众分析。</div>
+        </div>
+
+        <!-- Mobile QR Scan Login Section -->
+        <div class="qr-login-card" id="qrLoginCard">
+          <div class="qr-box-wrap">
+            <div class="qr-frame" id="qrFrame">
+              <div class="qr-placeholder" id="qrPlaceholder">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2"/></svg>
+                <span>点击生成二维码</span>
+              </div>
+              <img id="qrCodeImg" class="hidden" alt="登录二维码" />
+              <div class="qr-overlay hidden" id="qrOverlay"></div>
+            </div>
+          </div>
+          <div class="qr-info-col">
+            <div class="qr-head-row">
+              <strong id="qrCardTitle">📱 手机「抖音 App」扫码一键登录</strong>
+              <span class="pill-muted hidden" id="qrCountdown">150s</span>
+            </div>
+            <p class="qr-status-text" id="qrStatusText">点击「生成扫码二维码」，使用对应平台手机 App 扫一扫确认登录，系统将自动提取完整 HttpOnly sessionid 并保存。</p>
+            <div class="head-actions" style="margin-top:8px">
+              <button type="button" class="btn btn-primary btn-sm" id="qrStartBtn">生成抖音扫码二维码</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="qrCancelBtn">取消扫码</button>
+            </div>
+            <div class="qr-foot-note">云端临时无痕容器仅用于本次扫码，确认登录、切换平台或关闭窗口后立即销毁，只读取当前平台域名 Cookie。</div>
+          </div>
+        </div>
+
+        <!-- Manual cURL / Cookie Paste Fallback -->
+        <div class="form-subcard ck-manual-guide" id="ckManualHint"></div>
+
         <div class="head-actions">
-          <button class="btn btn-secondary btn-sm" id="openDouyinWebBtn">打开抖音网页版登录</button>
-          <button class="btn btn-ghost btn-sm" id="autoGuestCookieBtn">仅获取游客 Cookie（无贡献分）</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="openDouyinWebBtn">打开抖音网页版</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="autoGuestCookieBtn">仅获取抖音游客 Cookie</button>
+          <button type="button" class="btn btn-outline-danger btn-sm" id="clearPlatformCookieBtn" style="margin-left:auto">清空当前平台</button>
         </div>
         <div class="inline-notice hidden" id="autoCookieStatus"></div>
+
         <label class="field">
-          <span>粘贴 cURL 命令 / Cookie-Editor JSON / 完整 Cookie</span>
-          <textarea id="cookieTextarea" rows="5" placeholder="直接整段粘贴复制的 cURL (bash/cmd) 或 Cookie 字符串，系统会自动提取包含 sessionid 的完整 Cookie..."></textarea>
+          <span id="ckTextareaLabel">手动粘贴【抖音】cURL 命令 / Cookie-Editor JSON / Cookie 请求头</span>
+          <textarea id="cookieTextarea" rows="4" placeholder="支持整段粘贴 F12 复制的 cURL (bash/cmd) 或 Cookie；系统会自动校验平台归属，防止抖音与 TikTok 误贴混淆..."></textarea>
         </label>
         <div class="inline-notice hidden" id="cookieDiag"></div>
       </div>
       <div class="modal-foot">
-        <button class="btn btn-secondary btn-sm" id="testCookieBtn">解析并检测登录态</button>
-        <button class="btn btn-primary btn-sm" id="saveCookieBtn">解析并保存 Cookie</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="testCookieBtn">检测当前平台登录态</button>
+        <button type="button" class="btn btn-primary btn-sm" id="saveCookieBtn">保存【抖音】Cookie</button>
       </div>
     </div>
   </div>
@@ -1657,30 +1654,6 @@
         </div>
       </div>
     </div>
-
-    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
-    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
-      <button class="mbn-item active" data-view="monitor">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-        <span>监控</span>
-      </button>
-      <button class="mbn-item" data-view="overview">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>总览</span>
-      </button>
-      <button class="mbn-item" data-view="hotboards">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
-        <span>榜单</span>
-      </button>
-      <button class="mbn-item" data-view="product">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-        <span>商品</span>
-      </button>
-      <button class="mbn-item" data-view="recordings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
-        <span>录制</span>
-      </button>
-    </nav>
   </div>
 
   <!-- Change Password Modal -->
