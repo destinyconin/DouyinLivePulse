@@ -297,6 +297,7 @@ class QRLoginManager:
                 expired_qr_hosts: set[str] = set()
                 qr_meta: dict[str, str] = {
                     "index_url": "",
+                    "short_url": "",
                     "raw_b64": "",
                     "redirect_url": "",
                     "last_token": "",
@@ -309,7 +310,15 @@ class QRLoginManager:
                             for (const c of cvs) {
                                 const r = c.getBoundingClientRect();
                                 if (r.width >= 120 && r.height >= 120 && r.width <= 360 && Math.abs(r.width - r.height) < 30) {
-                                    try { return c.toDataURL('image/png'); } catch (e) {}
+                                    try {
+                                        const ctx2 = c.getContext('2d');
+                                        const px = ctx2.getImageData(0, 0, c.width, c.height).data;
+                                        let dark = 0;
+                                        for (let i = 0; i < px.length; i += 4) {
+                                            if (px[i] < 100 && px[i + 3] > 100) dark++;
+                                        }
+                                        if (dark > 400) return c.toDataURL('image/png');
+                                    } catch (e) {}
                                 }
                             }
                             return '';
@@ -320,7 +329,25 @@ class QRLoginManager:
                 async def _on_response(resp) -> None:
                     u = resp.url
                     host = (urlparse(u).hostname or "").lower()
-                    if "get_qrcode" in u:
+                    if plat == "tiktok" and "/shorten/" in u:
+                        try:
+                            payload = await resp.json()
+                            arr = payload.get("data") or []
+                            if isinstance(arr, list) and arr:
+                                s_url = str((arr[0] or {}).get("short_url") or "").strip()
+                                if s_url.startswith("http"):
+                                    qr_meta["short_url"] = s_url
+                                    rendered = _render_url_qr_data_uri(s_url)
+                                    if rendered:
+                                        sess.qr_image = rendered
+                                        if sess.status in ("starting", "waiting_scan"):
+                                            sess.status = "waiting_scan"
+                                            sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
+                                        sess.qr_ready_event.set()
+                                        logger.info(f"QR [tiktok] ready via official /shorten/ short_url (host={host}, has_t={'/t/' in s_url})")
+                        except Exception:
+                            pass
+                    elif "get_qrcode" in u:
                         try:
                             payload = await resp.json()
                             d = payload.get("data") or {}
@@ -337,21 +364,15 @@ class QRLoginManager:
                             expired_qr_hosts.clear()
 
                             if plat == "tiktok":
-                                # TikTok's official website renders `qrcode_index_url` (https://www.tiktok.com/passport/web/scan_index/...)
-                                # onto a <canvas> so the user's NATIVE PHONE CAMERA opens TikTok App directly!
-                                # (`data.qrcode` only works inside TikTok App's internal scanner.)
+                                # IMPORTANT: Do NOT render `qrcode` or `qrcode_index_url` directly for TikTok!
+                                # TikTok's web JS attaches a random `client_secret` + `app_type=m` and calls
+                                # `https://www.tiktok.com/shorten/` to mint the `https://www.tiktok.com/t/...`
+                                # Universal Link painted onto <canvas>. Without `client_secret`, tapping Confirm
+                                # in TikTok App is silently rejected; without `/t/`, phone cameras show
+                                # "Use TikTok to scan" instead of opening the app.
                                 qr_meta["index_url"] = qr_idx
                                 qr_meta["raw_b64"] = qr_raw
                                 qr_meta["last_token"] = tok
-                                if qr_idx:
-                                    rendered = _render_url_qr_data_uri(qr_idx)
-                                    if rendered:
-                                        sess.qr_image = rendered
-                                        if sess.status == "starting":
-                                            sess.status = "waiting_scan"
-                                            sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
-                                        sess.qr_ready_event.set()
-                                        logger.info(f"QR [tiktok] ready via universal qrcode_index_url (host={host})")
                             elif qr_raw:
                                 sess.qr_image = _ensure_data_uri(qr_raw)
                                 if sess.status == "starting":
@@ -366,36 +387,39 @@ class QRLoginManager:
                             d = payload.get("data") or {}
                             if host:
                                 seen_qr_hosts.add(host)
+                            raw_st = d.get("status")
                             err_code = int(d.get("error_code") or 0)
+                            if str(raw_st or "").strip().lower() not in ("new", "1", "") or err_code != 0 or d.get("redirect_url") or d.get("client_secret"):
+                                logger.info(
+                                    f"QR [{plat}] check_qrconnect host={host} http={resp.status} "
+                                    f"status={raw_st!r} err={err_code} has_redir={bool(d.get('redirect_url'))} "
+                                    f"has_secret={bool(d.get('client_secret'))} keys={sorted(d.keys())}"
+                                )
                             if err_code in (1105, 1106, 1109) or str(d.get("captcha") or "").strip():
                                 if not confirmed_by_api.is_set():
                                     logger.warning(f"QR [{plat}] captcha err_code={err_code} host={host}")
                                     captcha_triggered.set()
                                 return
-                            st = _parse_qr_status(d.get("status"))
+                            st = _parse_qr_status(raw_st)
                             if st == "scanned" and sess.status in ("starting", "waiting_scan"):
                                 sess.status = "scanned"
-                                sess.expire_at = max(sess.expire_at, time.time() + 75.0)
+                                sess.expire_at = max(sess.expire_at, time.time() + 90.0)
                                 sess.message = (
                                     "已扫码！请在手机「抖音 App」中点击确认登录..."
                                     if plat == "douyin"
                                     else "已扫码！请在手机「TikTok App」中点击「是 / 确认登录」..."
                                 )
-                                logger.info(f"QR [{plat}] scanned on host={host}")
                             elif st == "confirmed":
                                 redir = str(d.get("redirect_url") or d.get("next_url") or "").strip()
                                 if redir and not qr_meta["redirect_url"]:
                                     qr_meta["redirect_url"] = redir
-                                sess.expire_at = max(sess.expire_at, time.time() + 75.0)
+                                sess.expire_at = max(sess.expire_at, time.time() + 90.0)
                                 sess.status = "scanned"
                                 sess.message = "手机端已确认！正在完成跨区登录同步，请稍候..."
-                                logger.info(f"QR [{plat}] confirmed on host={host} has_redirect={bool(redir)}")
                                 confirmed_by_api.set()
-                            elif st == "expired" and sess.status not in ("scanned", "confirmed", "cancelled") and not confirmed_by_api.is_set():
+                            elif st == "expired" and sess.status not in ("confirmed", "cancelled") and not confirmed_by_api.is_set():
                                 if host:
                                     expired_qr_hosts.add(host)
-                                # TikTok polls 3 regional hosts concurrently (login-us / login-eu / web-sg);
-                                # ignore a single region reporting expired while other regions remain active.
                                 if plat != "tiktok" or (len(seen_qr_hosts) >= 2 and len(expired_qr_hosts) >= len(seen_qr_hosts)) or (len(seen_qr_hosts) <= 1 and time.time() >= sess.expire_at - 2):
                                     sess.status = "expired"
                                     sess.message = "二维码已过期，请点击「刷新二维码」重新生成"
@@ -442,21 +466,17 @@ class QRLoginManager:
                         except Exception:
                             pass
                     else:
-                        # TikTok: try official rendered <canvas> first, then qrcode_index_url PNG, then raw b64 last
-                        canvas_data = await _capture_tiktok_canvas()
-                        if canvas_data and len(canvas_data) > 500:
-                            sess.qr_image = canvas_data
-                            sess.status = "waiting_scan"
-                            sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
-                            sess.qr_ready_event.set()
-                            break
-                        if qr_meta["raw_b64"] and (wait_deadline - time.time()) < 4.0:
-                            sess.qr_image = _ensure_data_uri(qr_meta["raw_b64"])
-                            sess.status = "waiting_scan"
-                            sess.message = "请用手机「TikTok App」扫一扫确认登录"
-                            sess.qr_ready_event.set()
-                            break
-                    await asyncio.sleep(0.5)
+                        # TikTok: wait for /shorten/ listener or official painted <canvas> (both contain the /t/ link + client_secret!)
+                        if not sess.qr_image:
+                            canvas_data = await _capture_tiktok_canvas()
+                            if canvas_data and len(canvas_data) > 500:
+                                sess.qr_image = canvas_data
+                                sess.status = "waiting_scan"
+                                sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
+                                sess.qr_ready_event.set()
+                                logger.info("QR [tiktok] ready via official painted <canvas>")
+                                break
+                    await asyncio.sleep(0.4)
 
                 if captcha_triggered.is_set():
                     sess.status = "captcha"
