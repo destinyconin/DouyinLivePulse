@@ -104,6 +104,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
           <span>抖音实时榜单</span>
         </button>
+        <button class="cl-nav-item" data-view="product">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span>商品链接分析</span>
+        </button>
         <button class="cl-nav-item" data-view="recordings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
           <span>我的录制</span>
@@ -190,7 +194,7 @@
 
         <div class="topbar-add-bar">
           <div class="input-with-drop">
-            <input id="roomInput" type="text" placeholder="输入抖音直播间号 / 链接 / 分享口令..." autocomplete="off" />
+            <input id="roomInput" type="text" placeholder="输入抖音直播间号/链接 或 TikTok @用户名/链接..." autocomplete="off" />
             <button class="icon-mini" id="recentToggleBtn" title="最近监控过的直播间">▾</button>
             <div class="recent-dropdown hidden" id="recentDropdown"></div>
           </div>
@@ -201,12 +205,28 @@
 
       <!-- VIEW 1: Real-Time Monitor -->
       <div class="view-pane" id="viewMonitor">
-        <!-- Multi-Room Tabs Strip -->
-        <div class="room-tabs-strip">
-          <div class="room-tabs-scroll" id="roomTabsList">
-            <div class="room-tabs-empty">暂未添加直播间 · 在上方输入房间号点击「添加监控」或「定时 / 录制」</div>
+        <!-- Upgraded Multi-Room Deck (Responsive Grid + Platform Filter + Search) -->
+        <div class="cl-card room-deck-card" id="roomDeckCard">
+          <div class="room-deck-head">
+            <div class="head-inline">
+              <strong class="room-deck-title">已添加监控房间</strong>
+              <span class="pill-muted" id="roomsSummaryPill">0 房间</span>
+              <span class="badge badge-success hidden" id="roomsLiveCountPill">直播中 0</span>
+              <span class="badge badge-danger hidden" id="roomsRecCountPill">录制中 0</span>
+            </div>
+            <div class="room-deck-tools">
+              <div class="gift-subtabs" id="roomPlatformFilter">
+                <button class="sub-pill active" data-rplat="all">全部</button>
+                <button class="sub-pill" data-rplat="douyin">抖音</button>
+                <button class="sub-pill" data-rplat="tiktok">TikTok</button>
+              </div>
+              <input id="roomFilterInput" class="input-sm room-filter-input" type="text" placeholder="筛选房间..." />
+              <button class="btn btn-ghost btn-xxs hidden" id="roomDeckToggleBtn">收起 ▴</button>
+            </div>
           </div>
-          <span class="pill-muted" id="roomsSummaryPill">0 房间</span>
+          <div class="room-cards-grid" id="roomTabsList">
+            <div class="room-tabs-empty">暂未添加直播间 · 在上方输入抖音房间号或 TikTok @用户名点击「添加监控」</div>
+          </div>
         </div>
 
         <!-- Active Room Header Card -->
@@ -665,7 +685,7 @@
             <section class="cl-card side-panel rank-panel">
               <div class="section-head">
                 <div class="head-inline">
-                  <h3>贡献榜</h3>
+                  <h3>当场贡献榜</h3>
                   <span class="badge badge-warm" id="rankCountBadge">送礼 0人</span>
                 </div>
                 <div class="head-actions">
@@ -673,9 +693,9 @@
                   <button class="btn btn-secondary btn-xs" id="openRankModalBtn">全部明细</button>
                 </div>
               </div>
-              <div class="inline-notice hidden" id="rankHiddenTip">当前隐藏贡献分 · 点此配置登录 Cookie 解锁</div>
+              <div class="inline-notice hidden" id="rankHiddenTip">当前隐藏开播前贡献分 · 仅展示本场实时送礼，点此配置登录 Cookie 解锁</div>
               <div class="gifter-list gifter-list-expanded" id="gifterList">
-                <div class="empty-mini">连接直播间后自动获取真实贡献榜</div>
+                <div class="empty-mini">当场直播暂未产生送礼贡献</div>
               </div>
             </section>
           </div>
@@ -1124,6 +1144,104 @@
         </div>
       </div>
 
+      <!-- VIEW 3.7: Douyin Product Link Analyzer (商品链接分析) -->
+      <div class="view-pane hidden" id="viewProduct">
+        <div class="page-head">
+          <div>
+            <h2>商品链接分析</h2>
+            <p class="sub-text">粘贴抖音商品链接、分享口令（v.douyin.com / haohuo.jinritemai.com）、商品 ID 或关键词，一键解析官方商品详情图、价格/历史直播带货战绩、关联推广短视频、带货达人榜与高频卖点词。</p>
+          </div>
+        </div>
+
+        <div class="cl-card sv-search-card">
+          <div class="sv-search-row">
+            <input id="prodQueryInput" class="input-sm" type="text" placeholder="粘贴抖音商品分享口令、haohuo.jinritemai.com 链接、商品 ID 或商品名称..." style="flex:1;min-width:240px" />
+            <button class="btn btn-primary btn-sm" id="prodAnalyzeBtn">开始分析</button>
+          </div>
+        </div>
+
+        <div class="hidden" id="prodResultPane">
+          <div class="cl-card prod-hero" id="prodHeroCard"></div>
+          <div class="pk-stats-strip" id="prodKpiStrip" style="margin-top:12px"></div>
+
+          <!-- Live Room History Match (if captured in user's monitored rooms) -->
+          <div class="cl-card table-card hidden" id="prodLiveHistoryCard" style="margin-top:12px">
+            <div class="section-head">
+              <h3>📺 历史直播间带货监测记录</h3>
+              <span class="sub-text">来自你监控过的直播间真实小黄车采集记录</span>
+            </div>
+            <div class="table-scroll" style="max-height:220px">
+              <table class="cl-table">
+                <thead><tr><th>直播间号</th><th style="text-align:right">售价</th><th style="text-align:right">累计已售</th><th style="text-align:right">本场新增</th><th style="text-align:right">本场估算GMV</th><th style="text-align:right">讲解次数</th><th>最近更新</th></tr></thead>
+                <tbody id="prodLiveHistoryBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Official HD Detail Images Gallery -->
+          <div class="cl-card hidden" id="prodGalleryCard" style="margin-top:12px">
+            <div class="section-head" style="margin-bottom:8px">
+              <h3>🖼 官方商品详情图</h3>
+              <span class="sub-text" id="prodGalleryMeta">点击可查看大图</span>
+            </div>
+            <div class="prod-img-gallery" id="prodImgGallery"></div>
+          </div>
+
+          <!-- 3-Column Promotion Insights -->
+          <div class="portrait-grid" style="margin-top:12px">
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>🏆 推广带货达人 Top 10</h3></div>
+              <div class="kol-list" id="prodCreatorsList" style="max-height:240px"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3>🔥 高频卖点与文案热词</h3></div>
+              <div class="word-cloud" id="prodKeywordsCloud"></div>
+            </div>
+            <div class="cl-card">
+              <div class="section-head" style="margin-bottom:8px"><h3># 关联带货话题标签</h3></div>
+              <div class="word-cloud" id="prodHashtagsCloud"></div>
+            </div>
+          </div>
+
+          <!-- Related Carry-Goods Short Videos -->
+          <div class="cl-card table-card" style="margin-top:12px">
+            <div class="section-head">
+              <h3>🎬 关联带货 / 种草短视频</h3>
+              <span class="sub-text">点击「深度拆解」可直达单视频受众画像分析</span>
+            </div>
+            <div class="table-scroll" style="max-height:420px">
+              <table class="cl-table">
+                <thead>
+                  <tr>
+                    <th>视频标题 / 来源</th>
+                    <th>达人</th>
+                    <th style="text-align:right">点赞</th>
+                    <th style="text-align:right">评论</th>
+                    <th style="text-align:right">收藏 / 分享</th>
+                    <th style="text-align:right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="prodRelatedVideosBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Saved Product Analysis Reports -->
+        <div class="cl-card table-card" style="margin-top:14px">
+          <div class="section-head">
+            <h3>历史商品分析报告</h3>
+            <button class="btn btn-ghost btn-xs" id="prodRefreshReportsBtn">刷新</button>
+          </div>
+          <div class="table-scroll" style="max-height:220px">
+            <table class="cl-table">
+              <thead><tr><th>商品报告</th><th>商品 ID / 关键词</th><th>时间</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody id="prodReportsBody"><tr><td colspan="4" class="empty-mini">暂无历史商品分析报告</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
       <!-- VIEW 4: My Recordings & Quota -->
       <div class="view-pane hidden" id="viewRecordings">
         <div class="page-head">
@@ -1277,6 +1395,30 @@
         </div>
       </div>
     </div>
+
+    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
+    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
+      <button class="mbn-item active" data-view="monitor">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>监控</span>
+      </button>
+      <button class="mbn-item" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="mbn-item" data-view="hotboards">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
+        <span>榜单</span>
+      </button>
+      <button class="mbn-item" data-view="product">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+        <span>商品</span>
+      </button>
+      <button class="mbn-item" data-view="recordings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
+        <span>录制</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Room Schedule / Auto-Record Modal -->
@@ -1291,7 +1433,7 @@
       </div>
       <div class="modal-body form-stack">
         <div class="form-row-2">
-          <label class="field"><span>直播间号 / 链接</span><input id="taskRoomInput" type="text" placeholder="纯数字房间号或 live.douyin.com 链接" /></label>
+          <label class="field"><span>直播间号 / 链接</span><input id="taskRoomInput" type="text" placeholder="抖音房间号/链接 或 TikTok @用户名/链接" /></label>
           <label class="field"><span>备注别名（可选）</span><input id="taskAliasInput" type="text" placeholder="如：主号直播间" /></label>
         </div>
         <div class="form-subcard">
@@ -1337,6 +1479,30 @@
         </div>
       </div>
     </div>
+
+    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
+    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
+      <button class="mbn-item active" data-view="monitor">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>监控</span>
+      </button>
+      <button class="mbn-item" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="mbn-item" data-view="hotboards">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
+        <span>榜单</span>
+      </button>
+      <button class="mbn-item" data-view="product">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+        <span>商品</span>
+      </button>
+      <button class="mbn-item" data-view="recordings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
+        <span>录制</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Full Contributor Ranklist Modal -->
@@ -1369,6 +1535,30 @@
         </div>
       </div>
     </div>
+
+    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
+    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
+      <button class="mbn-item active" data-view="monitor">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>监控</span>
+      </button>
+      <button class="mbn-item" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="mbn-item" data-view="hotboards">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
+        <span>榜单</span>
+      </button>
+      <button class="mbn-item" data-view="product">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+        <span>商品</span>
+      </button>
+      <button class="mbn-item" data-view="recordings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
+        <span>录制</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Cookie Configuration Modal -->
@@ -1456,24 +1646,41 @@
         <button class="icon-btn" id="closePlayerModalBtn">✕</button>
       </div>
       <div class="modal-body">
-        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:58vh;border-radius:10px;background:#000"></video>
-        <!-- P2.2 Auto Recording Highlights Timeline & Lossless FFmpeg Clip Bar -->
-        <div class="player-highlights-wrap" id="playerHighlightsWrap">
-          <div class="pbox-head" style="margin-top:10px;margin-bottom:6px">
-            <strong>⚡ 自动高光节点（点击秒跳对应画面）</strong>
-            <span class="sub-text" id="playerHighlightsMeta">加载中...</span>
-          </div>
-          <div class="highlight-chips" id="playerHighlightChips"></div>
-          <div class="clip-toolbar">
-            <span class="sub-text">✂️ FFmpeg 无损切片：</span>
-            <label class="clip-field">起始(秒) <input id="clipStartInput" type="number" min="0" value="0" class="input-sm" style="width:78px !important" /></label>
-            <label class="clip-field">时长(秒) <input id="clipDurInput" type="number" min="5" max="600" value="45" class="input-sm" style="width:72px !important" /></label>
-            <button class="btn btn-secondary btn-xs" id="clipUseCurrentBtn">设为当前播放点</button>
-            <button class="btn btn-primary btn-xs" id="clipExportBtn">无损导出切片 MP4</button>
-          </div>
+        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:62vh;border-radius:10px;background:#000"></video>
+        <!-- Lossless FFmpeg Manual Clip Bar -->
+        <div class="clip-toolbar" style="margin-top:10px">
+          <span class="sub-text">✂️ FFmpeg 无损切片：</span>
+          <label class="clip-field">起始(秒) <input id="clipStartInput" type="number" min="0" value="0" class="input-sm" style="width:78px !important" /></label>
+          <label class="clip-field">时长(秒) <input id="clipDurInput" type="number" min="5" max="600" value="45" class="input-sm" style="width:72px !important" /></label>
+          <button class="btn btn-secondary btn-xs" id="clipUseCurrentBtn">设为当前播放点</button>
+          <button class="btn btn-primary btn-xs" id="clipExportBtn">无损导出切片 MP4</button>
         </div>
       </div>
     </div>
+
+    <!-- Mobile Fixed Bottom Navigation Dock (visible on <= 860px) -->
+    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端快捷导航">
+      <button class="mbn-item active" data-view="monitor">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>监控</span>
+      </button>
+      <button class="mbn-item" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="mbn-item" data-view="hotboards">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
+        <span>榜单</span>
+      </button>
+      <button class="mbn-item" data-view="product">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+        <span>商品</span>
+      </button>
+      <button class="mbn-item" data-view="recordings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
+        <span>录制</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Change Password Modal -->

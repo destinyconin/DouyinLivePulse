@@ -15,6 +15,7 @@ Key capabilities:
 from __future__ import annotations
 
 import gzip
+import json
 import re
 import threading
 import time
@@ -38,6 +39,7 @@ from app.pk_tracker import PKTracker
 from app.recorder import FFmpegRecorder, select_stream_url
 from app.short_video import fetch_user_profile_web
 from app.stats_aggregator import StatsAggregator, format_cn_number, parse_cn_score
+from app.tiktok_engine import TikTokRoomSession, is_tiktok_room_id, parse_tiktok_input
 
 ensure_vendor_on_path()
 
@@ -84,7 +86,7 @@ METHOD_TO_CATEGORY: dict[str, str] = {
     "LinkmicTeamfightMessage": "pk",
     "LinkmicTeamfightScoreMessage": "pk",
     "LinkmicUIMessage": "pk",
-    # E-commerce (小黄车) real-time shopping telemetry
+    # E-commerce (小黄车) & Local Life Groupon (本地生活团购) real-time telemetry
     "LiveShoppingMessage": "ecom",
     "ProductChangeMessage": "ecom",
     "LiveEcomMessage": "ecom",
@@ -93,6 +95,9 @@ METHOD_TO_CATEGORY: dict[str, str] = {
     "EcomBuyIntentionMessage": "ecom",
     "VideoLiveGoodsOrderMessage": "ecom",
     "AwemeShopExplainMessage": "ecom",
+    "DataLifeLiveMessage": "ecom",
+    "LifeLiveMessage": "ecom",
+    "LocalLifeMessage": "ecom",
     # Deep Live Analytics (P0+P1+P2): Rankings, WRDS Lucky Bags, Barrage NLP, Group Live, Anchor Intro
     "RanklistHourEntranceMessage": "analytics",
     "RoomDataSyncMessage": "analytics",
@@ -597,11 +602,14 @@ class RoomMonitorSession:
         self._schedule_triggered_date: str = ""
         self._next_schedule_sec: int = 0
 
-        # 30-min offline countdown state
+        # 30-min offline countdown & broadcast-session isolation state
+        self.platform: str = "douyin"
+        self._active_broadcast_room_id: str = ""
         self._has_been_live: bool = False
         self._offline_since: float | None = None
 
         self._room_meta: dict[str, Any] = {
+            "platform": "douyin",
             "live_id": self.live_id,
             "room_id": "",
             "anchor_id": "",
@@ -684,6 +692,7 @@ class RoomMonitorSession:
         with self._lock:
             return {
                 "live_id": self.live_id,
+                "platform": self.platform,
                 "status": self._status,
                 "status_message": self._status_message,
                 "running": self._running,
@@ -706,6 +715,7 @@ class RoomMonitorSession:
             ecom_snap = self.ecom.snapshot()
             return {
                 "live_id": self.live_id,
+                "platform": self.platform,
                 "status": self._status,
                 "status_message": self._status_message,
                 "running": self._running,
@@ -842,6 +852,7 @@ class RoomMonitorSession:
             if reset_stats:
                 self._history.clear()
                 self.stats.reset()
+                self._active_broadcast_room_id = ""
                 self._db_session_id = None
             if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
                 self.config.set_room_auto_monitor(self.live_id, True)
@@ -1138,6 +1149,7 @@ class RoomMonitorSession:
             self.ecom.ingest_ssr_cart(
                 has_commerce_goods=bool(room_obj.get("has_commerce_goods")),
                 room_cart=room_obj.get("room_cart") if isinstance(room_obj.get("room_cart"), dict) else None,
+                toolbar_data=room_obj.get("toolbar_data") if isinstance(room_obj.get("toolbar_data"), dict) else None,
             )
         except Exception as exc:
             logger.debug(f"[{self.live_id}] SSR 状态解析异常: {exc}")
@@ -1286,7 +1298,19 @@ class RoomMonitorSession:
                         self._stop_event.wait(timeout=15)
                         continue
 
-                    # Live! Clear any previous offline countdown
+                    # Live! Detect new broadcast session (room_id changed) so contribution ranklist strictly reflects current live!
+                    new_rid = str(room_info.get("room_id") or "")
+                    prev_rid = getattr(self, "_active_broadcast_room_id", "")
+                    if prev_rid and new_rid and new_rid != prev_rid:
+                        self._flush_history_to_db(write_snapshot=True, ended=True)
+                        self.stats.reset()
+                        self.analytics.reset()
+                        self.ecom.reset_session_counters()
+                        self._emit_event("system", f"检测到新一轮开播（RoomID {new_rid}），已自动重置当场贡献榜与本场数据")
+                    if new_rid:
+                        self._active_broadcast_room_id = new_rid
+
+                    # Clear any previous offline countdown
                     was_offline = self._offline_since is not None
                     self._has_been_live = True
                     self._offline_since = None
@@ -1623,6 +1647,11 @@ class RoomMonitorSession:
         return True
 
     def _dispatch_protobuf(self, method: str, payload: bytes, ws_conn) -> None:
+        # Handle Douyin Local Life Groupon (本地生活团购，如星巴克/肯德基) raw JSON inside protobuf payload
+        if method in ("DataLifeLiveMessage", "LifeLiveMessage", "LocalLifeMessage"):
+            self._handle_local_life_raw(payload)
+            return
+
         cls = getattr(im, method, None)
         if cls is None:
             return
@@ -2127,6 +2156,29 @@ class RoomMonitorSession:
                     members_out.append({"user_id": uid, "nickname": nick, "avatar": av, "score": sc})
             if members_out:
                 self.analytics.ingest_group_live_members(members_out)
+
+    def _handle_local_life_raw(self, payload: bytes) -> None:
+        """Decode JSON objects embedded inside WebcastDataLifeLiveMessage (local-life groupon live rooms like Starbucks)."""
+        if not payload:
+            return
+        text = payload.decode("utf-8", errors="ignore")
+        dec = json.JSONDecoder()
+        pos = 0
+        parsed_any = False
+        while pos < len(text):
+            brace = text.find("{", pos)
+            if brace < 0:
+                break
+            try:
+                obj, end_idx = dec.raw_decode(text, brace)
+                if isinstance(obj, dict) and obj:
+                    if self.ecom.ingest_local_life_message(obj):
+                        parsed_any = True
+                pos = end_idx
+            except Exception:
+                pos = brace + 1
+        if parsed_any:
+            self._set_status(self._status, self._status_message)
 
     def _dispatch_ecom_protobuf(self, method: str, m) -> None:
         if method == "LiveShoppingMessage":
@@ -2654,20 +2706,11 @@ class MultiRoomManager:
         self._stop_sched = threading.Event()
 
         # Restore persisted room configurations (armed schedules & active background monitors resume automatically!)
-        auto_resume_sessions: list[RoomMonitorSession] = []
+        auto_resume_sessions: list[Any] = []
         for saved in self.config.get_saved_rooms():
             lid = saved.get("live_id")
             if lid and lid not in self._rooms:
-                sess = RoomMonitorSession(
-                    live_id=lid,
-                    config=self.config,
-                    task_cfg=saved,
-                    on_event=self._on_event,
-                    on_status=self._on_status,
-                    db=self._db,
-                    user_id=self._user_id,
-                    record_quota_lock=self._record_quota_lock,
-                )
+                sess = self._create_session(lid, saved)
                 self._rooms[lid] = sess
                 self._room_order.append(lid)
                 if saved.get("auto_monitor") and not saved.get("schedule_enabled"):
@@ -2697,12 +2740,39 @@ class MultiRoomManager:
                 except Exception as exc:
                     logger.debug(f"[{sess.live_id}] scheduler tick err: {exc}")
 
+    def _create_session(self, live_id: str, task_cfg: dict[str, Any]) -> Any:
+        cls = TikTokRoomSession if is_tiktok_room_id(live_id) else RoomMonitorSession
+        return cls(
+            live_id=live_id,
+            config=self.config,
+            task_cfg=task_cfg,
+            on_event=self._on_event,
+            on_status=self._on_status,
+            db=self._db,
+            user_id=self._user_id,
+            record_quota_lock=self._record_quota_lock,
+        )
+
     def resolve_live_id(self, raw_input: str) -> str:
+        text = str(raw_input or "").strip()
+        if not text:
+            raise ValueError("请输入抖音直播间号/链接 或 TikTok @用户名/直播链接")
+        # 1. Fast local TikTok detection (@username / tiktok.com / tt:...)
+        tt_id = parse_tiktok_input(text)
+        if tt_id:
+            return tt_id
+        # 2. Fast zero-network path for plain numeric Douyin ID or live.douyin.com/<id>
+        if text.isascii() and text.isdigit():
+            return text
+        m_direct = re.search(r"live\.douyin\.com/(\d{4,20})", text, re.IGNORECASE)
+        if m_direct:
+            return m_direct.group(1)
+        # 3. Only construct DouyinAuth for short links (v.douyin.com) requiring HTTP redirect!
         auth = DouyinAuth()
         if not self.config.get_options().get("use_system_proxy", False):
             auth._proxies = dict(DIRECT_PROXIES)
         auth.perepare_auth(self.config.get_cookie())
-        return extract_live_id(raw_input, auth=auth)
+        return extract_live_id(text, auth=auth)
 
     def add_room(
         self,
@@ -2724,16 +2794,7 @@ class MultiRoomManager:
                                 f"{u['tier_label']}最多同时添加 {max_rooms} 个直播间监控（当前已有 {len(self._rooms)} 个），请先移除不用的房间或联系管理员升级会员等级。"
                             )
                 cfg = {**(task_patch or {}), "live_id": live_id}
-                sess = RoomMonitorSession(
-                    live_id=live_id,
-                    config=self.config,
-                    task_cfg=cfg,
-                    on_event=self._on_event,
-                    on_status=self._on_status,
-                    db=self._db,
-                    user_id=self._user_id,
-                    record_quota_lock=self._record_quota_lock,
-                )
+                sess = self._create_session(live_id, cfg)
                 self._rooms[live_id] = sess
                 self._room_order.append(live_id)
                 self.config.upsert_saved_room(sess.task)
@@ -2743,7 +2804,6 @@ class MultiRoomManager:
         if auto_start and not sess.task.get("schedule_enabled", False):
             sess.start(reset_stats=True)
         elif sess.task.get("schedule_enabled", False):
-            # Immediately evaluate whether we are already inside the scheduled time window (Beijing Time)
             sess.scheduler_tick(datetime.now(BJ_TZ))
         return sess.get_state()
 

@@ -47,6 +47,7 @@ from app.live_engine import (
     validate_cookie_string,
 )
 from app.paths import detect_ffmpeg_binary, get_resource_path
+from app.product_analyzer import analyze_product_link
 from app.short_video import (
     analyze_creator_and_videos,
     analyze_short_video_deep,
@@ -292,7 +293,6 @@ class LocalAppServer:
         app.router.add_get("/api/recordings", self._handle_list_recordings)
         app.router.add_get("/api/recordings/{rec_id}/download", self._handle_download_recording)
         app.router.add_get("/api/recordings/{rec_id}/stream", self._handle_stream_recording)
-        app.router.add_get("/api/recordings/{rec_id}/highlights", self._handle_recording_highlights)
         app.router.add_post("/api/recordings/{rec_id}/clip", self._handle_recording_clip)
         app.router.add_delete("/api/recordings/{rec_id}", self._handle_delete_recording)
 
@@ -305,6 +305,12 @@ class LocalAppServer:
         app.router.add_get("/api/boards/hot_search", self._handle_board_hot_search)
         app.router.add_get("/api/boards/hot_videos", self._handle_board_hot_videos)
         app.router.add_get("/api/boards/rising", self._handle_board_rising)
+
+        # Product Link Analysis (商品链接分析)
+        app.router.add_post("/api/product/analyze", self._handle_product_analyze)
+        app.router.add_get("/api/product/reports", self._handle_product_list_reports)
+        app.router.add_get("/api/product/reports/{report_id}", self._handle_sv_get_report)
+        app.router.add_delete("/api/product/reports/{report_id}", self._handle_product_delete_report)
 
         # 7-Day Monitoring History Analytics & Historical Room Management
         app.router.add_get("/api/history/rooms", self._handle_history_rooms)
@@ -369,7 +375,7 @@ class LocalAppServer:
             with self._tenants_lock:
                 tenants = list(self._tenants.values())
 
-            do_tick = (now - last_tick_ts) >= 0.8
+            do_tick = (now - last_tick_ts) >= 1.5
             if do_tick:
                 last_tick_ts = now
 
@@ -414,19 +420,21 @@ class LocalAppServer:
                         t.ws_clients.pop(ws, None)
 
                 if status_dirty or do_tick:
-                    t.manager.sample_trends()
-                    summaries = t.manager.get_all_summaries()
-                    state_cache: dict[str, dict[str, Any] | None] = {}
+                    active_rids = {rid for rid in t.ws_clients.values() if rid}
+                    def _collect_tick_data():
+                        t.manager.sample_trends()
+                        summs = t.manager.get_all_summaries()
+                        sc = {rid: t.manager.get_room_state(rid) for rid in active_rids}
+                        return summs, sc
+                    summaries, state_cache = await asyncio.to_thread(_collect_tick_data)
                     dead = []
                     for ws, active_rid in list(t.ws_clients.items()):
-                        if active_rid not in state_cache:
-                            state_cache[active_rid] = t.manager.get_room_state(active_rid) if active_rid else None
                         payload = {
                             "kind": "tick",
                             "data": {
                                 "rooms": summaries,
                                 "active_room_id": active_rid,
-                                "active": state_cache[active_rid],
+                                "active": state_cache.get(active_rid) if active_rid else None,
                             },
                         }
                         try:
@@ -573,20 +581,22 @@ class LocalAppServer:
         active_rid = tenant.manager.get_first_room_id()
         tenant.ws_clients[ws] = active_rid
         try:
-            sess = tenant.manager.get_room(active_rid) if active_rid else None
-            init_payload = {
-                "kind": "init",
-                "data": {
-                    "app": {"title": APP_TITLE, "version": APP_VERSION},
-                    "user": user,
-                    "quota": self.db.get_user_recording_quota(user["id"]),
-                    "config": tenant.config.public_snapshot(),
-                    "rooms": tenant.manager.get_all_summaries(),
-                    "active_room_id": active_rid,
-                    "active": sess.get_state() if sess else None,
-                    "history": sess.get_history(limit=250) if sess else [],
-                },
-            }
+            def _build_init():
+                sess = tenant.manager.get_room(active_rid) if active_rid else None
+                return {
+                    "kind": "init",
+                    "data": {
+                        "app": {"title": APP_TITLE, "version": APP_VERSION},
+                        "user": user,
+                        "quota": self.db.get_user_recording_quota(user["id"]),
+                        "config": tenant.config.public_snapshot(),
+                        "rooms": tenant.manager.get_all_summaries(),
+                        "active_room_id": active_rid,
+                        "active": sess.get_state() if sess else None,
+                        "history": sess.get_history(limit=150) if sess else [],
+                    },
+                }
+            init_payload = await asyncio.to_thread(_build_init)
             await ws.send_str(json.dumps(init_payload, ensure_ascii=False))
 
             async for msg in ws:
@@ -601,13 +611,16 @@ class LocalAppServer:
                     if isinstance(cmd, dict) and cmd.get("action") == "select_room":
                         new_rid = str(cmd.get("room_id") or "").strip()
                         tenant.ws_clients[ws] = new_rid
-                        sel_sess = tenant.manager.get_room(new_rid) if new_rid else None
+                        def _load_selected(rid: str):
+                            s = tenant.manager.get_room(rid) if rid else None
+                            return (s.get_state() if s else None, s.get_history(limit=150) if s else [])
+                        sel_state, sel_hist = await asyncio.to_thread(_load_selected, new_rid)
                         await ws.send_str(json.dumps({
                             "kind": "room_selected",
                             "data": {
                                 "active_room_id": new_rid,
-                                "active": sel_sess.get_state() if sel_sess else None,
-                                "history": sel_sess.get_history(limit=250) if sel_sess else [],
+                                "active": sel_state,
+                                "history": sel_hist,
                             },
                         }, ensure_ascii=False))
                 elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
@@ -1276,18 +1289,6 @@ class LocalAppServer:
             headers={"Content-Disposition": f'attachment; filename="douyin_analytics_{lid}.csv"'},
         )
 
-    async def _handle_recording_highlights(self, request: web.Request) -> web.Response:
-        user, _ = self._require_user(request)
-        try:
-            rec_id = int(request.match_info["rec_id"])
-        except ValueError:
-            return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
-        row = await asyncio.to_thread(self.db.get_user_recording_row, user["id"], rec_id)
-        if not row:
-            return web.json_response({"ok": False, "error": "未找到该录制记录"}, status=404)
-        highlights = await asyncio.to_thread(self.db.get_recording_highlights, user["id"], rec_id)
-        return web.json_response({"ok": True, "rec_id": rec_id, "highlights": highlights})
-
     async def _handle_recording_clip(self, request: web.Request) -> web.StreamResponse:
         user, _ = self._require_user(request)
         row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
@@ -1419,8 +1420,60 @@ class LocalAppServer:
 
     async def _handle_sv_list_reports(self, request: web.Request) -> web.Response:
         user, _ = self._require_user(request)
-        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "video_only")
         return web.json_response({"ok": True, "reports": reports})
+
+    async def _handle_product_analyze(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_input = str(body.get("input") or body.get("url") or body.get("query") or "").strip()
+        product_meta = body.get("product_meta") if isinstance(body.get("product_meta"), dict) else None
+        if not raw_input:
+            return web.json_response({"ok": False, "error": "请输入抖音商品链接、商品 ID 或商品名称"}, status=400)
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            report = await asyncio.to_thread(
+                analyze_product_link,
+                auth,
+                raw_input,
+                product_meta,
+                self.db,
+                user["id"],
+            )
+            prod = report.get("product") or {}
+            title = str(prod.get("title") or raw_input)[:56]
+            qkey = str(prod.get("product_id") or raw_input)[:80]
+            rep_id = await asyncio.to_thread(
+                self.db.save_short_video_report,
+                user["id"],
+                "product",
+                qkey,
+                f"商品分析：{title}",
+                report,
+            )
+            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "product")
+            return web.json_response({"ok": True, "report_id": rep_id, "report": report, "reports": reports_list})
+        except Exception as exc:
+            logger.warning(f"商品链接分析异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_product_list_reports(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "product")
+        return web.json_response({"ok": True, "reports": reports})
+
+    async def _handle_product_delete_report(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rid = int(request.match_info["report_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的报告 ID"}, status=400)
+        ok = await asyncio.to_thread(self.db.delete_short_video_report, user["id"], rid)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "product")
+        return web.json_response({"ok": ok, "reports": reports})
 
     async def _handle_sv_get_report(self, request: web.Request) -> web.Response:
         user, _ = self._require_user(request)

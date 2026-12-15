@@ -431,18 +431,22 @@ class StatsAggregator:
 
         ranklist_paid_cnt = 0
         for e in self._ranklist_entries:
+            # 严格只展示当场直播有实际音浪贡献的用户，过滤掉仅在线但 0 贡献的观众
+            if int(e.get("score") or 0) <= 0:
+                continue
             item = dict(e)
             item["session_diamonds"] = 0
             merged.append(item)
             if item["user_id"]:
                 by_uid[item["user_id"]] = item
             by_nick[item["nickname"]] = item
-            if int(item.get("score") or 0) > 0:
-                ranklist_paid_cnt += 1
-                k = f"uid:{item['user_id']}" if item["user_id"] else f"nick:{item['nickname']}"
-                paid_gifter_keys.add(k)
+            ranklist_paid_cnt += 1
+            k = f"uid:{item['user_id']}" if item["user_id"] else f"nick:{item['nickname']}"
+            paid_gifter_keys.add(k)
 
         for g in self._named_gifters.values():
+            if int(g.get("diamonds") or 0) <= 0:
+                continue
             uid = g["user_id"]
             nick = g["nickname"]
             target = (by_uid.get(uid) if uid else None) or by_nick.get(nick)
@@ -479,9 +483,8 @@ class StatsAggregator:
                 if uid:
                     by_uid[uid] = item
                 by_nick[nick] = item
-                if g["diamonds"] > 0:
-                    k = f"uid:{uid}" if uid else f"nick:{nick}"
-                    paid_gifter_keys.add(k)
+                k = f"uid:{uid}" if uid else f"nick:{nick}"
+                paid_gifter_keys.add(k)
 
         has_any_score = any(x["score"] > 0 for x in merged)
         if has_any_score:
@@ -514,17 +517,17 @@ class StatsAggregator:
         total_gifters = max(len(paid_gifter_keys), session_gifters)
 
         if realtime_room_ft > 0 and realtime_room_ft >= max(ranklist_sum, realtime_rank_wave):
-            source_label = "官方实时音浪 + 增量精准校准"
+            source_label = "当场官方音浪 + 实时增量精准校准"
         elif realtime_rank_wave > 0 and realtime_rank_wave >= ranklist_sum:
-            source_label = "官方榜音浪 + 实时增量校准"
+            source_label = "当场贡献榜音浪 + 实时增量校准"
         elif ranklist_sum > 0 and not self._ranklist_score_hidden:
-            source_label = f"贡献榜 {len(paid_gifter_keys)} 位付费用户 + 实时连击校准"
+            source_label = f"当场直播 {len(paid_gifter_keys)} 位贡献用户（仅统计本场）"
         elif self.total_diamonds > 0:
-            source_label = f"本场监听 {session_paid_gifters or session_gifters} 人实时礼物精准累加"
-        elif self._ranklist_score_hidden and len(merged) > 0:
-            source_label = "在线榜已隐藏贡献分（登录 Cookie 解锁精确历史音浪）"
+            source_label = f"当场直播监听 {session_paid_gifters or session_gifters} 人实时送礼贡献"
+        elif self._ranklist_score_hidden:
+            source_label = "当场暂无实时送礼（配置登录 Cookie 可同步本场开播前贡献分）"
         else:
-            source_label = "等待贡献榜与礼物数据"
+            source_label = "当场直播暂未产生送礼贡献"
 
         denom = max(1, ranklist_sum or inferred)
         for idx, item in enumerate(merged, 1):

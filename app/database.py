@@ -1048,13 +1048,30 @@ class Database:
             conn.commit()
             return rid
 
-    def list_short_video_reports(self, user_id: int, limit: int = 30) -> list[dict[str, Any]]:
+    def list_short_video_reports(
+        self,
+        user_id: int,
+        limit: int = 30,
+        mode_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
         uid = int(user_id)
+        lim = max(1, min(50, int(limit or 30)))
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, mode, query_key, title, created_at FROM short_video_reports WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
-                (uid, max(1, min(50, int(limit or 30)))),
-            ).fetchall()
+            if mode_filter == "product":
+                rows = conn.execute(
+                    "SELECT id, mode, query_key, title, created_at FROM short_video_reports WHERE user_id=? AND mode='product' ORDER BY created_at DESC LIMIT ?",
+                    (uid, lim),
+                ).fetchall()
+            elif mode_filter == "video_only":
+                rows = conn.execute(
+                    "SELECT id, mode, query_key, title, created_at FROM short_video_reports WHERE user_id=? AND mode != 'product' ORDER BY created_at DESC LIMIT ?",
+                    (uid, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, mode, query_key, title, created_at FROM short_video_reports WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                    (uid, lim),
+                ).fetchall()
         return [
             {
                 "id": int(r["id"]),
@@ -1065,6 +1082,62 @@ class Database:
             }
             for r in rows
         ]
+
+    def search_ecom_product_history(
+        self,
+        user_id: int,
+        product_id: str = "",
+        keyword: str = "",
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Find previously monitored live-room records matching a product_id / promotion_id or title keyword."""
+        uid = int(user_id)
+        pid = str(product_id or "").strip()
+        kw = str(keyword or "").strip()
+        if not pid and not kw:
+            return []
+        with self._lock, self._connect() as conn:
+            if pid:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=? AND (promotion_id=? OR product_id=?)
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (uid, pid, pid, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=? AND title LIKE ?
+                    ORDER BY session_gmv DESC, updated_at DESC LIMIT ?
+                    """,
+                    (uid, f"%{kw[:30]}%", limit),
+                ).fetchall()
+        out = []
+        for r in rows:
+            pr = float(r["price"] or 0.0)
+            st = int(r["sales_total"] or 0)
+            out.append({
+                "live_id": r["live_id"],
+                "promotion_id": r["promotion_id"],
+                "product_id": r["product_id"] or r["promotion_id"],
+                "title": r["title"] or "",
+                "elastic_title": r["elastic_title"] or "",
+                "cover": r["cover"] or "",
+                "price": pr,
+                "regular_price": float(r["regular_price"] or 0.0),
+                "sales_total": st,
+                "session_sales_delta": int(r["session_sales"] or 0),
+                "session_gmv": float(r["session_gmv"] or 0.0),
+                "total_est_gmv": round(st * pr, 2) if (st > 0 and pr > 0) else 0.0,
+                "explain_count": int(r["explain_count"] or 0),
+                "buy_intention": int(r["buy_intention"] or 0),
+                "detail_url": r["detail_url"] or "",
+                "updated_at": datetime.fromtimestamp(float(r["updated_at"] or time.time()), BJ_TZ).strftime("%m-%d %H:%M"),
+            })
+        return out
 
     def get_short_video_report(self, user_id: int, report_id: int) -> dict[str, Any] | None:
         uid = int(user_id)

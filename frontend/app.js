@@ -54,6 +54,12 @@
     hbVideoCh: "all",
     hbSearch: "",
     hbData: { hot_search: null, rising: null, hot_videos: null },
+    prodReport: null,
+    prodReports: [],
+    roomPlatformFilter: "all",
+    roomFilterKeyword: "",
+    roomsCollapsed: false,
+    _sigs: { rooms: "", rank: "", ecom: "", pk: "", insights: "", trend: "" },
     events: [],
     pendingEvents: [],
     rafScheduled: false,
@@ -211,10 +217,10 @@
   function switchView(view) {
     if (view === "admin" && state.user?.role !== "admin") return;
     state.activeView = view;
-    document.querySelectorAll(".cl-nav-item[data-view]").forEach((btn) => {
+    document.querySelectorAll(".cl-nav-item[data-view], .mbn-item[data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
-    ["monitor", "overview", "history", "shortvideo", "hotboards", "recordings", "admin"].forEach((v) => {
+    ["monitor", "overview", "history", "shortvideo", "hotboards", "product", "recordings", "admin"].forEach((v) => {
       const paneId = v === "shortvideo" ? "viewShortVideo" : v === "hotboards" ? "viewHotBoards" : ("view" + v.charAt(0).toUpperCase() + v.slice(1));
       const pane = $(paneId);
       if (pane) pane.classList.toggle("hidden", v !== view);
@@ -225,6 +231,7 @@
     else if (view === "history") loadHistoryRooms();
     else if (view === "shortvideo") { renderSvQuickAnchors(); loadSvReports(); }
     else if (view === "hotboards") loadHotBoard(false);
+    else if (view === "product") loadProductReports();
     else if (view === "recordings") loadRecordings();
     else if (view === "admin") loadAdminAll();
     else if (view === "monitor") drawLiveChart();
@@ -271,9 +278,12 @@
           if (state.activeView === "overview") renderOverviewGrid();
         } else if (msg.kind === "room_selected") {
           const d = msg.data;
+          if (d.active_room_id && state.activeRoomId && d.active_room_id !== state.activeRoomId) return;
           state.activeRoomId = d.active_room_id || "";
           state.active = d.active || null;
           state.events = Array.isArray(d.history) ? d.history : [];
+          state.pendingEvents = [];
+          resetRenderSigs();
           renderRoomTabs();
           renderActiveRoom();
           rebuildFeeds();
@@ -283,13 +293,13 @@
           if (state.activeRoomId && !state.rooms.some((r) => r.live_id === state.activeRoomId)) {
             state.activeRoomId = state.rooms[0]?.live_id || "";
             if (state.activeRoomId) selectRoom(state.activeRoomId);
-            else { state.active = null; state.events = []; rebuildFeeds(); }
+            else { state.active = null; state.events = []; resetRenderSigs(); rebuildFeeds(); }
           } else if (d.active_room_id === state.activeRoomId) {
             state.active = d.active || null;
           }
           renderRoomTabs();
-          renderActiveRoom();
-          if (state.activeView === "overview") renderOverviewGrid();
+          if (state.activeView === "monitor") renderActiveRoom();
+          else if (state.activeView === "overview") renderOverviewGrid();
         } else if (msg.kind === "rooms") {
           state.rooms = msg.rooms || [];
           if (msg.removed_room_id && state.activeRoomId === msg.removed_room_id) {
@@ -319,10 +329,45 @@
     };
   }
 
+  function resetRenderSigs() {
+    state._sigs = { rooms: "", rank: "", ecom: "", pk: "", insights: "", trend: "" };
+  }
+
+  function isTikTokRoom(r) {
+    return (r?.platform || r?.room?.platform || "").toLowerCase() === "tiktok" || String(r?.live_id || "").startsWith("tt:");
+  }
+
   function selectRoom(roomId) {
-    state.activeRoomId = roomId;
+    const rid = String(roomId || "").trim();
+    if (!rid) return;
+    const changed = state.activeRoomId !== rid;
+    state.activeRoomId = rid;
+
+    // Optimistic zero-lag UI switch: immediately toggle active card highlight & preview cached summary!
+    const list = $("roomTabsList");
+    if (list) {
+      list.querySelectorAll(".room-tab").forEach((el) => el.classList.toggle("active", el.dataset.rid === rid));
+    }
+    if (changed) {
+      const cached = (state.rooms || []).find((r) => r.live_id === rid);
+      state.events = [];
+      state.pendingEvents = [];
+      resetRenderSigs();
+      if (cached) {
+        state.active = {
+          ...cached,
+          stats: { ...(cached.stats || {}), top_gifters: [], trend: [] },
+          pk: state.active?.live_id === rid ? state.active.pk : null,
+          ecom: state.active?.live_id === rid ? state.active.ecom : null,
+          analytics: null,
+        };
+        renderActiveRoom();
+        rebuildFeeds();
+      }
+    }
+
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify({ action: "select_room", room_id: roomId }));
+      state.ws.send(JSON.stringify({ action: "select_room", room_id: rid }));
     }
     if (state.activeView !== "monitor") switchView("monitor");
   }
@@ -420,47 +465,74 @@
   function renderRoomTabs() {
     const list = $("roomTabsList");
     const rooms = state.rooms || [];
+    const liveCnt = rooms.filter((r) => r.status === "connected").length;
+    const recCnt = rooms.filter((r) => r.recording?.recording).length;
     $("roomsSummaryPill").textContent = `${rooms.length} 房间`;
     $("navRoomsBadge").textContent = String(rooms.length);
+    if ($("roomsLiveCountPill")) {
+      $("roomsLiveCountPill").textContent = `直播中 ${liveCnt}`;
+      $("roomsLiveCountPill").classList.toggle("hidden", liveCnt <= 0);
+    }
+    if ($("roomsRecCountPill")) {
+      $("roomsRecCountPill").textContent = `录制中 ${recCnt}`;
+      $("roomsRecCountPill").classList.toggle("hidden", recCnt <= 0);
+    }
+    if ($("roomDeckToggleBtn")) {
+      $("roomDeckToggleBtn").classList.toggle("hidden", rooms.length <= 6);
+      $("roomDeckToggleBtn").textContent = state.roomsCollapsed ? `展开全部 (${rooms.length}) ▾` : "收起 ▴";
+    }
+    list.classList.toggle("collapsed", Boolean(state.roomsCollapsed));
 
-    if (!rooms.length) {
-      list.innerHTML = `<div class="room-tabs-empty">暂未添加直播间 · 在上方输入房间号点击「添加监控」或「定时 / 录制」</div>`;
+    const pf = state.roomPlatformFilter || "all";
+    const kw = (state.roomFilterKeyword || "").trim().toLowerCase();
+    const filtered = rooms.filter((r) => {
+      const isTt = isTikTokRoom(r);
+      if (pf === "tiktok" && !isTt) return false;
+      if (pf === "douyin" && isTt) return false;
+      if (kw) {
+        const hay = `${r.task?.alias || ""} ${r.room?.anchor_name || ""} ${r.live_id || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    // Memoize room deck DOM to prevent rebuilding & dropping clicks on unchanged 1.5s ticks!
+    const sig = `${state.activeRoomId}|${pf}|${kw}|${state.roomsCollapsed}|` + filtered.map((r) =>
+      `${r.live_id}:${r.status}:${r.task?.alias || r.room?.anchor_name || ""}:${r.stats?.current_viewers || 0}:${r.recording?.recording ? 1 : 0}:${r.pk?.active ? 1 : 0}:${r.ecom?.has_cart ? (r.ecom.session_sales || r.ecom.cart_total || 1) : 0}`
+    ).join(";");
+    if (sig === state._sigs.rooms) return;
+    state._sigs.rooms = sig;
+
+    if (!filtered.length) {
+      list.innerHTML = `<div class="room-tabs-empty">${rooms.length ? "没有匹配的监控房间" : "暂未添加直播间 · 在上方输入抖音房间号或 TikTok @用户名点击「添加监控」"}</div>`;
       return;
     }
 
-    list.innerHTML = rooms
+    list.innerHTML = filtered
       .map((r) => {
         const active = r.live_id === state.activeRoomId ? "active" : "";
         const name = r.task?.alias || r.room?.anchor_name || r.live_id;
+        const isTt = isTikTokRoom(r);
+        const platTag = isTt ? `<span class="plat-tag plat-tt">TT</span>` : `<span class="plat-tag plat-dy">抖音</span>`;
         const recDot = r.recording?.recording ? `<span class="rt-rec">●REC</span>` : "";
         const pkDot = r.pk?.active ? `<span class="rt-pk">⚔PK</span>` : "";
-        const ecomDot = r.ecom?.has_cart ? `<span class="rt-ecom">🛒${r.ecom.session_sales > 0 ? "+" + formatCompact(r.ecom.session_sales) : (r.ecom.cart_total || "")}</span>` : "";
-        const viewers = r.stats?.current_viewers > 0 ? `<span class="rt-num">${formatCompact(r.stats.current_viewers)}</span>` : "";
+        const ecomDot = r.ecom?.has_cart ? `<span class="rt-ecom">${r.ecom.is_local_life ? "🎟" : "🛒"}${r.ecom.session_sales > 0 ? "+" + formatCompact(r.ecom.session_sales) : (r.ecom.cart_total || "")}</span>` : "";
+        const viewers = r.stats?.current_viewers > 0 ? `<span class="rt-num">👁 ${formatCompact(r.stats.current_viewers)}</span>` : `<span>${escapeHtml(STATUS_LABELS[r.status] || r.status)}</span>`;
         return `
         <div class="room-tab ${active}" data-rid="${escapeHtml(r.live_id)}">
-          <span class="rt-dot st-${escapeHtml(r.status || "idle")}"></span>
-          <span>${escapeHtml(name)}</span>
-          ${pkDot}
-          ${ecomDot}
-          ${recDot}
-          ${viewers}
-          <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" data-remove-name="${escapeHtml(name)}" title="删除房间及数据">✕</button>
+          <div class="rt-row-top">
+            <span class="rt-dot st-${escapeHtml(r.status || "idle")}"></span>
+            ${platTag}
+            <span class="rt-name" title="${escapeHtml(name)} (${escapeHtml(r.live_id)})">${escapeHtml(name)}</span>
+            <button class="rt-close" data-remove="${escapeHtml(r.live_id)}" data-remove-name="${escapeHtml(name)}" title="删除房间及数据">✕</button>
+          </div>
+          <div class="rt-row-bot">
+            ${viewers}
+            <span class="rt-badges">${pkDot}${ecomDot}${recDot}</span>
+          </div>
         </div>`;
       })
       .join("");
-
-    list.querySelectorAll(".room-tab").forEach((el) => {
-      el.onclick = (e) => {
-        if (e.target.closest("[data-remove]")) return;
-        selectRoom(el.dataset.rid);
-      };
-    });
-    list.querySelectorAll("[data-remove]").forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        openDeleteRoomModal(btn.dataset.remove, btn.dataset.removeName || btn.dataset.remove);
-      };
-    });
   }
 
   function formatBytesSimple(bytes) {
@@ -645,8 +717,13 @@
     recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
 
     $("roomEditTaskBtn").disabled = false;
-    if ($("roomSvJumpBtn")) $("roomSvJumpBtn").disabled = false;
+    const isTt = isTikTokRoom(a);
+    if ($("roomSvJumpBtn")) {
+      $("roomSvJumpBtn").disabled = isTt;
+      $("roomSvJumpBtn").title = isTt ? "TikTok 直播暂不支持抖音短视频画像" : "一键分析该主播的短视频与受众画像";
+    }
     if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = false;
+    $("roomAnchor").textContent = `${isTt ? "[TikTok] " : ""}${a.room?.anchor_name || a.task?.alias || `直播间 ${a.live_id}`}`;
 
     // P0.1 Official Live Rankings & P0.2 Exact Anchor Followers on Room Banner
     const an = a.analytics || {};
@@ -711,6 +788,10 @@
         const titleHtml = p.detail_url
           ? `<a href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" class="ecom-prod-title">${escapeHtml(p.title)}</a>`
           : `<div class="ecom-prod-title">${escapeHtml(p.title)}</div>`;
+        const analyzeKey = p.detail_url || p.product_id || p.promotion_id || p.title || "";
+        const analyzeBtn = analyzeKey
+          ? `<button class="btn btn-ghost btn-xxs" data-prod-analyze="${escapeHtml(analyzeKey)}" data-prod-pid="${escapeHtml(p.product_id || p.promotion_id || "")}" data-prod-title="${escapeHtml(p.title || "")}" data-prod-price="${price}" data-prod-reg="${reg}" data-prod-sales="${sTot}" data-prod-cover="${escapeHtml(p.cover || "")}" style="margin-top:3px">🔍 商品分析</button>`
+          : "";
         const tags = [];
         if (p.campaign_label) tags.push(`<span class="ptag">${escapeHtml(p.campaign_label)}</span>`);
         if (Number(p.add_cart_count || 0) > 0) tags.push(`<span class="ptag ptag-green">加购 ${formatCompact(p.add_cart_count)}</span>`);
@@ -727,6 +808,7 @@
                 ${titleHtml}
                 ${p.elastic_title ? `<div class="sub-text">${escapeHtml(p.elastic_title)}</div>` : ""}
                 ${tagsHtml}
+                ${analyzeBtn}
               </div>
             </div>
           </td>
@@ -755,9 +837,13 @@
     const exp = d.explaining;
 
     const badge = $("ecomStatusBadge");
+    const isLife = Boolean(d.is_local_life);
     if (exp) {
-      badge.textContent = "● 正在讲解卖货";
+      badge.textContent = isLife ? "● 本地生活团购热推中" : "● 正在讲解卖货";
       badge.className = "badge badge-danger";
+    } else if (isLife) {
+      badge.textContent = "🎟 已挂本地生活团购";
+      badge.className = "badge badge-success";
     } else if (hasCart) {
       badge.textContent = `已挂小黄车`;
       badge.className = "badge badge-success";
@@ -767,8 +853,8 @@
     }
 
     $("ecomSummaryPill").textContent = hasCart
-      ? `${d.cart_total || products.length} 商品 · 本场 +${formatCompact(d.session_sales_units || 0)} 件 · ${formatYuan(d.session_est_gmv || 0)}`
-      : "当前直播间未检测到小黄车";
+      ? `${isLife ? "团购 " : ""}${d.cart_total || products.length} 商品 · 本场 +${formatCompact(d.session_sales_units || 0)} 件 · ${formatYuan(d.session_est_gmv || 0)}`
+      : "当前直播间未检测到小黄车或本地生活团购";
     if ($("cnt-ecom")) $("cnt-ecom").textContent = formatCompact(d.session_sales_units || d.cart_total || 0);
 
     $("ecomLoginTip").classList.toggle("hidden", !(d.need_login_cookie && hasCart));
@@ -829,32 +915,36 @@
       const showSegs = flt === "segments";
       if ($("ecomProductsTableWrap")) $("ecomProductsTableWrap").classList.toggle("hidden", showSegs);
       if ($("ecomSegmentsWrap")) $("ecomSegmentsWrap").classList.toggle("hidden", !showSegs);
-      if (showSegs) {
-        const segs = d.explain_segments || [];
-        $("ecomSegmentsBody").innerHTML = !segs.length
-          ? `<tr><td colspan="7" class="empty-mini">暂无商品讲解切片记录（主播切换讲解商品后自动记录每段时长与转化）</td></tr>`
-          : segs.map((s) => `
-            <tr class="${s.is_active ? "pk-row-live" : ""}">
-              <td class="mono-text">${escapeHtml(s.start_str || "-")} ~ ${escapeHtml(s.end_str || "-")}</td>
-              <td><strong>${s.index > 0 ? "#" + s.index + " " : ""}${escapeHtml(s.title || "-")}</strong><div class="sub-text">¥${Number(s.price || 0).toFixed(2)}</div></td>
-              <td class="mono-text" style="text-align:right">${formatMinSec(s.duration_sec || 0)}</td>
-              <td class="mono-text" style="text-align:right">${formatCompact(s.viewers_avg || 0)} / ${formatCompact(s.viewers_peak || 0)}</td>
-              <td class="mono-text ${s.sales_delta > 0 ? "pk-diff-pos" : ""}" style="text-align:right">${s.sales_delta > 0 ? "+" + s.sales_delta : "0"} 件</td>
-              <td class="mono-text text-accent" style="text-align:right;font-weight:600">${s.gmv_delta > 0 ? formatYuan(s.gmv_delta) : "-"}</td>
-              <td class="mono-text" style="text-align:right">${s.gmv_per_min > 0 ? formatYuan(s.gmv_per_min) + "/分" : "-"}</td>
-            </tr>`).join("");
-      } else {
-        const filtered = products.filter((p) => {
-          if (flt === "hot" && !(p.sales_total > 0 || p.session_sales_delta > 0 || p.is_explaining)) return false;
-          if (flt === "instock" && p.sold_out) return false;
-          if (flt === "soldout" && !p.sold_out) return false;
-          if (kw) {
-            const t = `${p.title || ""} ${p.elastic_title || ""} ${(p.sell_points || []).join(" ")}`.toLowerCase();
-            if (!t.includes(kw)) return false;
-          }
-          return true;
-        });
-        $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, "暂无匹配的小黄车商品");
+      const ecomSig = `${state.activeRoomId}|${flt}|${kw}|${d.last_sync_at || ""}|${products.length}|${d.session_sales_units || 0}|${exp?.promotion_id || ""}|${(d.explain_segments || []).length}`;
+      if (ecomSig !== state._sigs.ecom) {
+        state._sigs.ecom = ecomSig;
+        if (showSegs) {
+          const segs = d.explain_segments || [];
+          $("ecomSegmentsBody").innerHTML = !segs.length
+            ? `<tr><td colspan="7" class="empty-mini">暂无商品讲解切片记录（主播切换讲解商品后自动记录每段时长与转化）</td></tr>`
+            : segs.map((s) => `
+              <tr class="${s.is_active ? "pk-row-live" : ""}">
+                <td class="mono-text">${escapeHtml(s.start_str || "-")} ~ ${escapeHtml(s.end_str || "-")}</td>
+                <td><strong>${s.index > 0 ? "#" + s.index + " " : ""}${escapeHtml(s.title || "-")}</strong><div class="sub-text">¥${Number(s.price || 0).toFixed(2)}</div></td>
+                <td class="mono-text" style="text-align:right">${formatMinSec(s.duration_sec || 0)}</td>
+                <td class="mono-text" style="text-align:right">${formatCompact(s.viewers_avg || 0)} / ${formatCompact(s.viewers_peak || 0)}</td>
+                <td class="mono-text ${s.sales_delta > 0 ? "pk-diff-pos" : ""}" style="text-align:right">${s.sales_delta > 0 ? "+" + s.sales_delta : "0"} 件</td>
+                <td class="mono-text text-accent" style="text-align:right;font-weight:600">${s.gmv_delta > 0 ? formatYuan(s.gmv_delta) : "-"}</td>
+                <td class="mono-text" style="text-align:right">${s.gmv_per_min > 0 ? formatYuan(s.gmv_per_min) + "/分" : "-"}</td>
+              </tr>`).join("");
+        } else {
+          const filtered = products.filter((p) => {
+            if (flt === "hot" && !(p.sales_total > 0 || p.session_sales_delta > 0 || p.is_explaining)) return false;
+            if (flt === "instock" && p.sold_out) return false;
+            if (flt === "soldout" && !p.sold_out) return false;
+            if (kw) {
+              const t = `${p.title || ""} ${p.elastic_title || ""} ${(p.sell_points || []).join(" ")}`.toLowerCase();
+              if (!t.includes(kw)) return false;
+            }
+            return true;
+          });
+          $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, isLife ? "暂无捕获到的本地生活团购商品（等待实时团购卖点推送）" : "暂无匹配的小黄车商品");
+        }
       }
     }
   }
@@ -1232,10 +1322,17 @@
       }
     }
 
-    $("pkHistoryBody").innerHTML = renderPkRowsHtml(matches, "暂无 PK 场次记录（连麦开打 PK 后每场将自动分开记录在此）");
-    wirePkDeleteButtons($("pkHistoryBody"), (res) => {
-      if (res.pk && state.active) { state.active.pk = res.pk; renderPkDashboard(res.pk); }
-    });
+    if (showTable) {
+      const pkSig = `${state.activeRoomId}|${matches.length}|${matches[0]?.battle_id || ""}|${matches[0]?.self_score || 0}|${matches[0]?.opponent_score || 0}|${matches[0]?.status || ""}`;
+      if (pkSig !== state._sigs.pk) {
+        state._sigs.pk = pkSig;
+        $("pkHistoryBody").innerHTML = renderPkRowsHtml(matches, "暂无 PK 场次记录（连麦开打 PK 后每场将自动分开记录在此）");
+        wirePkDeleteButtons($("pkHistoryBody"), (res) => {
+          state._sigs.pk = "";
+          if (res.pk && state.active) { state.active.pk = res.pk; renderPkDashboard(res.pk); }
+        });
+      }
+    }
   }
 
   function renderStats(st) {
@@ -1293,41 +1390,51 @@
       $("giftFocusMeta").textContent = `礼物 ${formatCompact(st.gift_units || 0)} 件 · 新增 ${formatCompact(st.total_diamonds || 0)} 音浪 · 粉丝团 ${formatCompact(fcEvents)} 条`;
     }
 
-    const gifters = st.top_gifters || [];
-    const rkCount = Number(st.ranklist_count || gifters.length || 0);
-    $("rankCountBadge").textContent = `送礼 ${gifterCount}人`;
-    $("rankCountBadge").title = `去重送礼人数：${gifterCount} 人（在线榜共 ${rkCount} 人，已排除 0 音浪观众）`;
-    $("rankHiddenTip").classList.toggle("hidden", !(st.ranklist_score_hidden && rkCount > 0));
+    const gifters = (st.top_gifters || []).filter((g) => Number(g.score ?? g.diamonds ?? 0) > 0);
+    const rkCount = gifters.length;
+    $("rankCountBadge").textContent = `当场 ${gifterCount}人`;
+    $("rankCountBadge").title = `当场直播去重送礼人数：${gifterCount} 人（仅统计当场直播有实际音浪贡献的观众）`;
+    $("rankHiddenTip").classList.toggle("hidden", !(st.ranklist_score_hidden && !isTikTokRoom(state.active)));
 
-    const gl = $("gifterList");
-    if (!gifters.length) {
-      gl.innerHTML = `<div class="empty-mini">连接直播间后自动获取真实贡献榜</div>`;
-    } else {
-      gl.innerHTML = gifters
-        .slice(0, 30)
-        .map((g, idx) => {
-          const rankNo = g.display_rank || g.rank || idx + 1;
-          const sc = Number(g.score ?? g.diamonds ?? 0);
-          const scLabel = sc > 0 ? `${formatCompact(sc)} 音浪` : st.ranklist_score_hidden ? "已隐藏" : "0 音浪";
-          const rmbHint = sc > 0 ? `<span class="gifter-rmb">¥${(sc / 10).toFixed(1)}</span>` : "";
-          const lvBadge = Number(g.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${g.pay_level}</span>` : "";
-          return `
-          <div class="gifter-item">
-            <div class="gifter-left">
-              <span class="gifter-rank r${rankNo <= 3 ? rankNo : ""}">${rankNo}</span>
-              ${lvBadge}
-              <span class="gifter-name" title="${escapeHtml(g.nickname)}">${escapeHtml(g.nickname)}</span>
-            </div>
-            <div class="gifter-right">
-              <span class="gifter-val">${escapeHtml(scLabel)}</span>
-              ${rmbHint}
-            </div>
-          </div>`;
-        })
-        .join("");
+    const rkSig = `${state.activeRoomId}|${st.ranklist_score_hidden ? 1 : 0}|` + gifters.slice(0, 30).map((g) => `${g.user_id || g.nickname}:${g.score ?? g.diamonds ?? 0}`).join(",");
+    if (rkSig !== state._sigs.rank) {
+      state._sigs.rank = rkSig;
+      const gl = $("gifterList");
+      if (!gifters.length) {
+        gl.innerHTML = `<div class="empty-mini">当场直播暂未产生送礼贡献</div>`;
+      } else {
+        gl.innerHTML = gifters
+          .slice(0, 30)
+          .map((g, idx) => {
+            const rankNo = g.display_rank || g.rank || idx + 1;
+            const sc = Number(g.score ?? g.diamonds ?? 0);
+            const unitTxt = isTikTokRoom(state.active) ? "币" : "音浪";
+            const scLabel = `${formatCompact(sc)} ${unitTxt}`;
+            const rmbHint = !isTikTokRoom(state.active) && sc > 0 ? `<span class="gifter-rmb">¥${(sc / 10).toFixed(1)}</span>` : "";
+            const lvBadge = Number(g.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${g.pay_level}</span>` : "";
+            return `
+            <div class="gifter-item">
+              <div class="gifter-left">
+                <span class="gifter-rank r${rankNo <= 3 ? rankNo : ""}">${rankNo}</span>
+                ${lvBadge}
+                <span class="gifter-name" title="${escapeHtml(g.nickname)}">${escapeHtml(g.nickname)}</span>
+              </div>
+              <div class="gifter-right">
+                <span class="gifter-val">${escapeHtml(scLabel)}</span>
+                ${rmbHint}
+              </div>
+            </div>`;
+          })
+          .join("");
+      }
     }
 
-    if (state.activeView === "monitor") drawLiveChart();
+    const tr = st.trend || [];
+    const trSig = `${state.activeRoomId}|${state.trendCollapsed ? 1 : 0}|${tr.length}|${tr.length ? tr[tr.length - 1].ts : 0}`;
+    if (state.activeView === "monitor" && !state.trendCollapsed && trSig !== state._sigs.trend) {
+      state._sigs.trend = trSig;
+      drawLiveChart();
+    }
   }
 
   function renderOverviewGrid() {
@@ -1348,14 +1455,17 @@
           : r.pk?.total_matches > 0
             ? `<span class="pill-muted">PK ${r.pk.total_matches}场 (${r.pk.wins || 0}胜${r.pk.losses || 0}负)</span>`
             : "";
+        const isTt = isTikTokRoom(r);
+        const platTag = isTt ? `<span class="plat-tag plat-tt">TikTok</span>` : `<span class="plat-tag plat-dy">抖音</span>`;
         const ecomTag = r.ecom?.has_cart
-          ? `<span class="rt-ecom">🛒 ${r.ecom.session_gmv > 0 ? formatYuan(r.ecom.session_gmv) : `${r.ecom.cart_total || 0}品`}</span>`
+          ? `<span class="rt-ecom">${r.ecom.is_local_life ? "🎟" : "🛒"} ${r.ecom.session_gmv > 0 ? formatYuan(r.ecom.session_gmv) : `${r.ecom.cart_total || 0}品`}</span>`
           : "";
         return `
         <div class="cl-card ov-card" data-jump="${escapeHtml(r.live_id)}">
           <div class="section-head" style="margin-bottom:6px">
             <div class="head-inline">
               <span class="rt-dot st-${escapeHtml(r.status || "idle")}"></span>
+              ${platTag}
               <strong>${escapeHtml(name)}</strong>
               ${pkTag}
               ${ecomTag}
@@ -1996,7 +2106,7 @@
       .join("");
 
     tbody.querySelectorAll("[data-play]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const id = btn.dataset.play;
         state.playingRecId = id;
         $("playerModalTitle").textContent = btn.dataset.title || "视频预览";
@@ -2007,28 +2117,6 @@
         v.src = `/api/recordings/${id}/stream`;
         $("videoPlayerModal").classList.remove("hidden");
         v.play().catch(() => {});
-
-        // Load auto-captured highlight timestamps for this recording
-        $("playerHighlightsMeta").textContent = "加载高光节点中...";
-        $("playerHighlightChips").innerHTML = "";
-        try {
-          const hl = await apiGet(`/api/recordings/${id}/highlights`);
-          const items = hl.highlights || [];
-          $("playerHighlightsMeta").textContent = items.length ? `共 ${items.length} 个自动高光节点` : "本段录制暂未记录自动高光事件，仍可手动设起止时间切片";
-          $("playerHighlightChips").innerHTML = items.map((h) =>
-            `<button class="hl-chip" data-seek="${h.offset_sec}" title="${escapeHtml(h.detail || h.label)}"><span class="mono-text">${formatMinSec(h.offset_sec)}</span> ${escapeHtml(h.label)}</button>`
-          ).join("");
-          $("playerHighlightChips").querySelectorAll("[data-seek]").forEach((chip) => {
-            chip.onclick = () => {
-              const sec = Math.max(0, Number(chip.dataset.seek || 0));
-              v.currentTime = sec;
-              $("clipStartInput").value = String(Math.max(0, sec - 5));
-              v.play().catch(() => {});
-            };
-          });
-        } catch (_) {
-          $("playerHighlightsMeta").textContent = "可手动填写起始秒数进行无损 FFmpeg 切片";
-        }
       };
     });
 
@@ -2528,6 +2616,201 @@
     });
   }
 
+  // ---------- Product Link Analyzer (商品链接分析) ----------
+
+  async function loadProductReports() {
+    try {
+      const res = await apiGet("/api/product/reports");
+      state.prodReports = res.reports || [];
+      renderProductReportsList();
+    } catch (_) {}
+  }
+
+  async function runProductAnalysis(opts = {}) {
+    const input = (opts.input ?? $("prodQueryInput").value ?? "").trim();
+    if (!input) { showToast("请输入抖音商品链接、商品 ID 或关键词", "error"); return; }
+    const btn = $("prodAnalyzeBtn");
+    btn.disabled = true;
+    btn.textContent = "解析分析中...";
+    try {
+      const res = await apiPost("/api/product/analyze", {
+        input,
+        product_meta: opts.product_meta || null,
+      });
+      state.prodReport = res.report;
+      state.prodReports = res.reports || state.prodReports;
+      renderProductReport(res.report);
+      renderProductReportsList();
+      showToast("商品链接分析完成！", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "开始分析";
+    }
+  }
+
+  function renderProductReport(rep) {
+    if (!rep || !rep.product) return;
+    $("prodResultPane").classList.remove("hidden");
+    const p = rep.product;
+    const ps = rep.promotion_stats || {};
+    const srcs = (p.sources_used || []).map((s) => `<span class="badge badge-neutral">${escapeHtml(s)}</span>`).join(" ");
+    const btags = [...(p.benefit_tags || []), ...(p.sell_points || [])].slice(0, 6).map((t) => `<span class="ptag">${escapeHtml(t)}</span>`).join("");
+
+    $("prodHeroCard").innerHTML = `
+      ${p.cover ? `<img class="prod-cover-lg" src="${escapeHtml(p.cover)}" alt="" />` : `<div class="prod-cover-lg"></div>`}
+      <div class="prod-hero-info">
+        <div class="prod-hero-title">${escapeHtml(p.title || "-")}</div>
+        ${p.elastic_title ? `<div class="sub-text">${escapeHtml(p.elastic_title)}</div>` : ""}
+        <div class="prod-price-row">
+          <span class="prod-price-main">${p.price > 0 ? "¥" + Number(p.price).toFixed(2) : "价格待登录或直播间同步"}</span>
+          ${p.regular_price > p.price && p.regular_price > 0 ? `<span class="ecom-reg-price">原价 ¥${Number(p.regular_price).toFixed(2)}</span>` : ""}
+          ${p.discount_zhe > 0 ? `<span class="badge badge-warm">${p.discount_zhe} 折</span>` : ""}
+          ${p.sales_total > 0 ? `<span class="badge badge-success">监测累计已售 ${Number(p.sales_total).toLocaleString("zh-CN")} 件</span>` : ""}
+          ${p.est_total_gmv > 0 ? `<span class="badge badge-warm">估算 GMV ${formatYuan(p.est_total_gmv)}</span>` : ""}
+        </div>
+        <div class="head-inline" style="flex-wrap:wrap">
+          ${p.product_id ? `<span class="pill-muted mono-text">商品 ID: ${escapeHtml(p.product_id)}</span>` : ""}
+          ${p.shop_name ? `<span class="badge badge-neutral">店铺: ${escapeHtml(p.shop_name)}${p.shop_score > 0 ? ` (${p.shop_score})` : ""}</span>` : ""}
+          ${p.detail_url ? `<a class="btn btn-secondary btn-xxs" href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener">打开原商品页 ↗</a>` : ""}
+        </div>
+        ${btags ? `<div class="promo-tags-row">${btags}</div>` : ""}
+        <div class="head-inline" style="flex-wrap:wrap;margin-top:2px"><span class="sub-text">数据来源：</span>${srcs || '<span class="sub-text">官方公开接口</span>'}</div>
+        ${p.need_login_for_meta ? `<div class="sub-text" style="color:var(--accent)">提示：未配置有效抖音登录 Cookie 时，部分商品实时售价/店铺口碑接口会被平台拦截；配置 Cookie 或从监控中的直播间小黄车点击「🔍 商品分析」可呈现完整价格与销量。</div>` : ""}
+      </div>`;
+
+    $("prodKpiStrip").innerHTML = `
+      <div class="pk-stat-box"><span>关联带货/推广视频</span><strong>${ps.video_count || 0} 条</strong></div>
+      <div class="pk-stat-box"><span>参与推广达人数</span><strong>${ps.creator_count || 0} 位</strong></div>
+      <div class="pk-stat-box"><span>推广视频总赞 / 均赞</span><strong class="text-accent">${formatCompact(ps.total_digg || 0)} / ${formatCompact(ps.avg_digg || 0)}</strong></div>
+      <div class="pk-stat-box"><span>评论 / 收藏 / 分享</span><strong>${formatCompact(ps.total_comment || 0)} / ${formatCompact(ps.total_collect || 0)} / ${formatCompact(ps.total_share || 0)}</strong></div>`;
+
+    // Live-room historical monitoring match
+    const lh = rep.live_history || [];
+    $("prodLiveHistoryCard").classList.toggle("hidden", !lh.length);
+    if (lh.length) {
+      $("prodLiveHistoryBody").innerHTML = lh.map((x) => `
+        <tr>
+          <td class="mono-text"><strong>${escapeHtml(x.live_id)}</strong></td>
+          <td class="mono-text text-accent" style="text-align:right">${x.price > 0 ? "¥" + Number(x.price).toFixed(2) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${x.sales_total > 0 ? x.sales_total.toLocaleString("zh-CN") + " 件" : "-"}</td>
+          <td class="mono-text pk-diff-pos" style="text-align:right">+${Number(x.session_sales_delta || 0).toLocaleString("zh-CN")}</td>
+          <td class="mono-text text-accent" style="text-align:right">${x.session_gmv > 0 ? formatYuan(x.session_gmv) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${x.explain_count || 0} 次</td>
+          <td class="mono-text">${escapeHtml(x.updated_at || "-")}</td>
+        </tr>`).join("");
+    }
+
+    // Official HD Detail Images Gallery
+    const imgs = p.detail_images || [];
+    $("prodGalleryCard").classList.toggle("hidden", !imgs.length);
+    if (imgs.length) {
+      $("prodGalleryMeta").textContent = `共抓取 ${imgs.length} 张官方详情高清图（点击新窗口看大图）`;
+      $("prodImgGallery").innerHTML = imgs.map((u) => `
+        <a class="prod-img-thumb" href="${escapeHtml(u)}" target="_blank" rel="noopener">
+          <img src="${escapeHtml(u)}" alt="" loading="lazy" />
+        </a>`).join("");
+    }
+
+    // Top Creators, Keywords, Hashtags
+    const creators = rep.top_creators || [];
+    $("prodCreatorsList").innerHTML = !creators.length
+      ? `<div class="empty-mini">暂无推广达人数据</div>`
+      : creators.map((c, i) => `
+        <div class="mini-feed-item">
+          <div class="mf-meta"><strong>#${i + 1} ${escapeHtml(c.author_name)}</strong><span class="mono-text text-accent">👍 ${formatCompact(c.total_digg)}</span></div>
+          <div class="sub-text">推广视频 ${c.video_count} 条 · 评论 ${formatCompact(c.total_comment)}${c.followers > 0 ? ` · 粉丝 ${formatCompact(c.followers)}` : ""}</div>
+        </div>`).join("");
+
+    const kws = rep.hot_keywords || [];
+    $("prodKeywordsCloud").innerHTML = !kws.length
+      ? `<div class="empty-mini">暂无卖点热词</div>`
+      : kws.map((w, i) => `<span class="wchip ${i < 5 ? "hot" : ""}">${escapeHtml(w.word)}<small>${w.count}</small></span>`).join("");
+
+    const hts = rep.hashtags || [];
+    $("prodHashtagsCloud").innerHTML = !hts.length
+      ? `<div class="empty-mini">暂无关联话题标签</div>`
+      : hts.map((h, i) => `<span class="wchip ${i < 4 ? "hot" : ""}">#${escapeHtml(h.tag)}<small>${h.count}</small></span>`).join("");
+
+    // Related Carry-Goods Videos
+    const vids = rep.related_videos || [];
+    const tbody = $("prodRelatedVideosBody");
+    if (!vids.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">暂未匹配到关联推广短视频</td></tr>`;
+    } else {
+      tbody.innerHTML = vids.map((v, idx) => `
+        <tr>
+          <td style="max-width:340px">
+            <div class="ecom-prod-cell">
+              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+              <div style="min-width:0">
+                <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(v.desc)}">${escapeHtml(v.desc || v.aweme_id)}</a>
+                <div class="sub-text"><span class="badge badge-neutral" style="padding:0 5px;font-size:10px">${escapeHtml(v.source_tag || "关联视频")}</span> · ${escapeHtml(v.create_str || "-")}</div>
+              </div>
+            </div>
+          </td>
+          <td><strong>${escapeHtml(v.author_name || "达人")}</strong></td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:600">${formatCompact(v.digg_count || 0)}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(v.comment_count || 0)}</td>
+          <td class="mono-text" style="text-align:right">${formatCompact(v.collect_count || 0)} / ${formatCompact(v.share_count || 0)}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <a class="btn btn-ghost btn-xxs" href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener">原视频 ↗</a>
+            <button class="btn btn-primary btn-xxs" data-prod-vid-idx="${idx}">深度拆解</button>
+          </td>
+        </tr>`).join("");
+      tbody.querySelectorAll("[data-prod-vid-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          const v = vids[Number(btn.dataset.prodVidIdx)];
+          if (!v) return;
+          switchView("shortvideo");
+          setSvMode("video");
+          $("svQueryInput").value = v.video_url || v.aweme_id;
+          runSvAnalysis({ forceMode: "video", input: v.aweme_id, video_meta: v });
+        };
+      });
+    }
+  }
+
+  function renderProductReportsList() {
+    const tbody = $("prodReportsBody");
+    if (!tbody) return;
+    const list = state.prodReports || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-mini">暂无历史商品分析报告</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map((r) => `
+      <tr>
+        <td><strong>${escapeHtml(r.title)}</strong></td>
+        <td class="mono-text sub-text">${escapeHtml(r.query_key)}</td>
+        <td class="mono-text">${escapeHtml(r.created_at)}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn btn-secondary btn-xxs" data-prod-open="${r.id}">查看</button>
+          <button class="btn btn-outline-danger btn-xxs" data-prod-del="${r.id}">删除</button>
+        </td>
+      </tr>`).join("");
+    tbody.querySelectorAll("[data-prod-open]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await apiGet(`/api/product/reports/${btn.dataset.prodOpen}`);
+          state.prodReport = res.report;
+          renderProductReport(res.report);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+    tbody.querySelectorAll("[data-prod-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await apiDelete(`/api/product/reports/${btn.dataset.prodDel}`);
+          state.prodReports = res.reports || [];
+          renderProductReportsList();
+          showToast("已删除该商品分析报告");
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
   // ---------- Admin Dashboard ----------
 
   async function loadAdminAll() {
@@ -2718,11 +3001,11 @@
 
     const kw = (state.rankSearch || "").trim().toLowerCase();
     const items = (rk.items || []).filter(
-      (it) => !kw || String(it.nickname || "").toLowerCase().includes(kw) || String(it.display_id || "").toLowerCase().includes(kw)
+      (it) => Number(it.score || 0) > 0 && (!kw || String(it.nickname || "").toLowerCase().includes(kw) || String(it.display_id || "").toLowerCase().includes(kw))
     );
     const tbody = $("rankTableBody");
     if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">暂无匹配贡献榜用户</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">当场直播暂无有音浪贡献的用户</td></tr>`;
       return;
     }
     tbody.innerHTML = items
@@ -2828,10 +3111,63 @@
       }
     };
 
-    // Sidebar navigation
-    document.querySelectorAll(".cl-nav-item[data-view]").forEach((btn) => {
+    // Sidebar & Mobile Bottom Dock navigation
+    document.querySelectorAll(".cl-nav-item[data-view], .mbn-item[data-view]").forEach((btn) => {
       btn.onclick = () => switchView(btn.dataset.view);
     });
+    // Single delegated listener on room deck so clicks are NEVER lost during ticks!
+    $("roomTabsList").onclick = (e) => {
+      const delBtn = e.target.closest("[data-remove]");
+      if (delBtn) {
+        e.stopPropagation();
+        openDeleteRoomModal(delBtn.dataset.remove, delBtn.dataset.removeName || delBtn.dataset.remove);
+        return;
+      }
+      const tab = e.target.closest(".room-tab[data-rid]");
+      if (tab) selectRoom(tab.dataset.rid);
+    };
+    document.querySelectorAll("#roomPlatformFilter .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.roomPlatformFilter = btn.dataset.rplat || "all";
+        document.querySelectorAll("#roomPlatformFilter .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        state._sigs.rooms = "";
+        renderRoomTabs();
+      };
+    });
+    if ($("roomFilterInput")) {
+      $("roomFilterInput").oninput = () => {
+        state.roomFilterKeyword = $("roomFilterInput").value;
+        state._sigs.rooms = "";
+        renderRoomTabs();
+      };
+    }
+    if ($("roomDeckToggleBtn")) {
+      $("roomDeckToggleBtn").onclick = () => {
+        state.roomsCollapsed = !state.roomsCollapsed;
+        state._sigs.rooms = "";
+        renderRoomTabs();
+      };
+    }
+    // Delegated quick-jump from live Ecom table rows to Product Link Analyzer
+    $("ecomProductsBody").onclick = (e) => {
+      const btn = e.target.closest("[data-prod-analyze]");
+      if (!btn) return;
+      const inp = btn.dataset.prodAnalyze || "";
+      switchView("product");
+      $("prodQueryInput").value = inp;
+      runProductAnalysis({
+        input: inp,
+        product_meta: {
+          product_id: btn.dataset.prodPid || "",
+          promotion_id: btn.dataset.prodPid || "",
+          title: btn.dataset.prodTitle || "",
+          price: Number(btn.dataset.prodPrice || 0),
+          regular_price: Number(btn.dataset.prodReg || 0),
+          sales_total: Number(btn.dataset.prodSales || 0),
+          cover: btn.dataset.prodCover || "",
+        },
+      });
+    };
     $("backToMonitorBtn").onclick = () => switchView("monitor");
     $("openSidebarBtn").onclick = () => { $("clSidebar").classList.add("open"); $("sidebarBackdrop").classList.remove("hidden"); };
     $("closeSidebarBtn").onclick = closeMobileSidebar;
@@ -2865,14 +3201,32 @@
 
     const quickAdd = async () => {
       const raw = $("roomInput").value.trim();
-      if (!raw) { showToast("请先输入抖音直播间号或链接", "error"); return; }
+      if (!raw) { showToast("请先输入抖音直播间号/链接 或 TikTok @用户名", "error"); return; }
+      const btn = $("quickAddBtn");
+      btn.disabled = true;
+      btn.textContent = "添加中...";
       try {
         const res = await apiPost("/api/rooms/add", { room: raw, auto_start: true });
         $("roomInput").value = "";
         state.rooms = res.rooms || [];
-        selectRoom(res.room.live_id);
-        showToast(`已添加并启动监控：${res.room.live_id}`, "success");
-      } catch (err) { showToast(err.message, "error"); }
+        state.activeRoomId = res.room.live_id;
+        state.active = res.room;
+        state.events = [];
+        resetRenderSigs();
+        renderRoomTabs();
+        renderActiveRoom();
+        rebuildFeeds();
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(JSON.stringify({ action: "select_room", room_id: res.room.live_id }));
+        }
+        if (state.activeView !== "monitor") switchView("monitor");
+        showToast(`已添加并启动监控：${res.room.room?.anchor_name || res.room.live_id}`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "添加监控";
+      }
     };
     $("quickAddBtn").onclick = quickAdd;
     $("roomInput").addEventListener("keydown", (e) => { if (e.key === "Enter") quickAdd(); });
@@ -3329,6 +3683,11 @@
       state.hbSearch = $("hbSearchInput").value;
       renderHotBoard();
     };
+
+    // Product Link Analyzer controls
+    if ($("prodAnalyzeBtn")) $("prodAnalyzeBtn").onclick = () => runProductAnalysis();
+    if ($("prodQueryInput")) $("prodQueryInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runProductAnalysis(); });
+    if ($("prodRefreshReportsBtn")) $("prodRefreshReportsBtn").onclick = loadProductReports;
 
     // Video Player Lossless FFmpeg Clip controls
     $("clipUseCurrentBtn").onclick = () => {

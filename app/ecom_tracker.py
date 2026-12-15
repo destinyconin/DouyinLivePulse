@@ -88,6 +88,8 @@ class EcomTracker:
         self._lock = threading.RLock()
 
         self.has_cart: bool = False
+        self.is_local_life: bool = False
+        self.agg_card_id: str = ""
         self.cart_total: int = 0
         self.need_login_cookie: bool = False
         self.explaining_promotion_id: str = ""
@@ -244,15 +246,183 @@ class EcomTracker:
 
     # ---------- Ingestion Hooks ----------
 
-    def ingest_ssr_cart(self, has_commerce_goods: bool, room_cart: dict[str, Any] | None) -> None:
+    def ingest_ssr_cart(
+        self,
+        has_commerce_goods: bool,
+        room_cart: dict[str, Any] | None,
+        toolbar_data: dict[str, Any] | None = None,
+    ) -> None:
         rc = room_cart if isinstance(room_cart, dict) else {}
         contain = bool(has_commerce_goods) or bool(rc.get("contain_cart")) or int(rc.get("show_cart") or 0) > 0
         total = int(rc.get("total") or 0)
+
+        # Detect Local Life Groupon (本地生活团购，如星巴克/肯德基/瑞幸等 component_type==7 "团购")
+        found_life = False
+        found_agg_id = ""
+        tb = toolbar_data if isinstance(toolbar_data, dict) else {}
+        for ent in (tb.get("entrance_list") or []):
+            if not isinstance(ent, dict):
+                continue
+            ctype = int(ent.get("component_type") or 0)
+            etext = str(ent.get("text") or "").strip()
+            extra_s = str(ent.get("extra") or "")
+            if ctype == 7 or "团购" in etext or "agg_card_id" in extra_s or "life-live" in extra_s:
+                found_life = True
+                m_agg = re.search(r'"agg_card_id"\s*:\s*"?(\d+)"?', extra_s)
+                if m_agg:
+                    found_agg_id = m_agg.group(1)
+                break
+
         with self._lock:
+            if found_life:
+                self.is_local_life = True
+                self.has_cart = True
+                if found_agg_id:
+                    self.agg_card_id = found_agg_id
             if contain or total > 0:
                 self.has_cart = True
             if total > 0:
                 self.cart_total = total
+
+    def ingest_local_life_message(self, payload: dict[str, Any]) -> bool:
+        """
+        Parse Douyin Local Life Groupon live WS JSON (WebcastDataLifeLiveMessage),
+        used by Starbucks (星巴克), KFC, Luckin, hotels, restaurants, etc.
+        """
+        if not isinstance(payload, dict):
+            return False
+        now = time.time()
+        changed = False
+        emit_lines: list[tuple[str, dict[str, Any]]] = []
+
+        def _extract_img(obj: Any) -> str:
+            if isinstance(obj, str):
+                return obj.strip()
+            if isinstance(obj, dict):
+                ul = obj.get("url_list") or obj.get("urls") or []
+                if isinstance(ul, list) and ul:
+                    return str(ul[0] or "").strip()
+                if obj.get("url"):
+                    return str(obj["url"]).strip()
+            return ""
+
+        def _extract_price(raw_val: Any) -> float:
+            if raw_val is None or raw_val == "":
+                return 0.0
+            if isinstance(raw_val, (int, float)):
+                v = float(raw_val)
+                if v <= 0:
+                    return 0.0
+                # Douyin local-life integer prices >= 100 are usually in fen (e.g. 2990 -> ¥29.90)
+                return round(v / 100.0, 2) if isinstance(raw_val, int) and v >= 100 else round(v, 2)
+            return _parse_price_str(raw_val)
+
+        with self._lock:
+            self.is_local_life = True
+            self.has_cart = True
+            self.last_sync_at = datetime.now(BJ_TZ).strftime("%H:%M:%S")
+
+            # 1. selling_point: live purchase / hot-item pulse (e.g. {"product_id":"...","product_short_title":"星巴克红杯","user_list":[{"nickname":"S**"}]})
+            sp = payload.get("selling_point")
+            if isinstance(sp, dict):
+                pid = str(sp.get("product_id") or sp.get("groupon_id") or sp.get("card_id") or "").strip()
+                title = str(sp.get("product_short_title") or sp.get("product_title") or sp.get("title") or "").strip()
+                if pid or title:
+                    key_id = pid or f"life_{abs(hash(title)) % 10**10}"
+                    p = self._get_or_create_product(key_id)
+                    if pid:
+                        p["product_id"] = pid
+                    if title:
+                        p["title"] = title
+                    cov = _extract_img(sp.get("product_image") or sp.get("image") or sp.get("cover"))
+                    if cov:
+                        p["cover"] = cov
+                    pr = _extract_price(sp.get("actual_amount") or sp.get("price") or sp.get("discount_price") or sp.get("sale_price"))
+                    if pr > 0:
+                        p["price"] = pr
+                    opr = _extract_price(sp.get("origin_amount") or sp.get("origin_price") or sp.get("market_price"))
+                    if opr > 0:
+                        p["regular_price"] = opr
+                    if not p.get("campaign_label"):
+                        p["campaign_label"] = "本地生活团购"
+                    users = sp.get("user_list") or []
+                    buyer_cnt = max(1, len(users)) if isinstance(users, list) else 1
+                    buyer_nick = str((users[0] or {}).get("nickname") or "").strip() if (isinstance(users, list) and users and isinstance(users[0], dict)) else ""
+                    sp_type = int(sp.get("sp_type") or 0)
+                    # sp_type 8 / user_list indicates live buying /抢购 pulse
+                    if users or sp_type in (1, 2, 3, 8, 10):
+                        p["ws_order_units"] = int(p.get("ws_order_units") or 0) + buyer_cnt
+                        self.order_event_count += buyer_cnt
+                    # If no item is currently marked explaining, surface latest active local-life item
+                    if not self.explaining_promotion_id:
+                        self._mark_explaining_locked(key_id, announce=False)
+                    p["updated_ts"] = now
+                    self._recompute_product(p)
+                    self._dirty_pids.add(key_id)
+                    changed = True
+                    who = f"{buyer_nick} 等" if buyer_nick else "观众"
+                    emit_lines.append((
+                        f"🎟 团购动态：{p['title'] or key_id}（{who}正在抢购 ×{buyer_cnt}）",
+                        {"sub_type": "order", "promotion_id": key_id, "local_life": True},
+                    ))
+
+            # 2. Scan agg_card_operate_info / card_list / product_list / explain_card / shelf payloads
+            card_candidates: list[dict[str, Any]] = []
+            for k in ("agg_card_operate_info", "card_info", "product_info", "explain_card", "live_card", "data"):
+                val = payload.get(k)
+                if isinstance(val, dict):
+                    card_candidates.append(val)
+                    for sub_k in ("card_list", "product_list", "products", "items", "goods_list", "groupon_list"):
+                        arr = val.get(sub_k)
+                        if isinstance(arr, list):
+                            card_candidates.extend(x for x in arr if isinstance(x, dict))
+                elif isinstance(val, list):
+                    card_candidates.extend(x for x in val if isinstance(x, dict))
+            for top_arr_k in ("card_list", "product_list", "products", "items", "goods_list"):
+                arr = payload.get(top_arr_k)
+                if isinstance(arr, list):
+                    card_candidates.extend(x for x in arr if isinstance(x, dict))
+
+            for raw in card_candidates:
+                pid = str(raw.get("product_id") or raw.get("groupon_id") or raw.get("promotion_id") or raw.get("goods_id") or raw.get("card_id") or "").strip()
+                title = str(raw.get("title") or raw.get("product_title") or raw.get("product_short_title") or raw.get("name") or raw.get("card_title") or "").strip()
+                if not pid or pid == "0" or not title:
+                    continue
+                p = self._get_or_create_product(pid)
+                p["product_id"] = pid
+                p["title"] = title
+                cov = _extract_img(raw.get("cover") or raw.get("image") or raw.get("product_image") or raw.get("pic_url"))
+                if cov:
+                    p["cover"] = cov
+                pr = _extract_price(raw.get("actual_amount") or raw.get("price") or raw.get("min_price") or raw.get("sale_price") or raw.get("discount_price"))
+                if pr > 0:
+                    p["price"] = pr
+                opr = _extract_price(raw.get("origin_amount") or raw.get("origin_price") or raw.get("regular_price") or raw.get("market_price"))
+                if opr > 0:
+                    p["regular_price"] = opr
+                s_num = _parse_int_num(raw.get("sold_count") or raw.get("sale_num") or raw.get("sales") or raw.get("sold_num"))
+                if s_num > p["sales_total"]:
+                    p["sales_total"] = s_num
+                idx = int(raw.get("index") or raw.get("sort_index") or raw.get("card_index") or 0)
+                if idx > 0:
+                    p["index"] = idx
+                if not p.get("campaign_label"):
+                    p["campaign_label"] = "本地生活团购"
+                if raw.get("is_explaining") or int(raw.get("explain_status") or 0) == 1 or int(payload.get("message_type") or 0) in (1, 2):
+                    self._mark_explaining_locked(pid, announce=False)
+                p["updated_ts"] = now
+                self._recompute_product(p)
+                self._dirty_pids.add(pid)
+                changed = True
+
+            if self._products and self.cart_total < len(self._products):
+                self.cart_total = len(self._products)
+
+        for msg_txt, meta in emit_lines:
+            self._emit(msg_txt, meta=meta)
+        if changed:
+            self._persist_dirty(force=False)
+        return changed
 
     def ingest_promotions_page(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -701,6 +871,7 @@ class EcomTracker:
             sess_gmv = round(sum(float(p.get("session_gmv") or 0.0) for p in self._products.values()), 2)
             return {
                 "has_cart": self.has_cart,
+                "is_local_life": self.is_local_life,
                 "cart_total": max(self.cart_total, len(self._products)),
                 "session_sales": sess_units,
                 "session_gmv": sess_gmv,
@@ -776,10 +947,12 @@ class EcomTracker:
 
             return {
                 "has_cart": self.has_cart,
+                "is_local_life": self.is_local_life,
+                "agg_card_id": self.agg_card_id,
                 "cart_total": max(self.cart_total, len(items)),
                 "tracked_count": len(items),
                 "sold_out_count": sold_out_cnt,
-                "need_login_cookie": self.need_login_cookie,
+                "need_login_cookie": self.need_login_cookie and not self.is_local_life,
                 "explaining": explaining_item,
                 "session_sales_units": sess_units,
                 "session_est_gmv": round(sess_gmv, 2),

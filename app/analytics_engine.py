@@ -305,13 +305,6 @@ class LiveAnalyticsEngine:
         persist: bool = True,
     ) -> dict[str, Any]:
         now = time.time()
-        rec_id: int | None = None
-        rec_offset_sec: int = -1
-        if self._get_recording_offset:
-            try:
-                rec_id, rec_offset_sec = self._get_recording_offset()
-            except Exception:
-                rec_id, rec_offset_sec = None, -1
         ev = {
             "ts": round(now, 2),
             "time_str": datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S"),
@@ -319,8 +312,8 @@ class LiveAnalyticsEngine:
             "label": label[:48],
             "detail": detail[:140],
             "viewers": int(viewers or self._last_viewer_val or 0),
-            "rec_id": rec_id,
-            "rec_offset_sec": int(rec_offset_sec),
+            "rec_id": None,
+            "rec_offset_sec": -1,
         }
         with self._lock:
             self.timeline_events.append(ev)
@@ -410,35 +403,18 @@ class LiveAnalyticsEngine:
         now = time.time()
         cv = max(0, int(current_viewers or 0))
         tv = max(0, int(total_viewers or 0))
-        spike_event: tuple[int, int] | None = None
-        gmv_event: float | None = None
         with self._lock:
             if tv > 0 and self._initial_total_viewers < 0:
                 self._initial_total_viewers = tv
             if self._last_viewer_sample_ts > 0 and cv > 0:
                 dt = min(30.0, max(0.0, now - self._last_viewer_sample_ts))
                 self._viewer_seconds_integral += ((self._last_viewer_val + cv) * 0.5) * dt
-            # Detect viewer surge highlight (>35% jump and >=+80 viewers, cooldown 120s)
-            if self._peak_viewer_for_spike > 0 and cv >= max(100, int(self._peak_viewer_for_spike * 1.35)) and (cv - self._peak_viewer_for_spike) >= 80:
-                if (now - self._last_spike_ts) >= 120.0:
-                    spike_event = (self._peak_viewer_for_spike, cv)
-                    self._last_spike_ts = now
             if cv > self._peak_viewer_for_spike:
                 self._peak_viewer_for_spike = cv
             if self.active_lottery and cv > 0:
                 self.active_lottery["viewers_peak"] = max(int(self.active_lottery.get("viewers_peak") or 0), cv)
-            # Detect GMV milestone burst (every ¥5,000 / ¥20,000 / ¥50,000)
-            if session_gmv >= 5000 and session_gmv >= self._last_gmv_milestone + (5000 if session_gmv < 20000 else 20000):
-                self._last_gmv_milestone = session_gmv
-                gmv_event = session_gmv
             self._last_viewer_sample_ts = now
             self._last_viewer_val = cv
-
-        if spike_event:
-            prev_v, cur_v = spike_event
-            self.record_timeline_event("viewer_spike", f"📈 在线飙升至 {cur_v:,}", f"在线人数从 {prev_v:,} 飙升至 {cur_v:,}", viewers=cur_v)
-        if gmv_event is not None:
-            self.record_timeline_event("gmv_burst", f"💰 估算GMV突破 ¥{gmv_event:,.0f}", f"本场小黄车估算成交额达 ¥{gmv_event:,.1f}", viewers=cv)
 
     # ---------- P0.3 WRDS Lucky Bag (福袋) ----------
 
