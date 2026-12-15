@@ -56,7 +56,7 @@ class UserConfigManager:
         snap["has_douyin_login"] = any(k in ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "uid_tt="))
         snap["has_tiktok_cookie"] = bool(tt_ck)
         snap["tiktok_cookie_length"] = len(tt_ck)
-        snap["has_tiktok_login"] = any(k in tt_ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "uid_tt="))
+        snap["has_tiktok_login"] = any(k in tt_ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "sid_guard=", "uid_tt=", "uid_tt_ss="))
         detected_ff = detect_ffmpeg_binary(snap["recorder"].get("ffmpeg_path", ""))
         snap["recorder"]["resolved_ffmpeg"] = detected_ff
         snap["recorder"]["ffmpeg_available"] = bool(detected_ff)

@@ -79,6 +79,7 @@
     unreadWhilePaused: 0,
     ws: null,
     wsRetryTimer: null,
+    wsPingTimer: null,
     ranklistData: null,
     rankSearch: "",
     editingRoomId: "",
@@ -112,6 +113,28 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function safeImgUrl(url) {
+    const u = String(url || "").trim();
+    if (!u) return "";
+    const low = u.toLowerCase();
+    // Proxy .heic/.heif (e.g. Starbucks local-life groupon images) through server-side HEIC->JPEG transcoder
+    if (low.includes(".heic") || low.includes(".heif") || low.includes("user-heic") || low.includes("life-live-marketing-tool")) {
+      return `/api/img_proxy?url=${encodeURIComponent(u)}`;
+    }
+    return u;
+  }
+
+  function getSavedRoomId() {
+    try { return String(localStorage.getItem("pulse_active_room") || "").trim(); } catch (_) { return ""; }
+  }
+
+  function saveRoomId(rid) {
+    try {
+      if (rid) localStorage.setItem("pulse_active_room", String(rid));
+      else localStorage.removeItem("pulse_active_room");
+    } catch (_) {}
   }
 
   function formatCompact(n) {
@@ -172,9 +195,14 @@
   // ---------- Auth Flow ----------
 
   function enterAuthScreen() {
+    if (state.wsPingTimer) {
+      clearInterval(state.wsPingTimer);
+      state.wsPingTimer = null;
+    }
     if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
+      const oldWs = state.ws;
       state.ws = null;
+      try { oldWs.close(); } catch (_) {}
     }
     if (state.wsRetryTimer) {
       clearTimeout(state.wsRetryTimer);
@@ -271,14 +299,32 @@
       clearTimeout(state.wsRetryTimer);
       state.wsRetryTimer = null;
     }
-    if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
+    if (state.wsPingTimer) {
+      clearInterval(state.wsPingTimer);
+      state.wsPingTimer = null;
     }
+    if (state.ws) {
+      const oldWs = state.ws;
+      state.ws = null;
+      try { oldWs.close(); } catch (_) {}
+    }
+    const wantRid = state.activeRoomId || getSavedRoomId() || "";
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const wsUrl = `${proto}//${location.host}/ws${wantRid ? `?room_id=${encodeURIComponent(wantRid)}` : ""}`;
+    const ws = new WebSocket(wsUrl);
     state.ws = ws;
 
+    ws.onopen = () => {
+      if (state.ws !== ws) return;
+      state.wsPingTimer = setInterval(() => {
+        if (state.ws === ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send("ping"); } catch (_) {}
+        }
+      }, 25000);
+    };
+
     ws.onmessage = (e) => {
+      if (state.ws !== ws) return;
       if (e.data === "pong") return;
       try {
         const msg = JSON.parse(e.data);
@@ -289,18 +335,41 @@
           if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); }
           if (d.config) state.config = d.config;
           state.rooms = d.rooms || [];
-          state.activeRoomId = d.active_room_id || "";
-          state.active = d.active || null;
-          state.events = Array.isArray(d.history) ? d.history : [];
-          applyConfigUI();
-          renderRoomTabs();
-          renderActiveRoom();
-          rebuildFeeds();
+
+          const prevRid = state.activeRoomId || getSavedRoomId() || "";
+          const prevStillExists = Boolean(prevRid && state.rooms.some((r) => r.live_id === prevRid));
+          const isSameRoomReconnect = Boolean(
+            prevStillExists && d.active_room_id === prevRid && state.active && state.active.live_id === prevRid
+          );
+
+          if (isSameRoomReconnect) {
+            // Seamless reconnect on the same room: preserve scroll position & loaded feed without jumping!
+            state.active = d.active || state.active;
+            applyConfigUI();
+            renderRoomTabs();
+            renderActiveRoom();
+          } else if (prevStillExists && d.active_room_id !== prevRid) {
+            // Never jump back to the first room if the user's selected room still exists
+            state.activeRoomId = prevRid;
+            applyConfigUI();
+            renderRoomTabs();
+            selectRoom(prevRid);
+          } else {
+            state.activeRoomId = d.active_room_id || "";
+            saveRoomId(state.activeRoomId);
+            state.active = d.active || null;
+            state.events = Array.isArray(d.history) ? d.history : [];
+            applyConfigUI();
+            renderRoomTabs();
+            renderActiveRoom();
+            rebuildFeeds();
+          }
           if (state.activeView === "overview") renderOverviewGrid();
         } else if (msg.kind === "room_selected") {
           const d = msg.data;
           if (d.active_room_id && state.activeRoomId && d.active_room_id !== state.activeRoomId) return;
           state.activeRoomId = d.active_room_id || "";
+          saveRoomId(state.activeRoomId);
           state.active = d.active || null;
           state.events = Array.isArray(d.history) ? d.history : [];
           state.pendingEvents = [];
@@ -310,13 +379,18 @@
           rebuildFeeds();
         } else if (msg.kind === "tick") {
           const d = msg.data;
-          state.rooms = d.rooms || [];
-          if (state.activeRoomId && !state.rooms.some((r) => r.live_id === state.activeRoomId)) {
-            state.activeRoomId = state.rooms[0]?.live_id || "";
+          const nextRooms = Array.isArray(d.rooms) ? d.rooms : null;
+          if (nextRooms) state.rooms = nextRooms;
+          if (state.activeRoomId && nextRooms && nextRooms.length > 0 && !nextRooms.some((r) => r.live_id === state.activeRoomId)) {
+            state.activeRoomId = nextRooms[0]?.live_id || "";
+            saveRoomId(state.activeRoomId);
             if (state.activeRoomId) selectRoom(state.activeRoomId);
-            else { state.active = null; state.events = []; resetRenderSigs(); rebuildFeeds(); }
-          } else if (d.active_room_id === state.activeRoomId) {
-            state.active = d.active || null;
+          } else if (state.activeRoomId && nextRooms && nextRooms.length === 0) {
+            state.activeRoomId = "";
+            saveRoomId("");
+            state.active = null; state.events = []; resetRenderSigs(); rebuildFeeds();
+          } else if (d.active_room_id === state.activeRoomId && d.active) {
+            state.active = d.active;
           }
           renderRoomTabs();
           if (state.activeView === "monitor") renderActiveRoom();
@@ -325,6 +399,7 @@
           state.rooms = msg.rooms || [];
           if (msg.removed_room_id && state.activeRoomId === msg.removed_room_id) {
             state.activeRoomId = msg.next_room_id || "";
+            saveRoomId(state.activeRoomId);
             if (state.activeRoomId) selectRoom(state.activeRoomId);
             else { state.active = null; state.events = []; renderActiveRoom(); rebuildFeeds(); }
           }
@@ -344,6 +419,11 @@
     };
 
     ws.onclose = () => {
+      if (state.ws !== ws) return;
+      if (state.wsPingTimer) {
+        clearInterval(state.wsPingTimer);
+        state.wsPingTimer = null;
+      }
       if (state.user) {
         state.wsRetryTimer = setTimeout(connectWebSocket, 2000);
       }
@@ -363,6 +443,7 @@
     if (!rid) return;
     const changed = state.activeRoomId !== rid;
     state.activeRoomId = rid;
+    saveRoomId(rid);
 
     // Optimistic zero-lag UI switch: immediately toggle active card highlight & preview cached summary!
     const list = $("roomTabsList");
@@ -823,7 +904,7 @@
             ? `<span class="badge badge-neutral">已抢光</span>`
             : `<span class="badge badge-success">在售</span>`;
         const thumb = p.cover
-          ? `<img class="ecom-thumb" src="${escapeHtml(p.cover)}" alt="" loading="lazy" />`
+          ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(p.cover))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'" />`
           : `<div class="ecom-thumb"></div>`;
         const titleHtml = p.detail_url
           ? `<a href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" class="ecom-prod-title">${escapeHtml(p.title)}</a>`
@@ -853,7 +934,9 @@
             </div>
           </td>
           <td class="mono-text" style="text-align:right;white-space:nowrap">
-            <strong class="text-accent">${price > 0 ? "¥" + price.toFixed(2) : "-"}</strong>
+            <button type="button" class="ecom-price-edit-btn ${price > 0 ? "" : "empty"}" data-edit-price-pid="${escapeHtml(p.promotion_id || p.product_id || "")}" data-edit-price-cur="${price}" data-edit-price-reg="${reg}" data-edit-price-title="${escapeHtml(p.title || "")}" title="点击手动补录或校准单价以自动估算 GMV">
+              ${price > 0 ? "¥" + price.toFixed(2) : "填价 ✎"}
+            </button>
             ${reg > price && reg > 0 ? `<div class="ecom-reg-price">¥${reg.toFixed(2)}</div>` : ""}
           </td>
           <td>${stBadge}</td>
@@ -898,6 +981,7 @@
     if ($("cnt-ecom")) $("cnt-ecom").textContent = formatCompact(d.session_sales_units || d.cart_total || 0);
 
     $("ecomLoginTip").classList.toggle("hidden", !(d.need_login_cookie && hasCart));
+    if ($("ecomLocalLifeNote")) $("ecomLocalLifeNote").classList.toggle("hidden", !isLife);
     $("ecomKpiStrip").classList.toggle("hidden", !hasCart);
 
     if (hasCart) {
@@ -910,7 +994,12 @@
     $("ecomExplainBox").classList.toggle("hidden", !exp);
     if (exp) {
       const cov = $("ecomExplainCover");
-      cov.src = exp.cover || "";
+      const nextSrc = safeImgUrl(exp.cover || "");
+      if (cov.getAttribute("data-raw-src") !== (exp.cover || "")) {
+        cov.setAttribute("data-raw-src", exp.cover || "");
+        cov.style.visibility = "";
+        cov.src = nextSrc;
+      }
       cov.classList.toggle("hidden", !exp.cover);
       $("ecomExplainIndex").textContent = exp.index > 0 ? `#${exp.index}` : "讲解中";
       const hdr = $("ecomExplainHeader");
@@ -921,7 +1010,7 @@
       else lnk.classList.add("hidden");
       $("ecomExplainTitle").textContent = exp.title || "-";
       $("ecomExplainElastic").textContent = exp.elastic_title || (exp.buy_intention > 0 ? `当前购买意向 ${exp.buy_intention} 人` : "");
-      $("ecomExplainPrice").textContent = exp.price > 0 ? `¥${Number(exp.price).toFixed(2)}` : "售价待同步";
+      $("ecomExplainPrice").textContent = exp.price > 0 ? `¥${Number(exp.price).toFixed(2)}` : (isLife ? "App内见价（下方可填价）" : "售价待同步");
       const rp = $("ecomExplainRegPrice");
       if (exp.regular_price > exp.price && exp.regular_price > 0) {
         rp.textContent = `¥${Number(exp.regular_price).toFixed(2)}`;
@@ -955,9 +1044,14 @@
       const showSegs = flt === "segments";
       if ($("ecomProductsTableWrap")) $("ecomProductsTableWrap").classList.toggle("hidden", showSegs);
       if ($("ecomSegmentsWrap")) $("ecomSegmentsWrap").classList.toggle("hidden", !showSegs);
-      const ecomSig = `${state.activeRoomId}|${flt}|${kw}|${d.last_sync_at || ""}|${products.length}|${d.session_sales_units || 0}|${exp?.promotion_id || ""}|${(d.explain_segments || []).length}`;
+      // Do NOT include d.last_sync_at in ecomSig (it changes every second on active rooms and resets scroll!)
+      const ecomSig = `${state.activeRoomId}|${flt}|${kw}|${exp?.promotion_id || ""}|${(d.explain_segments || []).length}|` + products.slice(0, 100).map((p) =>
+        `${p.promotion_id}:${p.price}:${p.regular_price}:${p.sales_total}:${p.session_sales_delta}:${p.is_explaining ? 1 : 0}:${p.sold_out ? 1 : 0}:${(p.title || "").slice(0, 12)}`
+      ).join(",");
       if (ecomSig !== state._sigs.ecom) {
         state._sigs.ecom = ecomSig;
+        const wrapEl = $("ecomProductsTableWrap");
+        const prevScroll = wrapEl ? wrapEl.scrollTop : 0;
         if (showSegs) {
           const segs = d.explain_segments || [];
           $("ecomSegmentsBody").innerHTML = !segs.length
@@ -984,6 +1078,7 @@
             return true;
           });
           $("ecomProductsBody").innerHTML = renderEcomProductsRowsHtml(filtered, isLife ? "暂无捕获到的本地生活团购商品（等待实时团购卖点推送）" : "暂无匹配的小黄车商品");
+          if (wrapEl && prevScroll > 0) wrapEl.scrollTop = prevScroll;
         }
       }
     }
@@ -1447,6 +1542,7 @@
     if (rkSig !== state._sigs.rank) {
       state._sigs.rank = rkSig;
       const gl = $("gifterList");
+      const prevGlScroll = gl.scrollTop;
       if (!gifters.length) {
         gl.innerHTML = `<div class="empty-mini">当场直播暂未产生送礼贡献</div>`;
       } else {
@@ -1473,6 +1569,7 @@
             </div>`;
           })
           .join("");
+        if (prevGlScroll > 0) gl.scrollTop = prevGlScroll;
       }
     }
 
@@ -1652,10 +1749,11 @@
         if (isEventVisible(ev)) { mFrag.appendChild(buildEventRow(ev)); addedMain++; }
       }
       if (addedMain) {
+        const nearBottom = (mf.scrollHeight - mf.scrollTop - mf.clientHeight) < 100;
         mf.querySelector(".empty-state")?.remove();
         mf.appendChild(mFrag);
         while (mf.children.length > 350) mf.firstChild.remove();
-        if (!state.paused) mf.scrollTop = mf.scrollHeight;
+        if (!state.paused && nearBottom) mf.scrollTop = mf.scrollHeight;
         else {
           state.unreadWhilePaused += addedMain;
           $("jumpBottomBtn").textContent = `有 ${state.unreadWhilePaused} 条新消息 ↓`;
@@ -2312,7 +2410,7 @@
         <tr>
           <td style="max-width:300px">
             <div class="ecom-prod-cell">
-              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(v.cover))}" alt="" loading="lazy" />` : ""}
               <div style="min-width:0">
                 <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(v.desc || v.aweme_id)}</a>
                 <div class="sub-text">${escapeHtml(v.author_name || "")}${v.has_commerce || v.is_ads ? ` · <span class="text-accent">带货/广告</span>` : ""}${v.music_title ? ` · ♫ ${escapeHtml(v.music_title.slice(0, 14))}` : ""}</div>
@@ -2351,7 +2449,7 @@
 
     $("svVideoHeadCard").innerHTML = `
       <div class="ecom-prod-cell" style="align-items:flex-start;gap:14px">
-        ${v.cover ? `<img src="${escapeHtml(v.cover)}" style="width:74px;height:96px;border-radius:10px;object-fit:cover;flex-shrink:0" alt="" />` : ""}
+        ${v.cover ? `<img src="${escapeHtml(safeImgUrl(v.cover))}" style="width:74px;height:96px;border-radius:10px;object-fit:cover;flex-shrink:0" alt="" />` : ""}
         <div style="flex:1;min-width:200px">
           <div class="head-inline">
             <span class="badge badge-warm">短视频深度画像</span>
@@ -2525,7 +2623,7 @@
         <td>${hbRankBadgeHtml(v.rank || (idx + 1), false)}</td>
         <td style="max-width:340px">
           <div class="ecom-prod-cell">
-            ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+            ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(v.cover))}" alt="" loading="lazy" />` : ""}
             <div style="min-width:0">
               <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(v.desc)}">${escapeHtml(v.desc || v.aweme_id)}</a>
               <div class="sub-text">
@@ -2582,7 +2680,7 @@
           <td>${hbRankBadgeHtml(x.rank, x.is_top_pinned)}</td>
           <td>
             <div class="ecom-prod-cell">
-              ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(x.cover)}" alt="" loading="lazy" />` : ""}
+              ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(x.cover))}" alt="" loading="lazy" />` : ""}
               <div style="min-width:0">
                 <a href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600">${escapeHtml(x.word)}</a>
                 ${hbWordLabelHtml(x.label_text)}
@@ -2615,7 +2713,7 @@
             <td>${hbRankBadgeHtml(x.rank, false)}</td>
             <td>
               <div class="ecom-prod-cell">
-                ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(x.cover)}" alt="" loading="lazy" />` : ""}
+                ${x.cover ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(x.cover))}" alt="" loading="lazy" />` : ""}
                 <div style="min-width:0">
                   <a href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600">${escapeHtml(x.word)}</a>
                   <span class="hb-badge-tag new">上升中</span>
@@ -2746,7 +2844,7 @@
       tbody.innerHTML = rows.map((p, i) => {
         const rk = p.rank || i + 1;
         const thumb = p.cover
-          ? `<img class="pb-thumb" src="${escapeHtml(p.cover)}" alt="" loading="lazy" />`
+          ? `<img class="pb-thumb" src="${escapeHtml(safeImgUrl(p.cover))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'" />`
           : `<div class="pb-thumb" style="display:flex;align-items:center;justify-content:center;font-size:16px">🛍️</div>`;
         const tagsHtml = [
           `<span class="pb-tag">${escapeHtml(p.category_label || "综合好物")}</span>`,
@@ -2948,7 +3046,7 @@
             state.rooms = res.rooms || state.rooms;
             renderRoomTabs();
             showToast(`已将「${aname}」加入实时监控！`, "success");
-            selectRoom(res.live_id || wrid);
+            selectRoom(res.room?.live_id || res.live_id || wrid);
           } catch (err) {
             showToast(err.message, "error");
             btn.disabled = false;
@@ -3069,7 +3167,7 @@
     const btags = [...(p.benefit_tags || []), ...(p.sell_points || [])].slice(0, 6).map((t) => `<span class="ptag">${escapeHtml(t)}</span>`).join("");
 
     $("prodHeroCard").innerHTML = `
-      ${p.cover ? `<img class="prod-cover-lg" src="${escapeHtml(p.cover)}" alt="" />` : `<div class="prod-cover-lg"></div>`}
+      ${p.cover ? `<img class="prod-cover-lg" src="${escapeHtml(safeImgUrl(p.cover))}" alt="" referrerpolicy="no-referrer" />` : `<div class="prod-cover-lg"></div>`}
       <div class="prod-hero-info">
         <div class="prod-hero-title">${escapeHtml(p.title || "-")}</div>
         ${p.elastic_title ? `<div class="sub-text">${escapeHtml(p.elastic_title)}</div>` : ""}
@@ -3118,8 +3216,8 @@
     if (imgs.length) {
       $("prodGalleryMeta").textContent = `共抓取 ${imgs.length} 张官方详情高清图（点击新窗口看大图）`;
       $("prodImgGallery").innerHTML = imgs.map((u) => `
-        <a class="prod-img-thumb" href="${escapeHtml(u)}" target="_blank" rel="noopener">
-          <img src="${escapeHtml(u)}" alt="" loading="lazy" />
+        <a class="prod-img-thumb" href="${escapeHtml(safeImgUrl(u))}" target="_blank" rel="noopener">
+          <img src="${escapeHtml(safeImgUrl(u))}" alt="" loading="lazy" referrerpolicy="no-referrer" />
         </a>`).join("");
     }
 
@@ -3153,7 +3251,7 @@
         <tr>
           <td style="max-width:340px">
             <div class="ecom-prod-cell">
-              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(v.cover)}" alt="" loading="lazy" />` : ""}
+              ${v.cover ? `<img class="ecom-thumb" src="${escapeHtml(safeImgUrl(v.cover))}" alt="" loading="lazy" />` : ""}
               <div style="min-width:0">
                 <a href="${escapeHtml(v.video_url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(v.desc)}">${escapeHtml(v.desc || v.aweme_id)}</a>
                 <div class="sub-text"><span class="badge badge-neutral" style="padding:0 5px;font-size:10px">${escapeHtml(v.source_tag || "关联视频")}</span> · ${escapeHtml(v.create_str || "-")}</div>
@@ -3558,8 +3656,40 @@
         renderRoomTabs();
       };
     }
-    // Delegated quick-jump from live Ecom table rows to Product Link Analyzer
-    $("ecomProductsBody").onclick = (e) => {
+    // Delegated clicks on live Ecom table rows (inline price edit + jump to Product Link Analyzer)
+    $("ecomProductsBody").onclick = async (e) => {
+      const editBtn = e.target.closest("[data-edit-price-pid]");
+      if (editBtn) {
+        e.stopPropagation();
+        if (!state.activeRoomId) return;
+        const pid = editBtn.dataset.editPricePid || "";
+        const cur = Number(editBtn.dataset.editPriceCur || 0);
+        const reg = Number(editBtn.dataset.editPriceReg || 0);
+        const title = editBtn.dataset.editPriceTitle || pid;
+        const defVal = cur > 0 ? (reg > cur ? `${cur}/${reg}` : String(cur)) : "";
+        const raw = prompt(`请输入「${title.slice(0, 26)}」的真实单价（元）：\n支持格式：29.9 或 29.9/38（现价/原价），填 0 清除`, defVal);
+        if (raw === null) return;
+        const parts = raw.trim().replace("¥", "").replace("￥", "").split(/[\/／,，\s]+/).filter(Boolean);
+        const newPrice = parts[0] ? Number(parts[0]) : 0;
+        const newReg = parts[1] ? Number(parts[1]) : 0;
+        if (Number.isNaN(newPrice) || newPrice < 0 || Number.isNaN(newReg) || newReg < 0) {
+          showToast("请输入有效的数字价格（例如 29.9）", "error");
+          return;
+        }
+        try {
+          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/ecom/${encodeURIComponent(pid)}/price`, {
+            price: newPrice,
+            regular_price: newReg,
+          });
+          if (res.ecom && state.active) {
+            state.active.ecom = res.ecom;
+            state._sigs.ecom = "";
+            renderEcomDashboard(res.ecom);
+          }
+          showToast(newPrice > 0 ? `已保存单价 ¥${newPrice.toFixed(2)}，GMV 已自动重算` : "已清除单价", "success");
+        } catch (err) { showToast(err.message, "error"); }
+        return;
+      }
       const btn = e.target.closest("[data-prod-analyze]");
       if (!btn) return;
       const inp = btn.dataset.prodAnalyze || "";
@@ -3928,11 +4058,11 @@
       $("qrStartBtn").disabled = false;
       $("qrStartBtn").textContent = `生成${label}扫码二维码`;
       $("qrCardTitle").textContent = isTT
-        ? "📱 手机「TikTok App」扫码一键登录"
+        ? "📱 手机「自带相机」扫码一键登录 TikTok"
         : "📱 手机「抖音 App」扫码一键登录";
       $("qrStatusText").className = "qr-status-text";
       $("qrStatusText").textContent = isTT
-        ? "点击「生成 TikTok 扫码二维码」，打开手机 TikTok App 扫一扫确认登录，系统将自动提取并保存到 TikTok 独立槽位。"
+        ? "与 TikTok 官网一致：请直接用手机「系统自带相机」扫描二维码 → 点击弹出横幅跳转 TikTok App → 点「是 / 确认登录」即可（无需进加好友扫一扫）。"
         : "点击「生成抖音扫码二维码」，打开手机抖音 App 扫一扫确认登录，系统将自动同步 live.douyin.com 完整登录态并保存到抖音独立槽位。";
     };
 
@@ -4031,7 +4161,9 @@
 
       const ov = $("qrOverlay");
       if (st === "scanned") {
-        ov.textContent = "已扫码 · 请在手机确认登录";
+        ov.textContent = (sess.message || "").includes("已确认")
+          ? "已确认 · 正在同步登录态..."
+          : "已扫码 · 请在手机点「确认 / 是」";
         ov.className = "qr-overlay warn";
       } else if (st === "confirmed") {
         ov.textContent = `✅ ${label} 登录成功并已保存`;

@@ -301,13 +301,25 @@ class EcomTracker:
             if isinstance(obj, dict):
                 ul = obj.get("url_list") or obj.get("urls") or []
                 if isinstance(ul, list) and ul:
-                    return str(ul[0] or "").strip()
+                    cleaned = [str(u or "").strip() for u in ul if str(u or "").strip()]
+                    for u in cleaned:
+                        if ".heic" not in u.lower() and ".heif" not in u.lower():
+                            return u
+                    if cleaned:
+                        return cleaned[0]
                 if obj.get("url"):
                     return str(obj["url"]).strip()
             return ""
 
         def _extract_price(raw_val: Any) -> float:
             if raw_val is None or raw_val == "":
+                return 0.0
+            if isinstance(raw_val, dict):
+                for pk in ("actual_amount", "current_price", "pay_amount", "sale_price", "discount_price", "min_price", "price", "origin_amount", "origin_price", "market_price", "show_price", "price_str"):
+                    if raw_val.get(pk) not in (None, ""):
+                        v = _extract_price(raw_val.get(pk))
+                        if v > 0:
+                            return v
                 return 0.0
             if isinstance(raw_val, (int, float)):
                 v = float(raw_val)
@@ -325,8 +337,11 @@ class EcomTracker:
             # 1. selling_point: live purchase / hot-item pulse (e.g. {"product_id":"...","product_short_title":"星巴克红杯","user_list":[{"nickname":"S**"}]})
             sp = payload.get("selling_point")
             if isinstance(sp, dict):
-                pid = str(sp.get("product_id") or sp.get("groupon_id") or sp.get("card_id") or "").strip()
+                pid = str(sp.get("product_id") or sp.get("groupon_id") or sp.get("card_id") or sp.get("spu_id") or "").strip()
                 title = str(sp.get("product_short_title") or sp.get("product_title") or sp.get("title") or "").strip()
+                if not title and (not pid or pid not in self._products):
+                    # Skip ghost local-life selling_point frames that lack a title for unknown products
+                    pid = ""
                 if pid or title:
                     key_id = pid or f"life_{abs(hash(title)) % 10**10}"
                     p = self._get_or_create_product(key_id)
@@ -337,10 +352,15 @@ class EcomTracker:
                     cov = _extract_img(sp.get("product_image") or sp.get("image") or sp.get("cover"))
                     if cov:
                         p["cover"] = cov
-                    pr = _extract_price(sp.get("actual_amount") or sp.get("price") or sp.get("discount_price") or sp.get("sale_price"))
+                    pr = _extract_price(
+                        sp.get("actual_amount") or sp.get("price") or sp.get("discount_price")
+                        or sp.get("sale_price") or sp.get("pay_amount") or sp.get("price_info")
+                    )
                     if pr > 0:
                         p["price"] = pr
-                    opr = _extract_price(sp.get("origin_amount") or sp.get("origin_price") or sp.get("market_price"))
+                    opr = _extract_price(
+                        sp.get("origin_amount") or sp.get("origin_price") or sp.get("market_price")
+                    )
                     if opr > 0:
                         p["regular_price"] = opr
                     if not p.get("campaign_label"):
@@ -394,10 +414,17 @@ class EcomTracker:
                 cov = _extract_img(raw.get("cover") or raw.get("image") or raw.get("product_image") or raw.get("pic_url"))
                 if cov:
                     p["cover"] = cov
-                pr = _extract_price(raw.get("actual_amount") or raw.get("price") or raw.get("min_price") or raw.get("sale_price") or raw.get("discount_price"))
+                pr = _extract_price(
+                    raw.get("actual_amount") or raw.get("price") or raw.get("min_price")
+                    or raw.get("sale_price") or raw.get("discount_price") or raw.get("pay_amount")
+                    or raw.get("current_price") or raw.get("price_info")
+                )
                 if pr > 0:
                     p["price"] = pr
-                opr = _extract_price(raw.get("origin_amount") or raw.get("origin_price") or raw.get("regular_price") or raw.get("market_price"))
+                opr = _extract_price(
+                    raw.get("origin_amount") or raw.get("origin_price") or raw.get("regular_price")
+                    or raw.get("market_price")
+                )
                 if opr > 0:
                     p["regular_price"] = opr
                 s_num = _parse_int_num(raw.get("sold_count") or raw.get("sale_num") or raw.get("sales") or raw.get("sold_num"))
@@ -851,6 +878,47 @@ class EcomTracker:
     def flush(self) -> None:
         self._persist_dirty(force=True)
 
+    def set_manual_price(self, promotion_id: str, price: float, regular_price: float = 0.0) -> bool:
+        """Manually set/calibrate a product's unit price (used for local-life groupons whose price is App-only)."""
+        pid = str(promotion_id or "").strip()
+        pr = max(0.0, round(float(price or 0.0), 2))
+        rpr = max(0.0, round(float(regular_price or 0.0), 2))
+        if not pid:
+            return False
+        updated = False
+        with self._lock:
+            p = self._products.get(pid)
+            if p is None:
+                # Match by product_id too
+                for cand in self._products.values():
+                    if str(cand.get("product_id") or "") == pid:
+                        p = cand
+                        pid = p["promotion_id"]
+                        break
+            if p is not None:
+                p["price"] = pr
+                if rpr > 0:
+                    p["regular_price"] = rpr
+                elif pr > 0 and float(p.get("regular_price") or 0) <= pr:
+                    p["regular_price"] = 0.0
+                p["updated_ts"] = time.time()
+                self._recompute_product(p)
+                if pr > 0:
+                    p["session_gmv"] = round(p["session_sales_delta"] * pr, 2)
+                else:
+                    p["session_gmv"] = 0.0
+                self._dirty_pids.add(pid)
+                updated = True
+        if self._db and self._user_id is not None and hasattr(self._db, "update_ecom_product_price"):
+            try:
+                db_ok = self._db.update_ecom_product_price(self._user_id, self.live_id, pid, pr, rpr)
+                updated = updated or db_ok
+            except Exception:
+                pass
+        if updated:
+            self._persist_dirty(force=True)
+        return updated
+
     def clear_history(self) -> int:
         with self._lock:
             self._products.clear()
@@ -903,7 +971,7 @@ class EcomTracker:
                     "promotion_id": p["promotion_id"],
                     "product_id": p.get("product_id", ""),
                     "index": int(p.get("index") or 0),
-                    "title": p.get("title") or f"商品#{p['promotion_id'][-4:]}",
+                    "title": p.get("title") or (f"团购商品 #{p['promotion_id'][-4:]}" if self.is_local_life else f"商品#{p['promotion_id'][-4:]}"),
                     "elastic_title": p.get("elastic_title", ""),
                     "cover": p.get("cover", ""),
                     "price": price,
@@ -929,10 +997,11 @@ class EcomTracker:
                 if row["is_explaining"] or row["promotion_id"] == self.explaining_promotion_id:
                     explaining_item = row
 
-            # Sort: currently explaining first, then highest session GMV / sales, then cart index!
+            # Sort: currently explaining first, then highest session GMV / session sales delta / total sales, then cart index!
             items.sort(key=lambda x: (
                 0 if x["is_explaining"] else 1,
                 -x["session_gmv"],
+                -x["session_sales_delta"],
                 -x["sales_total"],
                 x["index"] if x["index"] > 0 else 99999,
             ))

@@ -1302,6 +1302,37 @@ class Database:
             })
         return out
 
+    def update_ecom_product_price(
+        self,
+        user_id: int,
+        live_id: str,
+        promotion_id: str,
+        price: float,
+        regular_price: float = 0.0,
+    ) -> bool:
+        """Manually calibrate a product's price & recompute its session GMV in SQLite."""
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        pid = str(promotion_id).strip()
+        pr = max(0.0, round(float(price or 0.0), 2))
+        rpr = max(0.0, round(float(regular_price or 0.0), 2))
+        if not lid or not pid:
+            return False
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE ecom_products
+                SET price = ?,
+                    regular_price = CASE WHEN ? > 0 THEN ? ELSE regular_price END,
+                    session_gmv = ROUND(session_sales * ?, 2),
+                    updated_at = ?
+                WHERE user_id = ? AND live_id = ? AND (promotion_id = ? OR product_id = ?)
+                """,
+                (pr, rpr, rpr, pr, time.time(), uid, lid, pid, pid),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0) > 0
+
     def clear_room_ecom_products(self, user_id: int, live_id: str) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -1321,12 +1352,12 @@ class Database:
         uid = int(user_id)
         lim = max(1, min(600, int(limit or 300)))
         with self._lock, self._connect() as conn:
-            # Build live_id -> anchor_name lookup from recent room_sessions
+            # Build live_id -> anchor_name lookup from recent monitor_sessions
             anchor_map: dict[str, str] = {}
             try:
                 srows = conn.execute(
                     """
-                    SELECT live_id, anchor_name FROM room_sessions
+                    SELECT live_id, anchor_name FROM monitor_sessions
                     WHERE user_id=? AND anchor_name != ''
                     ORDER BY started_at DESC
                     """,

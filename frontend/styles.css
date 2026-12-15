@@ -1209,3 +1209,31 @@ textarea { resize: vertical; }
   background: var(--danger-soft);
   color: var(--danger);
 }
+.ecom-price-edit-btn {
+  border: 1px dashed transparent;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: inherit;
+  color: var(--accent);
+  font-weight: 700;
+  transition: all 0.14s ease;
+}
+.ecom-price-edit-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ecom-price-edit-btn.empty {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-color: var(--border);
+  background: var(--surface-subtle);
+}
+.ecom-price-edit-btn.empty:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}

@@ -132,8 +132,8 @@ def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[st
     norm = normalize_cookie_input(raw_input)
     cmap = parse_cookie_map(norm)
     keys = set(cmap.keys())
-    session_id = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or ""
-    has_login = bool(session_id)
+    session_id = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or cmap.get("sid_guard") or ""
+    has_login = bool(session_id or cmap.get("uid_tt") or cmap.get("uid_tt_ss"))
     tt_idc = cmap.get("tt-target-idc") or ""
 
     account_name = ""

@@ -282,8 +282,10 @@ class LocalAppServer:
         app.router.add_delete("/api/pk_battles/{pk_id}", self._handle_pk_battle_delete)
         app.router.add_get("/api/rooms/{live_id}/export_pk.csv", self._handle_export_pk_csv)
         app.router.add_get("/api/rooms/{live_id}/ecom", self._handle_room_ecom)
+        app.router.add_post("/api/rooms/{live_id}/ecom/{promotion_id}/price", self._handle_room_ecom_set_price)
         app.router.add_post("/api/rooms/{live_id}/ecom_clear", self._handle_room_ecom_clear)
         app.router.add_get("/api/rooms/{live_id}/export_ecom.csv", self._handle_export_ecom_csv)
+        app.router.add_get("/api/img_proxy", self._handle_img_proxy)
         app.router.add_get("/api/rooms/{live_id}/analytics", self._handle_room_analytics)
         app.router.add_get("/api/rooms/{live_id}/export_analytics.csv", self._handle_export_analytics_csv)
         app.router.add_get("/api/rooms/{live_id}/export.csv", self._handle_export_csv)
@@ -512,7 +514,9 @@ class LocalAppServer:
     # ---------- Index & Auth Handlers ----------
 
     async def _handle_index(self, request: web.Request) -> web.StreamResponse:
-        return web.FileResponse(get_resource_path("frontend", "index.html"))
+        resp = web.FileResponse(get_resource_path("frontend", "index.html"))
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return resp
 
     async def _handle_auth_me(self, request: web.Request) -> web.Response:
         user = self._get_current_user(request)
@@ -600,7 +604,12 @@ class LocalAppServer:
         tenant = self.get_tenant(user["id"])
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        active_rid = tenant.manager.get_first_room_id()
+        req_rid = str(request.query.get("room_id") or "").strip()
+        active_rid = (
+            req_rid
+            if (req_rid and tenant.manager.get_room(req_rid) is not None)
+            else tenant.manager.get_first_room_id()
+        )
         tenant.ws_clients[ws] = active_rid
         try:
             def _build_init():
@@ -1036,6 +1045,127 @@ class LocalAppServer:
                 "products": rows,
             },
         })
+
+    async def _handle_room_ecom_set_price(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info.get("live_id") or "").strip()
+        pid = str(request.match_info.get("promotion_id") or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            price = max(0.0, round(float(body.get("price") or 0.0), 2))
+            reg_price = max(0.0, round(float(body.get("regular_price") or 0.0), 2))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "价格格式无效，请输入有效数字"}, status=400)
+        if price > 1_000_000 or reg_price > 1_000_000:
+            return web.json_response({"ok": False, "error": "价格超出合理范围"}, status=400)
+
+        sess = tenant.manager.get_room(lid)
+        if sess and hasattr(sess, "ecom"):
+            ok = await asyncio.to_thread(sess.ecom.set_manual_price, pid, price, reg_price)
+            snap = sess.ecom.snapshot()
+        else:
+            ok = await asyncio.to_thread(self.db.update_ecom_product_price, user["id"], lid, pid, price, reg_price)
+            snap = None
+        if not ok:
+            return web.json_response({"ok": False, "error": "未找到该商品记录"}, status=404)
+        return web.json_response({"ok": True, "ecom": snap})
+
+    async def _handle_img_proxy(self, request: web.Request) -> web.Response:
+        """
+        Safe CDN image proxy with on-the-fly HEIC/HEIF -> JPEG transcoding
+        (needed because Douyin local-life groupon images like Starbucks are served as .heic,
+        which Chrome/Edge/Firefox/Android cannot natively render).
+        """
+        from urllib.parse import urlparse
+        import curl_cffi.requests as creq
+
+        self._require_user(request)
+        raw_url = str(request.query.get("url") or "").strip()
+        if not raw_url:
+            raise web.HTTPBadRequest(text="missing url")
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise web.HTTPBadRequest(text="invalid url")
+        host = parsed.hostname.lower().rstrip(".")
+        allowed_suffixes = (
+            "byteimg.com",
+            "douyinpic.com",
+            "ibytedtos.com",
+            "snssdk.com",
+            "bytegecko.com",
+            "douyinstatic.com",
+            "tiktokcdn.com",
+            "tiktokcdn-us.com",
+            "tiktokcdn-eu.com",
+        )
+        if not any(host == sfx or host.endswith("." + sfx) for sfx in allowed_suffixes):
+            raise web.HTTPForbidden(text="disallowed image host")
+
+        cache = getattr(self, "_img_proxy_cache", None)
+        if cache is None:
+            cache = {}
+            self._img_proxy_cache = cache
+
+        now = time.time()
+        hit = cache.get(raw_url)
+        if hit and (now - hit[0]) < 1800:
+            return web.Response(
+                body=hit[1],
+                content_type=hit[2],
+                headers={"Cache-Control": "public, max-age=1800"},
+            )
+
+        def _fetch_and_convert(u: str) -> tuple[bytes, str] | None:
+            try:
+                s = creq.Session(impersonate="chrome124")
+                r = s.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+                if r.status_code != 200 or not r.content or len(r.content) > 4 * 1024 * 1024:
+                    return None
+                data = r.content
+                ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                is_heic = (
+                    "heic" in ct
+                    or "heif" in ct
+                    or ".heic" in u.lower()
+                    or ".heif" in u.lower()
+                    or (len(data) > 12 and data[4:8] == b"ftyp" and any(tag in data[8:24] for tag in (b"heic", b"heix", b"mif1", b"msf1", b"hevc")))
+                )
+                if is_heic:
+                    try:
+                        import pillow_heif
+                        from PIL import Image
+                        pillow_heif.register_heif_opener()
+                        with Image.open(io.BytesIO(data)) as im:
+                            out = io.BytesIO()
+                            im.convert("RGB").save(out, format="JPEG", quality=86, optimize=True)
+                            return out.getvalue(), "image/jpeg"
+                    except Exception as exc:
+                        logger.debug(f"HEIC decode failed for {u[:80]}: {exc}")
+                        return None
+                if not ct.startswith("image/"):
+                    ct = "image/jpeg"
+                return data, ct
+            except Exception:
+                return None
+
+        res = await asyncio.to_thread(_fetch_and_convert, raw_url)
+        if not res:
+            raise web.HTTPNotFound(text="image unavailable")
+        body_bytes, content_type = res
+        if len(cache) >= 256:
+            # Evict oldest 64 entries
+            oldest = sorted(cache.items(), key=lambda kv: kv[1][0])[:64]
+            for k, _ in oldest:
+                cache.pop(k, None)
+        cache[raw_url] = (now, body_bytes, content_type)
+        return web.Response(
+            body=body_bytes,
+            content_type=content_type,
+            headers={"Cache-Control": "public, max-age=1800"},
+        )
 
     async def _handle_room_ecom_clear(self, request: web.Request) -> web.Response:
         user, tenant = self._require_user(request)
@@ -1649,7 +1779,7 @@ class LocalAppServer:
             if not sess or not hasattr(sess, "ecom"):
                 continue
             snap = sess.ecom.snapshot()
-            anchor = str(summ.get("anchor_name") or lid)
+            anchor = str(summ.get("anchor_name") or (summ.get("room") or {}).get("anchor_name") or (summ.get("task") or {}).get("anchor_name") or "").strip()
             viewers = int(summ.get("current_viewers") or 0)
             for p in (snap.get("products") or []):
                 row = dict(p)

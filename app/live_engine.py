@@ -2896,8 +2896,18 @@ class MultiRoomManager:
         self._stop_sched.set()
         with self._lock:
             sessions = list(self._rooms.values())
+        if not sessions:
+            return
+        # Stop all rooms concurrently so restarting with 10+ active rooms finishes well inside systemd TimeoutStopSec
+        threads: list[threading.Thread] = []
         for sess in sessions:
-            try:
-                sess._stop_worker_only()
-            except Exception:
-                pass
+            def _stop_one(s=sess):
+                try:
+                    s._stop_worker_only()
+                except Exception:
+                    pass
+            th = threading.Thread(target=_stop_one, daemon=True)
+            th.start()
+            threads.append(th)
+        for th in threads:
+            th.join(timeout=6.0)

@@ -41,8 +41,8 @@ _DESKTOP_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-_DOUYIN_LOGIN_KEYS = ("sessionid", "sessionid_ss", "sid_tt")
-_TIKTOK_LOGIN_KEYS = ("sessionid", "sessionid_ss", "sid_tt")
+_DOUYIN_LOGIN_KEYS = ("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
+_TIKTOK_LOGIN_KEYS = ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss")
 
 
 def _domain_matches(domain: str, suffix: str) -> bool:
@@ -52,19 +52,52 @@ def _domain_matches(domain: str, suffix: str) -> bool:
 
 
 def _format_cookies_for_domain(cookies: list[dict[str, Any]], suffix: str) -> tuple[str, dict[str, str]]:
-    """Keep only cookies belonging strictly to `suffix` (douyin.com or tiktok.com)."""
-    merged: dict[str, str] = {}
+    """Keep only cookies belonging strictly to `suffix` (douyin.com or tiktok.com).
+    Prefer root/www domain cookies if the same cookie name appears on multiple subdomains.
+    """
+    sfx = suffix.strip().lower().lstrip(".")
+    filtered = []
     for c in cookies:
-        dom = str(c.get("domain") or "")
+        dom = str(c.get("domain") or "").strip().lower()
         name = str(c.get("name") or "").strip()
         val = str(c.get("value") or "").strip()
         if not name or not val:
             continue
-        if not _domain_matches(dom, suffix):
+        if not _domain_matches(dom, sfx):
             continue
+        d_clean = dom.lstrip(".")
+        prio = 2 if d_clean == sfx else (1 if d_clean == f"www.{sfx}" else 0)
+        filtered.append((prio, name, val))
+    filtered.sort(key=lambda x: x[0])
+    merged: dict[str, str] = {}
+    for _, name, val in filtered:
         merged[name] = val
     cookie_str = "; ".join(f"{k}={v}" for k, v in merged.items())
     return cookie_str, merged
+
+
+def _render_url_qr_data_uri(url_text: str) -> str:
+    """Encode a universal login URL (e.g. TikTok qrcode_index_url) into a crisp PNG data URI."""
+    txt = str(url_text or "").strip()
+    if not txt:
+        return ""
+    try:
+        import io
+        import qrcode
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=6,
+            border=3,
+        )
+        qr.add_data(txt)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
 
 
 def _ensure_data_uri(b64_or_uri: str) -> str:
@@ -256,11 +289,37 @@ class QRLoginManager:
                 )
                 page = await context.new_page()
 
+                from urllib.parse import urlparse
+
                 confirmed_by_api = asyncio.Event()
                 captcha_triggered = asyncio.Event()
+                seen_qr_hosts: set[str] = set()
+                expired_qr_hosts: set[str] = set()
+                qr_meta: dict[str, str] = {
+                    "index_url": "",
+                    "raw_b64": "",
+                    "redirect_url": "",
+                    "last_token": "",
+                }
+
+                async def _capture_tiktok_canvas() -> str:
+                    try:
+                        return await page.evaluate("""() => {
+                            const cvs = [...document.querySelectorAll('canvas')];
+                            for (const c of cvs) {
+                                const r = c.getBoundingClientRect();
+                                if (r.width >= 120 && r.height >= 120 && r.width <= 360 && Math.abs(r.width - r.height) < 30) {
+                                    try { return c.toDataURL('image/png'); } catch (e) {}
+                                }
+                            }
+                            return '';
+                        }""") or ""
+                    except Exception:
+                        return ""
 
                 async def _on_response(resp) -> None:
                     u = resp.url
+                    host = (urlparse(u).hostname or "").lower()
                     if "get_qrcode" in u:
                         try:
                             payload = await resp.json()
@@ -270,18 +329,34 @@ class QRLoginManager:
                                 captcha_triggered.set()
                                 return
                             qr_raw = str(d.get("qrcode") or "").strip()
-                            if qr_raw:
+                            qr_idx = str(d.get("qrcode_index_url") or "").strip()
+                            tok = str(d.get("token") or "").strip()
+                            exp_ts = float(d.get("expire_time") or 0)
+                            if exp_ts > time.time() + 10:
+                                sess.expire_at = max(sess.expire_at if sess.status == "scanned" else 0.0, min(time.time() + QR_SESSION_TTL_SEC, exp_ts))
+                            expired_qr_hosts.clear()
+
+                            if plat == "tiktok":
+                                # TikTok's official website renders `qrcode_index_url` (https://www.tiktok.com/passport/web/scan_index/...)
+                                # onto a <canvas> so the user's NATIVE PHONE CAMERA opens TikTok App directly!
+                                # (`data.qrcode` only works inside TikTok App's internal scanner.)
+                                qr_meta["index_url"] = qr_idx
+                                qr_meta["raw_b64"] = qr_raw
+                                qr_meta["last_token"] = tok
+                                if qr_idx:
+                                    rendered = _render_url_qr_data_uri(qr_idx)
+                                    if rendered:
+                                        sess.qr_image = rendered
+                                        if sess.status == "starting":
+                                            sess.status = "waiting_scan"
+                                            sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
+                                        sess.qr_ready_event.set()
+                                        logger.info(f"QR [tiktok] ready via universal qrcode_index_url (host={host})")
+                            elif qr_raw:
                                 sess.qr_image = _ensure_data_uri(qr_raw)
-                                exp_ts = float(d.get("expire_time") or 0)
-                                if exp_ts > time.time() + 10:
-                                    sess.expire_at = min(sess.created_at + QR_SESSION_TTL_SEC, exp_ts)
                                 if sess.status == "starting":
                                     sess.status = "waiting_scan"
-                                    sess.message = (
-                                        "请打开手机「抖音 App」扫一扫确认登录"
-                                        if plat == "douyin"
-                                        else "请打开手机「TikTok App」扫描二维码并确认登录"
-                                    )
+                                    sess.message = "请打开手机「抖音 App」扫一扫确认登录"
                                 sess.qr_ready_event.set()
                         except Exception:
                             pass
@@ -289,21 +364,43 @@ class QRLoginManager:
                         try:
                             payload = await resp.json()
                             d = payload.get("data") or {}
+                            if host:
+                                seen_qr_hosts.add(host)
                             err_code = int(d.get("error_code") or 0)
                             if err_code in (1105, 1106, 1109) or str(d.get("captcha") or "").strip():
-                                captcha_triggered.set()
+                                if not confirmed_by_api.is_set():
+                                    logger.warning(f"QR [{plat}] captcha err_code={err_code} host={host}")
+                                    captcha_triggered.set()
                                 return
                             st = _parse_qr_status(d.get("status"))
                             if st == "scanned" and sess.status in ("starting", "waiting_scan"):
                                 sess.status = "scanned"
-                                sess.message = "已扫码！请在手机端点击「确认登录」..."
+                                sess.expire_at = max(sess.expire_at, time.time() + 75.0)
+                                sess.message = (
+                                    "已扫码！请在手机「抖音 App」中点击确认登录..."
+                                    if plat == "douyin"
+                                    else "已扫码！请在手机「TikTok App」中点击「是 / 确认登录」..."
+                                )
+                                logger.info(f"QR [{plat}] scanned on host={host}")
                             elif st == "confirmed":
+                                redir = str(d.get("redirect_url") or d.get("next_url") or "").strip()
+                                if redir and not qr_meta["redirect_url"]:
+                                    qr_meta["redirect_url"] = redir
+                                sess.expire_at = max(sess.expire_at, time.time() + 75.0)
+                                sess.status = "scanned"
+                                sess.message = "手机端已确认！正在完成跨区登录同步，请稍候..."
+                                logger.info(f"QR [{plat}] confirmed on host={host} has_redirect={bool(redir)}")
                                 confirmed_by_api.set()
-                            elif st == "expired" and sess.status not in ("confirmed", "cancelled"):
-                                sess.status = "expired"
-                                sess.message = "二维码已过期，请点击「刷新二维码」重新生成"
-                                sess.cancel_event.set()
-                            elif st == "cancelled" and sess.status not in ("confirmed",):
+                            elif st == "expired" and sess.status not in ("scanned", "confirmed", "cancelled") and not confirmed_by_api.is_set():
+                                if host:
+                                    expired_qr_hosts.add(host)
+                                # TikTok polls 3 regional hosts concurrently (login-us / login-eu / web-sg);
+                                # ignore a single region reporting expired while other regions remain active.
+                                if plat != "tiktok" or (len(seen_qr_hosts) >= 2 and len(expired_qr_hosts) >= len(seen_qr_hosts)) or (len(seen_qr_hosts) <= 1 and time.time() >= sess.expire_at - 2):
+                                    sess.status = "expired"
+                                    sess.message = "二维码已过期，请点击「刷新二维码」重新生成"
+                                    sess.cancel_event.set()
+                            elif st == "cancelled" and sess.status not in ("confirmed",) and not confirmed_by_api.is_set():
                                 sess.status = "cancelled"
                                 sess.message = "已在手机端取消本次登录"
                                 sess.cancel_event.set()
@@ -345,26 +442,20 @@ class QRLoginManager:
                         except Exception:
                             pass
                     else:
-                        # TikTok DOM canvas fallback if response listener missed it
-                        try:
-                            canvas_data = await page.evaluate("""() => {
-                                const cvs = [...document.querySelectorAll('canvas')];
-                                for (const c of cvs) {
-                                    const r = c.getBoundingClientRect();
-                                    if (r.width >= 120 && r.height >= 120 && r.width <= 320 && Math.abs(r.width - r.height) < 25) {
-                                        try { return c.toDataURL('image/png'); } catch (e) {}
-                                    }
-                                }
-                                return '';
-                            }""")
-                            if canvas_data and len(canvas_data) > 500:
-                                sess.qr_image = canvas_data
-                                sess.status = "waiting_scan"
-                                sess.message = "请打开手机「TikTok App」扫描二维码并确认登录"
-                                sess.qr_ready_event.set()
-                                break
-                        except Exception:
-                            pass
+                        # TikTok: try official rendered <canvas> first, then qrcode_index_url PNG, then raw b64 last
+                        canvas_data = await _capture_tiktok_canvas()
+                        if canvas_data and len(canvas_data) > 500:
+                            sess.qr_image = canvas_data
+                            sess.status = "waiting_scan"
+                            sess.message = "请直接用手机「系统自带相机」扫描二维码 → 跳转 TikTok App 后点击确认登录"
+                            sess.qr_ready_event.set()
+                            break
+                        if qr_meta["raw_b64"] and (wait_deadline - time.time()) < 4.0:
+                            sess.qr_image = _ensure_data_uri(qr_meta["raw_b64"])
+                            sess.status = "waiting_scan"
+                            sess.message = "请用手机「TikTok App」扫一扫确认登录"
+                            sess.qr_ready_event.set()
+                            break
                     await asyncio.sleep(0.5)
 
                 if captcha_triggered.is_set():
@@ -387,12 +478,12 @@ class QRLoginManager:
 
                 sess.qr_ready_event.set()
 
-                # Poll for scan confirmation & actual authenticated cookies until expire or cancel
-                cookie_urls = (
-                    ["https://creator.douyin.com", "https://live.douyin.com", "https://www.douyin.com"]
-                    if plat == "douyin"
-                    else ["https://www.tiktok.com", "https://webcast.tiktok.com"]
-                )
+                # Poll for scan confirmation & actual authenticated cookies until expire or cancel.
+                # Note: Always call context.cookies() with NO URL filter so regional subdomains
+                # (login-us.www.tiktok.com, login-eu.www.tiktok.com, web-sg.tiktok.com, webcast.tiktok.com)
+                # are all captured; `_format_cookies_for_domain` strictly filters to `target_suffix`.
+                redirect_followed = False
+                confirm_started_at = 0.0
 
                 while time.time() < sess.expire_at and not sess.cancel_event.is_set():
                     if captcha_triggered.is_set():
@@ -433,15 +524,41 @@ class QRLoginManager:
                     except Exception:
                         pass
 
-                    raw_cookies = await context.cookies(cookie_urls)
+                    raw_cookies = await context.cookies()
                     ck_str, ck_map = _format_cookies_for_domain(raw_cookies, target_suffix)
                     has_login = any(ck_map.get(k) for k in login_keys)
 
                     if confirmed_by_api.is_set() or has_login:
+                        if confirm_started_at <= 0:
+                            confirm_started_at = time.time()
                         sess.status = "scanned"
-                        sess.message = "手机端已确认！正在同步完整登录态 Cookie..."
+                        sess.message = "手机端已确认！正在同步完整登录态 Cookie（请勿关闭窗口）..."
+
+                        # Let TikTok's own multi-region JS redirect settle first before forcing navigation
+                        if plat == "tiktok" and not has_login:
+                            elapsed_c = time.time() - confirm_started_at
+                            if elapsed_c >= 3.5 and not redirect_followed and qr_meta["redirect_url"]:
+                                redirect_followed = True
+                                redir_u = qr_meta["redirect_url"]
+                                try:
+                                    logger.info(f"QR [tiktok] following redirect_url to complete SSO: {urlparse(redir_u).hostname}")
+                                    await page.goto(redir_u, wait_until="domcontentloaded", timeout=18000)
+                                    await asyncio.sleep(2.5)
+                                except Exception as exc:
+                                    logger.debug(f"TikTok redirect_url goto skipped: {exc}")
+                            elif elapsed_c >= 9.0 and not redirect_followed:
+                                redirect_followed = True
+                                try:
+                                    await page.goto("https://www.tiktok.com/", wait_until="domcontentloaded", timeout=15000)
+                                    await asyncio.sleep(2.0)
+                                except Exception:
+                                    pass
+                            else:
+                                await asyncio.sleep(0.9)
+                                continue
+
                         # Wait briefly for redirect & SSO cookie sync across subdomains
-                        await asyncio.sleep(2.2)
+                        await asyncio.sleep(2.0)
 
                         if plat == "douyin":
                             # Visit live.douyin.com in same authenticated context so ttwid / s_v_web_id / live cookies are populated
@@ -452,24 +569,24 @@ class QRLoginManager:
                                 logger.debug(f"Douyin live warmup after QR login skipped: {exc}")
                         else:
                             # If tt-target-idc or webcast cookies aren't populated yet, touch tiktok.com/live once
-                            raw_check = await context.cookies(cookie_urls)
+                            raw_check = await context.cookies()
                             _, check_map = _format_cookies_for_domain(raw_check, target_suffix)
-                            if not check_map.get("tt-target-idc"):
+                            if not check_map.get("tt-target-idc") or not check_map.get("sessionid"):
                                 try:
                                     await page.goto("https://www.tiktok.com/live", wait_until="domcontentloaded", timeout=15000)
-                                    await asyncio.sleep(2.0)
+                                    await asyncio.sleep(2.2)
                                 except Exception as exc:
                                     logger.debug(f"TikTok live warmup after QR login skipped: {exc}")
 
-                        final_cookies = await context.cookies(cookie_urls)
+                        final_cookies = await context.cookies()
                         final_str, final_map = _format_cookies_for_domain(final_cookies, target_suffix)
                         if not any(final_map.get(k) for k in login_keys):
-                            # Wait a tiny bit longer in case redirect just started
                             await asyncio.sleep(2.0)
-                            final_cookies = await context.cookies(cookie_urls)
+                            final_cookies = await context.cookies()
                             final_str, final_map = _format_cookies_for_domain(final_cookies, target_suffix)
 
                         if any(final_map.get(k) for k in login_keys):
+                            logger.info(f"QR [{plat}] harvested {len(final_map)} cookies, keys={sorted(final_map.keys())}")
                             if plat == "douyin":
                                 diag = await asyncio.to_thread(validate_cookie_string, final_str, False, False)
                             else:
@@ -485,11 +602,17 @@ class QRLoginManager:
                             )
                             return
 
-                        # Confirmed by API but session cookie never arrived (e.g. secondary verification on mobile)
-                        if confirmed_by_api.is_set():
-                            confirmed_by_api.clear()
+                        # If confirmed by API for > 25s with still no session cookie, surface a clear explanation instead of silently hanging
+                        if confirmed_by_api.is_set() and (time.time() - confirm_started_at) > 25.0:
+                            logger.warning(f"QR [{plat}] confirmed but no session cookie arrived; url={page.url} keys={sorted(final_map.keys())}")
+                            sess.status = "error"
+                            sess.message = (
+                                f"手机端已确认，但 {'抖音' if plat == 'douyin' else 'TikTok'} 未下发登录会话 Cookie"
+                                "（可能触发了跨区风控或需二次验证）；请点击刷新重试，或改用下方 F12 复制 cURL 粘贴。"
+                            )
+                            return
 
-                    await asyncio.sleep(1.2)
+                    await asyncio.sleep(1.0)
 
                 if sess.status not in ("confirmed", "cancelled", "expired", "captcha", "error"):
                     sess.status = "expired"

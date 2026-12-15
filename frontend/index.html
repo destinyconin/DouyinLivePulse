@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>抖韵直播看板 · Douyin Live Pulse</title>
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.4.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -431,10 +431,11 @@
             </div>
 
             <div class="inline-notice hidden" id="ecomLoginTip">当前未登录 Cookie · 点此配置登录态 Cookie 以解锁完整小黄车商品橱窗、实时售价与销量估算</div>
+            <div class="inline-notice hidden" id="ecomLocalLifeNote" style="cursor:default">🎟 本地生活团购直播：抖音 Web 端不开放团购货架价格，系统已实时捕获商品图片（自动转码 HEIC）、名称与抢购动态；点击下方任意商品「售价」可手动补录单价以精准估算 GMV。</div>
 
             <!-- Currently Explaining Product Spotlight -->
             <div class="ecom-explain-box hidden" id="ecomExplainBox">
-              <img class="ecom-cover-lg" id="ecomExplainCover" src="" alt="" />
+              <img class="ecom-cover-lg" id="ecomExplainCover" src="" alt="" referrerpolicy="no-referrer" />
               <div class="ecom-explain-info">
                 <div class="ecom-explain-meta">
                   <span class="badge badge-danger">● 正在讲解</span>
@@ -1910,6 +1911,6 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=4.4.0"></script>
 </body>
 </html>
