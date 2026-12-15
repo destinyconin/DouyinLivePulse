@@ -4104,9 +4104,9 @@
         : "独立存储于 cookie 槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众画像分析。";
 
       $("ckManualHint").innerHTML = isTT
-        ? `<strong>推荐：从您本人电脑浏览器 5 秒导入 TikTok Cookie（不触发异地 2135 验证）：</strong><br/>`
-          + `• <strong>方式 A（最简 · 仅复制 1 个值）</strong>：在 <a href="https://www.tiktok.com/login" target="_blank" rel="noopener">www.tiktok.com</a> 扫码登录后，按 <code>F12</code> → <strong>应用 (Application)</strong> → <strong>Cookie</strong> → <code>https://www.tiktok.com</code> → 复制 <code>sessionid</code> 的值直接粘贴到下方即可；<br/>`
-          + `• <strong>方式 B（完整 Cookie）</strong>：按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存（同时支持 Cookie-Editor JSON；误贴抖音会自动拦截）。`
+        ? `<strong>推荐：在您本人电脑浏览器完成登录后 5 秒导入 TikTok Cookie：</strong><br/>`
+          + `• <strong>方式 A（完整 Cookie · 推荐，含区域 IDC）</strong>：在 <a href="https://www.tiktok.com/login" target="_blank" rel="noopener">www.tiktok.com</a> 登录（含短信/密码验证）后刷新，按 <code>F12</code> → <strong>网络 (Network)</strong> → 右键任意 <code>www.tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存；<br/>`
+          + `• <strong>方式 B（仅复制 1 个值 / JSON）</strong>：按 <code>F12</code> → <strong>应用 (Application)</strong> → <strong>Cookie</strong> → <code>https://www.tiktok.com</code> → 复制 <code>sessionid</code> 的值直接粘贴（同时支持 Cookie-Editor JSON；误贴抖音会自动拦截）。`
         : `<strong>备选手动方式（复制抖音 cURL）：</strong><br/>1. 浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener">live.douyin.com</a> 登录抖音；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>live.douyin.com</code> 请求 → <strong>复制为 cURL (bash)</strong>（勿用 <code>document.cookie</code>，读不到 HttpOnly <code>sessionid</code>）；<br/>3. 整段粘贴到下方保存（若误贴 TikTok Cookie 会自动拦截，防止混淆）。`;
 
       $("openDouyinWebBtn").textContent = isTT ? "打开 TikTok 网页版" : "打开抖音网页版";
@@ -4356,6 +4356,13 @@
         $("cookieTextarea").value = savedVal;
         if (!val) {
           showToast(`已清空【${label}】Cookie`, "info");
+          return;
+        }
+        if (!savedVal) {
+          const msg = diag.message || `保存【${label}】Cookie 失败：服务端未写入数据，请刷新页面后重试`;
+          $("cookieDiag").textContent = msg;
+          $("cookieDiag").classList.remove("hidden");
+          showToast(msg, "error");
           return;
         }
         if (diag.has_login) {

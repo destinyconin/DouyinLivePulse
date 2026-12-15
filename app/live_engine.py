@@ -366,21 +366,62 @@ def normalize_cookie_input(raw_input: str) -> str:
         except Exception:
             pass
 
-    # 2. cURL command (bash or cmd with ^ escapes)
+    # 2. cURL command (bash, ANSI-C $'...', POSIX '\'', or Windows cmd with ^ escapes)
     if re.match(r"^\s*curl\b", text, re.IGNORECASE):
         unfolded = text.replace("^\r\n", " ").replace("^\n", " ").replace("\\\r\n", " ").replace("\\\n", " ")
-        # Match -b '...' / --cookie '...' / -H 'cookie: ...' (single or double quotes, with or without ^)
-        cleaned = unfolded.replace('^"', '"').replace("^%", "%").replace("^&", "&")
-        patterns = [
-            r"""(?:^|\s)(?:-b|--cookie)\s+\$?'([^']+)'""",
-            r"""(?:^|\s)(?:-b|--cookie)\s+"([^"]+)\"""",
-            r"""(?:^|\s)-H\s+\$?'cookie\s*:\s*([^']+)'""",
-            r"""(?:^|\s)-H\s+"cookie\s*:\s*([^"]+)\"""",
-        ]
-        for pat in patterns:
-            m = re.search(pat, cleaned, re.IGNORECASE)
-            if m:
-                return m.group(1).strip()
+        cleaned = (
+            unfolded.replace('^"', '"')
+            .replace("^%", "%")
+            .replace("^&", "&")
+            .replace("^|", "|")
+            .replace("^<", "<")
+            .replace("^>", ">")
+            .replace("^^", "^")
+        )
+
+        def _unescape_ansi_c(s: str) -> str:
+            return re.sub(
+                r"""\\([\\'"nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})""",
+                lambda m: (
+                    {"\\": "\\", "'": "'", '"': '"', "n": "\n", "r": "\r", "t": "\t"}[m.group(1)]
+                    if m.group(1) in ("\\", "'", '"', "n", "r", "t")
+                    else chr(int(m.group(1)[1:], 16))
+                ),
+                s,
+            )
+
+        def _extract_curl_cookies(src: str) -> list[tuple[int, str]]:
+            hits: list[tuple[int, str]] = []
+            # Flag forms: -b / --cookie (space or =) and -H / --header (cookie: ...)
+            specs = [
+                # ANSI-C quoted ($'...'), POSIX single-quoted ('...'), double-quoted ("...")
+                (r"""(?:^|\s)(?:-b|--cookie)(?:\s+|=)\$'((?:\\.|[^'\\])*)'""", _unescape_ansi_c),
+                (r"""(?:^|\s)(?:-b|--cookie)(?:\s+|=)'((?:'\\''|[^'])*)'""", lambda s: s.replace("'\\''", "'")),
+                (r"""(?:^|\s)(?:-b|--cookie)(?:\s+|=)"((?:\\.|[^"\\])*)\"""", lambda s: s.replace('\\"', '"').replace("\\\\", "\\")),
+                (r"""(?:^|\s)(?:-H|--header)(?:\s+|=)\$'cookie\s*:\s*((?:\\.|[^'\\])*)'""", _unescape_ansi_c),
+                (r"""(?:^|\s)(?:-H|--header)(?:\s+|=)'cookie\s*:\s*((?:'\\''|[^'])*)'""", lambda s: s.replace("'\\''", "'")),
+                (r"""(?:^|\s)(?:-H|--header)(?:\s+|=)"cookie\s*:\s*((?:\\.|[^"\\])*)\"""", lambda s: s.replace('\\"', '"').replace("\\\\", "\\")),
+            ]
+            for pat, xform in specs:
+                for m in re.finditer(pat, src, re.IGNORECASE):
+                    val = xform(m.group(1)).strip()
+                    if val:
+                        hits.append((m.start(), val))
+            hits.sort(key=lambda item: item[0])
+            # Deduplicate identical segments while preserving order
+            out: list[tuple[int, str]] = []
+            seen: set[str] = set()
+            for pos, val in hits:
+                if val not in seen:
+                    seen.add(val)
+                    out.append((pos, val))
+            return out
+
+        extracted = _extract_curl_cookies(cleaned)
+        if extracted:
+            return "; ".join(v for _, v in extracted)
+        # Never fall through and save a raw `curl 'https://...'` command that contains no Cookie header
+        return ""
 
     # 3. Netscape cookies.txt tab-separated lines
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -426,6 +467,20 @@ def validate_cookie_string(
         }
 
     raw = normalize_cookie_input(cookie_str)
+    if not raw and re.match(r"^\s*curl\b", str(cookie_str or "").strip(), re.IGNORECASE):
+        return {
+            "ok": False,
+            "wrong_platform": "",
+            "token_count": 0,
+            "has_ttwid": False,
+            "has_login": False,
+            "has_web_id": False,
+            "normalized_cookie": "",
+            "details": ["cURL 命令中未包含 Cookie 请求头"],
+            "network_ok": False,
+            "network_msg": "",
+            "message": "⚠️ 这条 cURL 命令中不含 Cookie（可能复制了静态资源/预检请求），请刷新页面后复制 live.douyin.com 主请求或接口请求。",
+        }
     parsed = trans_cookies(raw)
     keys = set(parsed.keys())
 

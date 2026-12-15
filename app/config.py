@@ -121,7 +121,7 @@ class ConfigManager:
 
     @staticmethod
     def _merge_into(target: dict[str, Any], incoming: dict[str, Any]) -> None:
-        for key in ("cookie", "last_room", "theme"):
+        for key in ("cookie", "tiktok_cookie", "last_room", "theme"):
             if isinstance(incoming.get(key), str):
                 target[key] = incoming[key]
         if target["theme"] not in ("light", "dark"):
@@ -180,9 +180,14 @@ class ConfigManager:
 
     def public_snapshot(self) -> dict[str, Any]:
         snap = self.snapshot()
-        ck = snap.get("cookie") or ""
-        snap["has_cookie"] = bool(ck.strip())
-        snap["cookie_length"] = len(ck.strip())
+        ck = (snap.get("cookie") or "").strip()
+        tt_ck = (snap.get("tiktok_cookie") or "").strip()
+        snap["has_cookie"] = bool(ck)
+        snap["cookie_length"] = len(ck)
+        snap["has_douyin_login"] = any(k in ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "uid_tt="))
+        snap["has_tiktok_cookie"] = bool(tt_ck)
+        snap["tiktok_cookie_length"] = len(tt_ck)
+        snap["has_tiktok_login"] = any(k in tt_ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "sid_guard=", "uid_tt=", "uid_tt_ss="))
         detected_ff = detect_ffmpeg_binary(snap["recorder"].get("ffmpeg_path", ""))
         snap["recorder"]["resolved_ffmpeg"] = detected_ff
         snap["recorder"]["ffmpeg_available"] = bool(detected_ff)
@@ -213,6 +218,10 @@ class ConfigManager:
     def get_cookie(self) -> str:
         with self._lock:
             return str(self._data.get("cookie") or "")
+
+    def get_tiktok_cookie(self) -> str:
+        with self._lock:
+            return str(self._data.get("tiktok_cookie") or "")
 
     def get_saved_rooms(self) -> list[dict[str, Any]]:
         with self._lock:

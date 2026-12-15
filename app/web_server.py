@@ -1248,7 +1248,13 @@ class LocalAppServer:
                         {"ok": False, "error": cookie_diag.get("message") or "平台不匹配：请切换到 TikTok 标签页保存", "cookie_diag": cookie_diag},
                         status=400,
                     )
-                body["cookie"] = cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_dy)
+                norm_dy = cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_dy)
+                if not norm_dy:
+                    return web.json_response(
+                        {"ok": False, "error": cookie_diag.get("message") or "未能从粘贴内容中提取到有效的抖音 Cookie", "cookie_diag": cookie_diag},
+                        status=400,
+                    )
+                body["cookie"] = norm_dy
             else:
                 body["cookie"] = ""
                 cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空抖音 Cookie"}
@@ -1262,7 +1268,13 @@ class LocalAppServer:
                         {"ok": False, "error": tiktok_cookie_diag.get("message") or "平台不匹配：请切换到抖音标签页保存", "tiktok_cookie_diag": tiktok_cookie_diag},
                         status=400,
                     )
-                body["tiktok_cookie"] = tiktok_cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_tt)
+                norm_tt = tiktok_cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_tt)
+                if not norm_tt:
+                    return web.json_response(
+                        {"ok": False, "error": tiktok_cookie_diag.get("message") or "未能从粘贴内容中提取到有效的 TikTok Cookie", "tiktok_cookie_diag": tiktok_cookie_diag},
+                        status=400,
+                    )
+                body["tiktok_cookie"] = norm_tt
             else:
                 body["tiktok_cookie"] = ""
                 tiktok_cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空 TikTok Cookie"}

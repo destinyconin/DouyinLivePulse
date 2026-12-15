@@ -405,8 +405,9 @@ class QRLoginManager:
                                         region_hint = f"（账号所在区 {host}）" if host else ""
                                         qr_meta["verify_reason"] = (
                                             f"TikTok 触发了二次身份验证 (IDV / 错误码 2135){region_hint}："
-                                            "因为本云服务器为美国机房 IP 且为无痕新设备，您在 App 点击确定后 TikTok 要求在浏览器内额外完成安全/2FA 验证。"
-                                            "请直接点击下方「打开 TikTok 网页版」在您本人常用浏览器完成登录，再复制 cURL 或 sessionid 粘贴导入（最稳定且不触发异地风控）。"
+                                            "您在 App 点击确定后，TikTok 要求在浏览器内完成额外核验（如短信验证码或密码验证）。"
+                                            "为保障账号安全，云端无痕浏览器不会代您收集密码或绕过 2FA 验证；"
+                                            "请点击下方「打开 TikTok 网页版」在您本人浏览器完成登录，再复制 cURL (bash) 或 sessionid 粘贴导入。"
                                         )
                                     else:
                                         extra_desc = f"：{desc_txt}" if desc_txt else ""

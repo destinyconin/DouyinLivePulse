@@ -130,6 +130,15 @@ def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[st
         }
 
     norm = normalize_cookie_input(raw_input)
+    if not norm and re.match(r"^\s*curl\b", str(raw_input or "").strip(), re.IGNORECASE):
+        return {
+            "ok": False,
+            "wrong_platform": "",
+            "has_login": False,
+            "token_count": 0,
+            "normalized_cookie": "",
+            "message": "⚠️ 这条 cURL 命令中不含 Cookie（可能复制了静态资源/预检请求或未登录前的请求），请登录后刷新页面，复制 www.tiktok.com 主请求或 /api/ 请求。",
+        }
     # Convenience: if user pastes a bare sessionid copied from F12 -> Application -> Cookies -> sessionid
     if norm and "=" not in norm and " " not in norm and re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", norm):
         norm = f"sessionid={norm}"
@@ -137,35 +146,44 @@ def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[st
     keys = set(cmap.keys())
     session_id = cmap.get("sessionid") or cmap.get("sessionid_ss") or cmap.get("sid_tt") or cmap.get("sid_guard") or ""
     has_login = bool(session_id or cmap.get("uid_tt") or cmap.get("uid_tt_ss"))
-    tt_idc = cmap.get("tt-target-idc") or ""
+    tt_idc = cmap.get("tt-target-idc") or cmap.get("store-idc") or ""
 
     account_name = ""
     net_ok = None
     net_msg = ""
     if test_network and norm:
-        try:
-            s = creq.Session(impersonate="chrome124")
-            r = s.get(
-                "https://www.tiktok.com/passport/web/account/info/?aid=1459",
-                headers={"Cookie": norm, "Referer": "https://www.tiktok.com/", "Accept": "application/json"},
-                timeout=10,
-            )
-            if r.status_code == 200 and r.text.strip().startswith("{"):
-                j = r.json()
-                d = j.get("data") or {}
-                if j.get("message") == "success" and (d.get("username") or d.get("screen_name") or d.get("user_id_str")):
-                    account_name = str(d.get("username") or d.get("screen_name") or "").strip()
-                    net_ok = True
-                    net_msg = f"TikTok 登录态有效（账号 @{account_name}）" if account_name else "TikTok 登录态校验有效"
+        idc_low = tt_idc.lower()
+        if idc_low.startswith(("eu", "ie", "no", "gb")):
+            hosts = ["login-eu.www.tiktok.com", "www.tiktok.com", "web-sg.tiktok.com"]
+        elif idc_low.startswith(("sg", "ali", "my", "ap", "jp", "kr")):
+            hosts = ["web-sg.tiktok.com", "www.tiktok.com", "login-eu.www.tiktok.com"]
+        else:
+            hosts = ["www.tiktok.com", "login-eu.www.tiktok.com", "web-sg.tiktok.com"]
+
+        s = creq.Session(impersonate="chrome124")
+        hdrs = {"Cookie": norm, "Referer": "https://www.tiktok.com/", "Accept": "application/json"}
+        if cmap.get("tt-target-idc"):
+            hdrs["tt-target-idc"] = cmap["tt-target-idc"]
+        last_err = ""
+        for host in hosts:
+            try:
+                r = s.get(f"https://{host}/passport/web/account/info/?aid=1459", headers=hdrs, timeout=8)
+                if r.status_code == 200 and r.text.strip().startswith("{"):
+                    j = r.json()
+                    d = j.get("data") or {}
+                    if j.get("message") == "success" and (d.get("username") or d.get("screen_name") or d.get("user_id_str")):
+                        account_name = str(d.get("username") or d.get("screen_name") or "").strip()
+                        net_ok = True
+                        net_msg = f"TikTok 登录态有效（账号 @{account_name} · {host}）" if account_name else f"TikTok 登录态校验有效（{host}）"
+                        break
+                    last_err = f"{d.get('description') or j.get('message') or '请重新登录'}"
                 else:
-                    net_ok = False
-                    net_msg = f"TikTok 接口提示未登录或 Cookie 已过期（{d.get('description') or j.get('message') or '请重新扫码'}）"
-            else:
-                net_ok = False
-                net_msg = f"连通返回 HTTP {r.status_code}"
-        except Exception as exc:
+                    last_err = f"HTTP {r.status_code}"
+            except Exception as exc:
+                last_err = f"异常: {exc}"
+        if net_ok is not True:
             net_ok = False
-            net_msg = f"TikTok 连通检测异常: {exc}"
+            net_msg = f"TikTok 接口提示未登录或 Cookie 已过期（{last_err or '请重新登录'}）"
 
     login_hint = (
         "✅ 已识别 TikTok 登录态（sessionid）"
