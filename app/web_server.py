@@ -48,6 +48,12 @@ from app.live_engine import (
 )
 from app.paths import detect_ffmpeg_binary, get_resource_path
 from app.product_analyzer import analyze_product_link
+from app.product_boards import (
+    fetch_live_ecom_rooms_board,
+    fetch_product_hot_and_sales_board,
+    fetch_product_search_board,
+    fetch_product_seeding_board,
+)
 from app.qr_login import QRLoginManager
 from app.short_video import (
     analyze_creator_and_videos,
@@ -312,11 +318,17 @@ class LocalAppServer:
         app.router.add_get("/api/boards/hot_videos", self._handle_board_hot_videos)
         app.router.add_get("/api/boards/rising", self._handle_board_rising)
 
-        # Product Link Analysis (商品链接分析)
+        # Product Link Analysis & Multi-Dimensional Product Rankings (商品榜单与商品分析)
         app.router.add_post("/api/product/analyze", self._handle_product_analyze)
         app.router.add_get("/api/product/reports", self._handle_product_list_reports)
         app.router.add_get("/api/product/reports/{report_id}", self._handle_sv_get_report)
         app.router.add_delete("/api/product/reports/{report_id}", self._handle_product_delete_report)
+        app.router.add_get("/api/product_boards/hot_24h", self._handle_pboard_hot_or_sales)
+        app.router.add_get("/api/product_boards/sales", self._handle_pboard_hot_or_sales)
+        app.router.add_get("/api/product_boards/search", self._handle_pboard_search)
+        app.router.add_get("/api/product_boards/live_ecom", self._handle_pboard_live_ecom)
+        app.router.add_get("/api/product_boards/seeding", self._handle_pboard_seeding)
+        app.router.add_get("/api/product_boards/export.csv", self._handle_pboard_export_csv)
 
         # 7-Day Monitoring History Analytics & Historical Room Management
         app.router.add_get("/api/history/rooms", self._handle_history_rooms)
@@ -1624,6 +1636,161 @@ class LocalAppServer:
         except Exception as exc:
             logger.warning(f"获取抖音上升热度榜异常: {exc}")
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    # ---------- Product Rankings / E-Commerce Boards (商品榜单) ----------
+
+    def _collect_active_ecom_products(self, tenant: UserTenant) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for summ in tenant.manager.get_all_summaries():
+            lid = str(summ.get("live_id") or "")
+            if not lid or lid.startswith("tt:"):
+                continue
+            sess = tenant.manager.get_room(lid)
+            if not sess or not hasattr(sess, "ecom"):
+                continue
+            snap = sess.ecom.snapshot()
+            anchor = str(summ.get("anchor_name") or lid)
+            viewers = int(summ.get("current_viewers") or 0)
+            for p in (snap.get("products") or []):
+                row = dict(p)
+                row["live_id"] = lid
+                row["anchor_name"] = anchor
+                row["room_viewers"] = viewers
+                row["is_within_24h"] = True
+                out.append(row)
+        return out
+
+    async def _handle_pboard_hot_or_sales(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        is_sales = request.path.endswith("/sales")
+        board_mode = "sales" if is_sales else "hot_24h"
+        sort_by = str(request.query.get("sort") or ("sales" if is_sales else "hot")).strip()
+        category = str(request.query.get("category") or "all").strip()
+        price_band = str(request.query.get("price_band") or "all").strip()
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            active_prods = await asyncio.to_thread(self._collect_active_ecom_products, tenant)
+            cookie = tenant.config.get_cookie()
+            data = await asyncio.to_thread(
+                fetch_product_hot_and_sales_board,
+                self.db,
+                user["id"],
+                cookie,
+                board_mode,
+                sort_by,
+                category,
+                price_band,
+                active_prods,
+                force,
+            )
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取商品{board_mode}榜单异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_pboard_search(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        category = str(request.query.get("category") or "all").strip()
+        keyword = str(request.query.get("keyword") or "").strip()
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_product_search_board, auth, category, keyword, force)
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取商品搜索榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_pboard_live_ecom(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            cookie = tenant.config.get_cookie()
+            data = await asyncio.to_thread(fetch_live_ecom_rooms_board, cookie, force)
+            # Don't bloat room-list response with raw live_products array
+            resp_data = {k: v for k, v in data.items() if k != "live_products"}
+            return web.json_response({"ok": True, **resp_data})
+        except Exception as exc:
+            logger.warning(f"获取实时带货直播间榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_pboard_seeding(self, request: web.Request) -> web.Response:
+        _, tenant = self._require_user(request)
+        force = str(request.query.get("refresh") or "0") in ("1", "true", "yes")
+        try:
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_product_seeding_board, auth, force)
+            return web.json_response({"ok": True, **data})
+        except Exception as exc:
+            logger.warning(f"获取官方种草榜异常: {exc}")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_pboard_export_csv(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        board = str(request.query.get("board") or "hot_24h").strip()
+        category = str(request.query.get("category") or "all").strip()
+        price_band = str(request.query.get("price_band") or "all").strip()
+        sort_by = str(request.query.get("sort") or ("sales" if board == "sales" else "hot")).strip()
+        keyword = str(request.query.get("keyword") or "").strip()
+
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        w = csv.writer(buf)
+
+        if board == "search":
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_product_search_board, auth, category, keyword, False)
+            w.writerow(["排名", "商品热搜词", "品类", "综合搜索指数", "电商转化指数(CVR)", "商业竞价(eCPM)", "电商曝光权重", "商品卡曝光", "直播曝光", "搜索热度", "意图标签"])
+            for it in (data.get("items") or []):
+                w.writerow([
+                    it.get("rank"), it.get("keyword"), it.get("category_label"),
+                    it.get("composite_score"), it.get("ecom_cvr_index"), it.get("ecpm_score"),
+                    it.get("ecom_shw_index"), it.get("shw_good_index"), it.get("shw_live_index"),
+                    it.get("rough_score"), " / ".join(it.get("intent_tags") or []),
+                ])
+        elif board == "live_ecom":
+            data = await asyncio.to_thread(fetch_live_ecom_rooms_board, tenant.config.get_cookie(), False)
+            w.writerow(["排名", "带货主播", "直播间标题", "品类", "当前在线", "累计场观", "点赞数", "橱窗商品数", "主推商品", "主推价(元)", "RoomID"])
+            for it in (data.get("items") or []):
+                w.writerow([
+                    it.get("rank"), it.get("anchor_name"), it.get("title"), it.get("category_label"),
+                    it.get("user_count"), it.get("total_user"), it.get("like_count"),
+                    it.get("cart_count"), it.get("top_product_title"), it.get("top_product_price"), it.get("room_id"),
+                ])
+        elif board == "seeding":
+            auth = await asyncio.to_thread(self._build_sv_auth, tenant)
+            data = await asyncio.to_thread(fetch_product_seeding_board, auth, False)
+            w.writerow(["排名", "种草热词", "标签", "品类", "官方热度值", "在看人数", "相关视频", "上榜时间"])
+            for it in (data.get("items") or []):
+                w.writerow([
+                    it.get("rank"), it.get("word"), it.get("label_text"), it.get("category_label"),
+                    it.get("hot_value"), it.get("view_count"), it.get("video_count"), it.get("event_time_str"),
+                ])
+        else:
+            active_prods = await asyncio.to_thread(self._collect_active_ecom_products, tenant)
+            data = await asyncio.to_thread(
+                fetch_product_hot_and_sales_board,
+                self.db, user["id"], tenant.config.get_cookie(),
+                "sales" if board == "sales" else "hot_24h",
+                sort_by, category, price_band, active_prods, False,
+            )
+            w.writerow(["排名", "商品名称", "品类", "售价(元)", "原价(元)", "折扣", "24h/本场热卖(件)", "累计销量(件)", "估算GMV(元)", "24h热卖指数", "关联直播间", "数据来源", "商品ID"])
+            for it in (data.get("items") or []):
+                w.writerow([
+                    it.get("rank"), it.get("title"), it.get("category_label"),
+                    it.get("price"), it.get("regular_price"), it.get("discount_label"),
+                    it.get("sales_24h"), it.get("sales_total"), it.get("total_est_gmv"),
+                    it.get("hot_score"), it.get("anchor_name"), it.get("source_label"), it.get("product_id"),
+                ])
+
+        fname = f"douyin_product_board_{board}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        return web.Response(
+            text=buf.getvalue(),
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": f'attachment; filename="{fname}"',
+            },
+        )
 
     # ---------- 7-Day Monitoring History Analytics ----------
 

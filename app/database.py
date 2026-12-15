@@ -1311,6 +1311,94 @@ class Database:
             conn.commit()
             return int(cur.rowcount or 0)
 
+    def get_all_user_ecom_products(
+        self,
+        user_id: int,
+        hours: int | None = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Fetch monitored e-commerce products across ALL rooms of a user (optionally within last N hours)."""
+        uid = int(user_id)
+        lim = max(1, min(600, int(limit or 300)))
+        with self._lock, self._connect() as conn:
+            # Build live_id -> anchor_name lookup from recent room_sessions
+            anchor_map: dict[str, str] = {}
+            try:
+                srows = conn.execute(
+                    """
+                    SELECT live_id, anchor_name FROM room_sessions
+                    WHERE user_id=? AND anchor_name != ''
+                    ORDER BY started_at DESC
+                    """,
+                    (uid,),
+                ).fetchall()
+                for sr in srows:
+                    lid = str(sr["live_id"] or "")
+                    if lid and lid not in anchor_map:
+                        anchor_map[lid] = str(sr["anchor_name"] or "")
+            except Exception:
+                pass
+
+            if hours is not None and hours > 0:
+                since = time.time() - float(hours) * 3600.0
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=? AND updated_at >= ?
+                    ORDER BY session_sales DESC, session_gmv DESC, sales_total DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, since, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ecom_products
+                    WHERE user_id=?
+                    ORDER BY sales_total DESC, session_sales DESC, session_gmv DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, lim),
+                ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        now_ts = time.time()
+        for r in rows:
+            lid = str(r["live_id"] or "")
+            price = round(float(r["price"] or 0.0), 2)
+            reg_price = round(float(r["regular_price"] or 0.0), 2)
+            sales_tot = int(r["sales_total"] or 0)
+            sess_sales = int(r["session_sales"] or 0)
+            sess_gmv = round(float(r["session_gmv"] or 0.0), 2)
+            if sess_gmv <= 0 and sess_sales > 0 and price > 0:
+                sess_gmv = round(sess_sales * price, 2)
+            tot_gmv = round(sales_tot * price, 2) if (sales_tot > 0 and price > 0) else sess_gmv
+            upd_ts = float(r["updated_at"] or 0.0)
+            out.append({
+                "live_id": lid,
+                "anchor_name": anchor_map.get(lid) or f"直播间 {lid}",
+                "promotion_id": str(r["promotion_id"] or ""),
+                "product_id": str(r["product_id"] or r["promotion_id"] or ""),
+                "title": str(r["title"] or f"商品#{str(r['promotion_id'] or '')[-4:]}").strip(),
+                "elastic_title": str(r["elastic_title"] or "").strip(),
+                "cover": str(r["cover"] or "").strip(),
+                "price": price,
+                "regular_price": reg_price,
+                "price_header": str(r["price_header"] or "").strip(),
+                "in_stock": bool(r["in_stock"]),
+                "sales_total": sales_tot,
+                "session_sales": sess_sales,
+                "session_gmv": sess_gmv,
+                "total_est_gmv": tot_gmv,
+                "buy_intention": int(r["buy_intention"] or 0),
+                "explain_count": int(r["explain_count"] or 0),
+                "detail_url": str(r["detail_url"] or "").strip(),
+                "updated_ts": upd_ts,
+                "is_within_24h": (now_ts - upd_ts) <= 86400.0 if upd_ts > 0 else False,
+                "updated_at": datetime.fromtimestamp(upd_ts, BJ_TZ).strftime("%m-%d %H:%M") if upd_ts > 0 else "-",
+            })
+        return out
+
     # ---------- PK Battle Persistence ----------
 
     def upsert_pk_battle(self, user_id: int, live_id: str, rec: dict[str, Any]) -> None:

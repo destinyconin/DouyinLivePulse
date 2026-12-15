@@ -54,6 +54,14 @@
     hbVideoCh: "all",
     hbSearch: "",
     hbData: { hot_search: null, rising: null, hot_videos: null },
+    pbTab: "hot_24h",
+    pbCat: "all",
+    pbPriceBand: "all",
+    pbSalesSort: "sales",
+    pbSearchCat: "all",
+    pbSearchSeed: "",
+    pbFilter: "",
+    pbData: { hot_24h: null, sales: null, search: null, live_ecom: null, seeding: null },
     prodReport: null,
     prodReports: [],
     roomPlatformFilter: "all",
@@ -226,8 +234,14 @@
     document.querySelectorAll(".cl-nav-item[data-view], .mbn-item[data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
-    ["monitor", "overview", "history", "shortvideo", "hotboards", "product", "recordings", "admin"].forEach((v) => {
-      const paneId = v === "shortvideo" ? "viewShortVideo" : v === "hotboards" ? "viewHotBoards" : ("view" + v.charAt(0).toUpperCase() + v.slice(1));
+    ["monitor", "overview", "history", "shortvideo", "hotboards", "productboards", "product", "recordings", "admin"].forEach((v) => {
+      const paneId = v === "shortvideo"
+        ? "viewShortVideo"
+        : v === "hotboards"
+        ? "viewHotBoards"
+        : v === "productboards"
+        ? "viewProductBoards"
+        : ("view" + v.charAt(0).toUpperCase() + v.slice(1));
       const pane = $(paneId);
       if (pane) pane.classList.toggle("hidden", v !== view);
     });
@@ -237,6 +251,7 @@
     else if (view === "history") loadHistoryRooms();
     else if (view === "shortvideo") { renderSvQuickAnchors(); loadSvReports(); }
     else if (view === "hotboards") loadHotBoard(false);
+    else if (view === "productboards") loadProductBoard(false);
     else if (view === "product") loadProductReports();
     else if (view === "recordings") loadRecordings();
     else if (view === "admin") loadAdminAll();
@@ -2648,6 +2663,369 @@
     });
   }
 
+  // ---------- Multi-Dimensional Douyin Product Rankings (商品榜单) ----------
+
+  async function loadProductBoard(forceRefresh = false) {
+    const tab = state.pbTab || "hot_24h";
+    const btn = $("pbRefreshBtn");
+    if (btn) { btn.disabled = true; btn.textContent = "拉取中..."; }
+    try {
+      let url = "";
+      const refQ = forceRefresh ? "1" : "0";
+      if (tab === "hot_24h") {
+        url = `/api/product_boards/hot_24h?category=${encodeURIComponent(state.pbCat)}&price_band=${encodeURIComponent(state.pbPriceBand)}&sort=hot&refresh=${refQ}`;
+      } else if (tab === "sales") {
+        url = `/api/product_boards/sales?category=${encodeURIComponent(state.pbCat)}&price_band=${encodeURIComponent(state.pbPriceBand)}&sort=${encodeURIComponent(state.pbSalesSort)}&refresh=${refQ}`;
+      } else if (tab === "search") {
+        url = `/api/product_boards/search?category=${encodeURIComponent(state.pbSearchCat)}&keyword=${encodeURIComponent(state.pbSearchSeed)}&refresh=${refQ}`;
+      } else if (tab === "live_ecom") {
+        url = `/api/product_boards/live_ecom?refresh=${refQ}`;
+      } else {
+        url = `/api/product_boards/seeding?refresh=${refQ}`;
+      }
+      const res = await apiGet(url);
+      state.pbData[tab] = res;
+      renderProductBoard();
+    } catch (err) {
+      showToast(`加载商品榜单失败: ${err.message}`, "error");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "刷新榜单"; }
+    }
+  }
+
+  function renderProductBoard() {
+    const tab = state.pbTab || "hot_24h";
+    const data = state.pbData[tab];
+    const isProdTable = tab === "hot_24h" || tab === "sales";
+
+    $("pbProductFilters").classList.toggle("hidden", !isProdTable);
+    $("pbSalesSortRow").classList.toggle("hidden", tab !== "sales");
+    $("pbSearchFilters").classList.toggle("hidden", tab !== "search");
+
+    $("pbPaneProducts").classList.toggle("hidden", !isProdTable);
+    $("pbPaneSearch").classList.toggle("hidden", tab !== "search");
+    $("pbPaneLiveEcom").classList.toggle("hidden", tab !== "live_ecom");
+    $("pbPaneSeeding").classList.toggle("hidden", tab !== "seeding");
+
+    if (!data) return;
+    $("pbUpdatedAt").textContent = `更新 ${data.updated_at || "--:--:--"}`;
+
+    const needLogin = Boolean(data.need_login_for_live_scan || data.need_login);
+    $("pbLoginBanner").classList.toggle("hidden", !(needLogin && (isProdTable || tab === "live_ecom")));
+
+    const kw = (state.pbFilter || "").trim().toLowerCase();
+    const rkCls = (rk) => (rk === 1 ? "r1" : rk === 2 ? "r2" : rk === 3 ? "r3" : "");
+
+    // 1. 24h Hot-Selling & Sales Products Table
+    if (isProdTable) {
+      const s = data.summary || {};
+      $("pbSourceNote").textContent = tab === "hot_24h"
+        ? `融合全站实时带货直播间（${s.live_scanned_count || 0} 件）与监控实采商品（${s.monitored_db_count || 0} 件），按 24h 热卖热度综合排序。`
+        : `多维销量榜 · 当前排序：${{ sales: "累计销量", gmv: "估算 GMV", high_price: "高客单 (¥199+)", explain: "直播讲解与加购" }[state.pbSalesSort] || "累计销量"}`;
+      $("pbKpiStrip").innerHTML = `
+        <div class="pk-stat-box"><span>上榜商品数</span><strong>${formatCompact(s.total_products || 0)} 品</strong></div>
+        <div class="pk-stat-box"><span>平均客单价</span><strong class="text-accent">¥${Number(s.avg_price || 0).toFixed(1)}</strong></div>
+        <div class="pk-stat-box"><span>24h / 本场热卖</span><strong>${formatCompact(s.sum_sales_24h || 0)} 件</strong></div>
+        <div class="pk-stat-box"><span>累计估算 GMV</span><strong class="pk-diff-pos">¥${formatCompact(Math.round(s.sum_est_gmv || 0))}</strong></div>
+      `;
+
+      let rows = data.items || [];
+      if (kw) {
+        rows = rows.filter((p) =>
+          (p.title || "").toLowerCase().includes(kw)
+          || (p.anchor_name || "").toLowerCase().includes(kw)
+          || (p.category_label || "").toLowerCase().includes(kw)
+          || (p.product_id || "").includes(kw)
+        );
+      }
+      const tbody = $("pbProductsBody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">当前筛选条件下暂无实采商品（可切换品类、扫码登录抖音扫描全站带货直播间，或先在「实时带货直播间榜」添加监控）</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((p, i) => {
+        const rk = p.rank || i + 1;
+        const thumb = p.cover
+          ? `<img class="pb-thumb" src="${escapeHtml(p.cover)}" alt="" loading="lazy" />`
+          : `<div class="pb-thumb" style="display:flex;align-items:center;justify-content:center;font-size:16px">🛍️</div>`;
+        const tagsHtml = [
+          `<span class="pb-tag">${escapeHtml(p.category_label || "综合好物")}</span>`,
+          p.is_explaining ? `<span class="pb-tag live">正在讲解</span>` : "",
+          p.room_count > 1 ? `<span class="pb-tag accent">${p.room_count} 直播间同卖</span>` : "",
+          ...(p.benefit_tags || []).slice(0, 2).map((t) => `<span class="pb-tag good">${escapeHtml(t)}</span>`),
+        ].filter(Boolean).join("");
+        const origHtml = p.regular_price > p.price && p.price > 0
+          ? `<span class="pb-price-orig">¥${Number(p.regular_price).toFixed(0)}</span>` : "";
+        const discHtml = p.discount_label ? `<span class="pb-disc-badge">${escapeHtml(p.discount_label)}</span>` : "";
+        const gmvTxt = p.total_est_gmv > 0 ? `¥${formatCompact(Math.round(p.total_est_gmv))}` : (p.gmv_24h > 0 ? `¥${formatCompact(Math.round(p.gmv_24h))}` : "-");
+        return `
+          <tr>
+            <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
+            <td>
+              <div class="pb-prod-cell">
+                ${thumb}
+                <div>
+                  <div class="pb-prod-title" title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</div>
+                  <div class="pb-meta-tags">${tagsHtml}</div>
+                </div>
+              </div>
+            </td>
+            <td style="text-align:right;white-space:nowrap">
+              <span class="pb-price-main">${p.price > 0 ? "¥" + Number(p.price).toFixed(2) : "-"}</span>${origHtml}${discHtml}
+            </td>
+            <td style="text-align:right" class="mono-text">
+              <strong>${p.sales_24h > 0 ? "+" + formatCompact(p.sales_24h) : "-"}</strong>
+              ${p.buy_intention > 0 ? `<div class="sub-text" style="font-size:11px">意向 ${formatCompact(p.buy_intention)}</div>` : ""}
+            </td>
+            <td style="text-align:right" class="mono-text">${p.sales_total > 0 ? formatCompact(p.sales_total) : "-"}</td>
+            <td style="text-align:right" class="mono-text"><strong>${gmvTxt}</strong></td>
+            <td>
+              <div style="font-size:12.5px;font-weight:600">${escapeHtml(p.anchor_name || "-")}</div>
+              <div class="sub-text" style="font-size:11px">${escapeHtml(p.source_label || "")}${p.updated_at ? " · " + escapeHtml(p.updated_at) : ""}</div>
+            </td>
+            <td style="text-align:right;white-space:nowrap">
+              <button class="btn btn-primary btn-xxs" data-pb-analyze-idx="${i}">深度分析</button>
+              ${p.detail_url ? `<a class="btn btn-ghost btn-xxs" href="${escapeHtml(p.detail_url)}" target="_blank" rel="noopener">详情</a>` : ""}
+            </td>
+          </tr>`;
+      }).join("");
+
+      tbody.querySelectorAll("[data-pb-analyze-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          const item = rows[Number(btn.dataset.pbAnalyzeIdx)];
+          if (!item) return;
+          const q = item.product_id || item.detail_url || item.title;
+          switchView("product");
+          $("prodQueryInput").value = q;
+          runProductAnalysis({ input: q, product_meta: item });
+        };
+      });
+      return;
+    }
+
+    // 2. Official Douyin Product Search Board
+    if (tab === "search") {
+      $("pbSourceNote").textContent = data.source_note || "数据实时采自抖音官方搜索电商模型。";
+      let rows = data.items || [];
+      if (kw) {
+        rows = rows.filter((x) =>
+          (x.keyword || "").toLowerCase().includes(kw) || (x.category_label || "").toLowerCase().includes(kw)
+        );
+      }
+      const avgEcpm = rows.length ? (rows.reduce((a, b) => a + Number(b.ecpm_score || 0), 0) / rows.length) : 0;
+      const maxCvr = rows.length ? Math.max(...rows.map((x) => Number(x.ecom_cvr_index || 0))) : 0;
+      const topWord = rows[0]?.keyword || "-";
+      $("pbKpiStrip").innerHTML = `
+        <div class="pk-stat-box"><span>实时商品热搜词</span><strong>${rows.length} 个</strong></div>
+        <div class="pk-stat-box"><span>当前榜首热词</span><strong class="text-accent">${escapeHtml(topWord)}</strong></div>
+        <div class="pk-stat-box"><span>峰值电商转化指数</span><strong>${maxCvr.toFixed(1)}</strong></div>
+        <div class="pk-stat-box"><span>平均商业价值 eCPM</span><strong>${avgEcpm.toFixed(1)}</strong></div>
+      `;
+
+      const tbody = $("pbSearchBody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂无匹配的商品搜索热词</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((x, i) => {
+        const rk = x.rank || i + 1;
+        const tags = [
+          `<span class="pb-tag">${escapeHtml(x.category_label || "综合好物")}</span>`,
+          ...(x.intent_tags || []).map((t) => {
+            const c = t.includes("高转化") ? "accent" : t.includes("商品卡") ? "teal" : t.includes("直播") ? "live" : "good";
+            return `<span class="pb-tag ${c}">${escapeHtml(t)}</span>`;
+          }),
+        ].join("");
+        return `
+          <tr>
+            <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
+            <td>
+              <div style="font-weight:700;font-size:13.5px">${escapeHtml(x.keyword)}</div>
+              <div class="pb-meta-tags">${tags}</div>
+            </td>
+            <td style="text-align:right" class="mono-text"><strong class="text-accent">${Number(x.composite_score || 0).toFixed(1)}</strong></td>
+            <td style="text-align:right" class="mono-text">${Number(x.ecom_cvr_index || 0).toFixed(2)}</td>
+            <td style="text-align:right" class="mono-text">${Number(x.ecpm_score || 0).toFixed(1)}</td>
+            <td style="text-align:right" class="mono-text">
+              <div>${Number(x.ecom_shw_index || 0).toFixed(1)}</div>
+              <div class="sub-text" style="font-size:10.5px">卡 ${Number(x.shw_good_index || 0).toFixed(1)} / 播 ${Number(x.shw_live_index || 0).toFixed(1)}</div>
+            </td>
+            <td style="text-align:right" class="mono-text">${Number(x.rough_score || 0).toFixed(1)}</td>
+            <td style="text-align:right;white-space:nowrap">
+              <button class="btn btn-primary btn-xxs" data-pbs-prod="${escapeHtml(x.keyword)}">商品分析</button>
+              <button class="btn btn-secondary btn-xxs" data-pbs-sv="${escapeHtml(x.keyword)}">短视频</button>
+              <a class="btn btn-ghost btn-xxs" href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener">搜同款</a>
+            </td>
+          </tr>`;
+      }).join("");
+
+      tbody.querySelectorAll("[data-pbs-prod]").forEach((btn) => {
+        btn.onclick = () => {
+          const w = btn.dataset.pbsProd || "";
+          switchView("product");
+          $("prodQueryInput").value = w;
+          runProductAnalysis({ input: w });
+        };
+      });
+      tbody.querySelectorAll("[data-pbs-sv]").forEach((btn) => {
+        btn.onclick = () => {
+          const w = btn.dataset.pbsSv || "";
+          switchView("shortvideo");
+          setSvMode("creator");
+          $("svQueryInput").value = w;
+          runSvAnalysis({ query: w });
+        };
+      });
+      return;
+    }
+
+    // 3. Live E-Commerce Rooms Board
+    if (tab === "live_ecom") {
+      $("pbSourceNote").textContent = data.source_note || "实时扫描全站在播带货直播间。";
+      let rows = data.items || [];
+      if (kw) {
+        rows = rows.filter((r) =>
+          (r.anchor_name || "").toLowerCase().includes(kw)
+          || (r.title || "").toLowerCase().includes(kw)
+          || (r.category_label || "").toLowerCase().includes(kw)
+        );
+      }
+      const totalOnline = rows.reduce((a, b) => a + Number(b.user_count || 0), 0);
+      const maxOnline = rows.length ? Math.max(...rows.map((r) => Number(r.user_count || 0))) : 0;
+      const withCart = rows.filter((r) => Number(r.cart_count || 0) > 0).length;
+      $("pbKpiStrip").innerHTML = `
+        <div class="pk-stat-box"><span>在播带货直播间</span><strong>${rows.length} 场</strong></div>
+        <div class="pk-stat-box"><span>实时总在线人数</span><strong class="text-accent">${formatCompact(totalOnline)}</strong></div>
+        <div class="pk-stat-box"><span>单场最高实时在线</span><strong>${formatCompact(maxOnline)}</strong></div>
+        <div class="pk-stat-box"><span>已扫出橱窗商品</span><strong>${withCart} 场</strong></div>
+      `;
+
+      const tbody = $("pbLiveEcomBody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂未扫描到在播带货直播间，请点击右上角「刷新榜单」重试</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((r, i) => {
+        const rk = r.rank || i + 1;
+        const av = r.avatar
+          ? `<img class="pb-avatar" src="${escapeHtml(r.avatar)}" alt="" loading="lazy" />`
+          : `<div class="pb-avatar" style="display:flex;align-items:center;justify-content:center">📺</div>`;
+        const cartInfo = r.cart_count > 0
+          ? `<div><strong>${r.cart_count} 款在售</strong></div><div class="sub-text" style="font-size:11px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.top_product_title)}">${escapeHtml(r.top_product_title || "")} ${r.top_product_price > 0 ? "¥" + Number(r.top_product_price).toFixed(0) : ""}</div>`
+          : `<span class="sub-text">${data.need_login ? "扫码登录可直读橱窗" : "已挂小黄车"}</span>`;
+        return `
+          <tr>
+            <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
+            <td>
+              <div class="pb-prod-cell">
+                ${av}
+                <div>
+                  <div style="font-weight:700">${escapeHtml(r.anchor_name)}</div>
+                  <div class="sub-text" style="font-size:11.5px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.title)}">${escapeHtml(r.title || "正在带货直播中")}</div>
+                </div>
+              </div>
+            </td>
+            <td><span class="pb-tag">${escapeHtml(r.category_label || "综合好物")}</span></td>
+            <td style="text-align:right" class="mono-text"><strong class="text-accent">${formatCompact(r.user_count || 0)}</strong></td>
+            <td style="text-align:right" class="mono-text">${formatCompact(r.total_user || 0)}</td>
+            <td style="text-align:right" class="mono-text">${formatCompact(r.like_count || 0)}</td>
+            <td>${cartInfo}</td>
+            <td style="text-align:right;white-space:nowrap">
+              ${r.web_rid ? `<button class="btn btn-primary btn-xxs" data-pb-mon="${escapeHtml(r.web_rid)}" data-pb-mon-name="${escapeHtml(r.anchor_name)}">+ 加入监控</button>` : `<button class="btn btn-secondary btn-xxs" data-pb-sv-anchor="${escapeHtml(r.anchor_name)}">查主播</button>`}
+              <a class="btn btn-ghost btn-xxs" href="${escapeHtml(r.room_url)}" target="_blank" rel="noopener">打开</a>
+            </td>
+          </tr>`;
+      }).join("");
+
+      tbody.querySelectorAll("[data-pb-mon]").forEach((btn) => {
+        btn.onclick = async () => {
+          const wrid = btn.dataset.pbMon || "";
+          const aname = btn.dataset.pbMonName || wrid;
+          if (!wrid) return;
+          btn.disabled = true;
+          try {
+            const res = await apiPost("/api/rooms/add", { live_id: wrid, auto_start: true });
+            state.rooms = res.rooms || state.rooms;
+            renderRoomTabs();
+            showToast(`已将「${aname}」加入实时监控！`, "success");
+            selectRoom(res.live_id || wrid);
+          } catch (err) {
+            showToast(err.message, "error");
+            btn.disabled = false;
+          }
+        };
+      });
+      tbody.querySelectorAll("[data-pb-sv-anchor]").forEach((btn) => {
+        btn.onclick = () => {
+          const aname = btn.dataset.pbSvAnchor || "";
+          switchView("shortvideo");
+          setSvMode("creator");
+          $("svQueryInput").value = aname;
+          runSvAnalysis({ query: aname });
+        };
+      });
+      return;
+    }
+
+    // 4. Official Seeding Words Board
+    $("pbSourceNote").textContent = data.source_note || "抖音官方种草热词榜。";
+    let rows = data.items || [];
+    if (kw) {
+      rows = rows.filter((x) => (x.word || "").toLowerCase().includes(kw) || (x.category_label || "").toLowerCase().includes(kw));
+    }
+    const topHot = rows[0]?.hot_value || 0;
+    $("pbKpiStrip").innerHTML = `
+      <div class="pk-stat-box"><span>官方种草热词</span><strong>${rows.length} 条</strong></div>
+      <div class="pk-stat-box"><span>当前榜首词条</span><strong class="text-accent">${escapeHtml(rows[0]?.word || "-")}</strong></div>
+      <div class="pk-stat-box"><span>最高官方热度</span><strong>${formatCompact(topHot)}</strong></div>
+      <div class="pk-stat-box"><span>榜单更新时间</span><strong>${escapeHtml(data.active_time || data.updated_at || "-")}</strong></div>
+    `;
+    const tbody = $("pbSeedingBody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-mini">暂无种草榜词条</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map((x, i) => {
+      const rk = x.rank || i + 1;
+      const badge = x.label_text ? `<span class="hb-badge-tag ${x.label_text === "新" ? "new" : x.label_text === "荐" ? "warm" : ""}">${escapeHtml(x.label_text)}</span>` : "";
+      return `
+        <tr>
+          <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
+          <td>
+            <div style="font-weight:700">${escapeHtml(x.word)}${badge}</div>
+            <div class="pb-meta-tags"><span class="pb-tag">${escapeHtml(x.category_label || "种草趋势")}</span></div>
+          </td>
+          <td style="text-align:right" class="mono-text"><strong class="text-accent">${formatCompact(x.hot_value || 0)}</strong></td>
+          <td style="text-align:right" class="mono-text">${formatCompact(x.view_count || 0)}</td>
+          <td style="text-align:right" class="mono-text">${formatCompact(x.video_count || 0)}</td>
+          <td class="mono-text sub-text">${escapeHtml(x.event_time_str || "-")}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button class="btn btn-primary btn-xxs" data-pbseed-prod="${escapeHtml(x.word)}">商品分析</button>
+            <button class="btn btn-secondary btn-xxs" data-pbseed-sv="${escapeHtml(x.word)}">短视频</button>
+            <a class="btn btn-ghost btn-xxs" href="${escapeHtml(x.search_url)}" target="_blank" rel="noopener">搜同款</a>
+          </td>
+        </tr>`;
+    }).join("");
+
+    tbody.querySelectorAll("[data-pbseed-prod]").forEach((btn) => {
+      btn.onclick = () => {
+        const w = btn.dataset.pbseedProd || "";
+        switchView("product");
+        $("prodQueryInput").value = w;
+        runProductAnalysis({ input: w });
+      };
+    });
+    tbody.querySelectorAll("[data-pbseed-sv]").forEach((btn) => {
+      btn.onclick = () => {
+        const w = btn.dataset.pbseedSv || "";
+        switchView("shortvideo");
+        setSvMode("creator");
+        $("svQueryInput").value = w;
+        runSvAnalysis({ query: w });
+      };
+    });
+  }
+
   // ---------- Product Link Analyzer (商品链接分析) ----------
 
   async function loadProductReports() {
@@ -3997,6 +4375,70 @@
       state.hbSearch = $("hbSearchInput").value;
       renderHotBoard();
     };
+
+    // Product Boards controls
+    document.querySelectorAll("#pbMainTabs .tab-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pbTab = btn.dataset.pbtab || "hot_24h";
+        document.querySelectorAll("#pbMainTabs .tab-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        if (!state.pbData[state.pbTab]) loadProductBoard(false);
+        else renderProductBoard();
+      };
+    });
+    document.querySelectorAll("#pbCatTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pbCat = btn.dataset.pbcat || "all";
+        document.querySelectorAll("#pbCatTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        loadProductBoard(false);
+      };
+    });
+    if ($("pbPriceBand")) {
+      $("pbPriceBand").onchange = () => {
+        state.pbPriceBand = $("pbPriceBand").value || "all";
+        loadProductBoard(false);
+      };
+    }
+    document.querySelectorAll("#pbSalesSortTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pbSalesSort = btn.dataset.pbsort || "sales";
+        document.querySelectorAll("#pbSalesSortTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        loadProductBoard(false);
+      };
+    });
+    document.querySelectorAll("#pbSearchCatTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pbSearchCat = btn.dataset.pbscat || "all";
+        state.pbSearchSeed = "";
+        if ($("pbSearchSeedInput")) $("pbSearchSeedInput").value = "";
+        document.querySelectorAll("#pbSearchCatTabs .sub-pill").forEach((b) => b.classList.toggle("active", b === btn));
+        loadProductBoard(false);
+      };
+    });
+    if ($("pbSearchSeedBtn")) {
+      const doSeedSearch = () => {
+        state.pbSearchSeed = ($("pbSearchSeedInput")?.value || "").trim();
+        loadProductBoard(true);
+      };
+      $("pbSearchSeedBtn").onclick = doSeedSearch;
+      if ($("pbSearchSeedInput")) $("pbSearchSeedInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doSeedSearch(); });
+    }
+    if ($("pbFilterInput")) {
+      $("pbFilterInput").oninput = () => {
+        state.pbFilter = $("pbFilterInput").value;
+        renderProductBoard();
+      };
+    }
+    if ($("pbRefreshBtn")) $("pbRefreshBtn").onclick = () => loadProductBoard(true);
+    if ($("pbExportBtn")) {
+      $("pbExportBtn").onclick = () => {
+        const b = state.pbTab || "hot_24h";
+        const cat = b === "search" ? state.pbSearchCat : state.pbCat;
+        const url = `/api/product_boards/export.csv?board=${encodeURIComponent(b)}&category=${encodeURIComponent(cat)}&price_band=${encodeURIComponent(state.pbPriceBand)}&sort=${encodeURIComponent(state.pbSalesSort)}&keyword=${encodeURIComponent(state.pbSearchSeed)}`;
+        window.open(url, "_blank");
+      };
+    }
+    if ($("pbOpenCookieBtn")) $("pbOpenCookieBtn").onclick = () => openCookieModal("douyin");
+    if ($("jumpToProductBoardsBtn")) $("jumpToProductBoardsBtn").onclick = () => switchView("productboards");
 
     // Product Link Analyzer controls
     if ($("prodAnalyzeBtn")) $("prodAnalyzeBtn").onclick = () => runProductAnalysis();

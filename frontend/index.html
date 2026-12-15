@@ -104,6 +104,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
           <span>抖音实时榜单</span>
         </button>
+        <button class="cl-nav-item" data-view="productboards">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>
+          <span>商品榜单</span>
+        </button>
         <button class="cl-nav-item" data-view="product">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
           <span>商品链接分析</span>
@@ -1147,12 +1151,201 @@
         </div>
       </div>
 
+      <!-- VIEW 3.65: Multi-Dimensional Douyin Product Rankings (商品榜单) -->
+      <div class="view-pane hidden" id="viewProductBoards">
+        <div class="page-head">
+          <div>
+            <h2>抖音商品榜单</h2>
+            <p class="sub-text">整合商品 24 小时热卖榜、商品销量榜、官方商品搜索榜、实时带货直播间榜与官方种草榜，支持品类/价格带筛选、CSV 导出与一键商品深度拆解。</p>
+          </div>
+          <div class="head-actions">
+            <span class="pill-muted mono-text" id="pbUpdatedAt">等待加载</span>
+            <input id="pbFilterInput" class="input-sm" type="text" placeholder="筛选商品 / 热词 / 主播..." style="width:180px !important" />
+            <button class="btn btn-secondary btn-sm" id="pbExportBtn">导出 CSV</button>
+            <button class="btn btn-primary btn-sm" id="pbRefreshBtn">刷新榜单</button>
+          </div>
+        </div>
+
+        <!-- 5 Integrated Product Board Tabs + Contextual Sub-Filters -->
+        <div class="cl-card" style="padding:12px 14px;margin-bottom:12px">
+          <div class="hb-main-tabs" id="pbMainTabs">
+            <button class="tab-pill active" data-pbtab="hot_24h">🔥 24小时热卖榜</button>
+            <button class="tab-pill" data-pbtab="sales">💰 商品销量榜</button>
+            <button class="tab-pill" data-pbtab="search">🔍 商品搜索榜</button>
+            <button class="tab-pill" data-pbtab="live_ecom">📺 实时带货直播间榜</button>
+            <button class="tab-pill" data-pbtab="seeding">🌱 官方种草榜</button>
+          </div>
+
+          <!-- Sub-filters for 24h Hot & Sales Boards -->
+          <div class="hb-sub-row" id="pbProductFilters">
+            <div class="gift-subtabs" id="pbCatTabs">
+              <button class="sub-pill active" data-pbcat="all">全部品类</button>
+              <button class="sub-pill" data-pbcat="apparel">服饰鞋包</button>
+              <button class="sub-pill" data-pbcat="beauty">美妆护肤</button>
+              <button class="sub-pill" data-pbcat="food">食品生鲜</button>
+              <button class="sub-pill" data-pbcat="home">家居日用</button>
+              <button class="sub-pill" data-pbcat="digital">数码家电</button>
+              <button class="sub-pill" data-pbcat="health">保健滋补</button>
+              <button class="sub-pill" data-pbcat="baby_sport">母婴运动</button>
+            </div>
+            <div class="head-actions">
+              <select id="pbPriceBand" class="input-sm" style="width:128px !important">
+                <option value="all">全部价格带</option>
+                <option value="0_50">¥50 以下</option>
+                <option value="50_200">¥50 - ¥200</option>
+                <option value="200_500">¥200 - ¥500</option>
+                <option value="500_plus">¥500 以上</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Extra Sort Sub-row for Sales Board -->
+          <div class="hb-sub-row hidden" id="pbSalesSortRow">
+            <div class="gift-subtabs" id="pbSalesSortTabs">
+              <button class="sub-pill active" data-pbsort="sales">累计销量榜</button>
+              <button class="sub-pill" data-pbsort="gmv">估算 GMV 榜</button>
+              <button class="sub-pill" data-pbsort="high_price">高客单热销榜 (¥199+)</button>
+              <button class="sub-pill" data-pbsort="explain">直播讲解与加购榜</button>
+            </div>
+            <span class="sub-text">按真实采集的累计销量、估算流水、客单价与直播讲解热度多维排序</span>
+          </div>
+
+          <!-- Sub-filters for Product Search Board -->
+          <div class="hb-sub-row hidden" id="pbSearchFilters">
+            <div class="gift-subtabs" id="pbSearchCatTabs">
+              <button class="sub-pill active" data-pbscat="all">全品类热搜</button>
+              <button class="sub-pill" data-pbscat="apparel">服饰穿搭</button>
+              <button class="sub-pill" data-pbscat="beauty">美妆护肤</button>
+              <button class="sub-pill" data-pbscat="food">食品零食</button>
+              <button class="sub-pill" data-pbscat="home">家居百货</button>
+              <button class="sub-pill" data-pbscat="digital">数码家电</button>
+              <button class="sub-pill" data-pbscat="health">保健滋补</button>
+              <button class="sub-pill" data-pbscat="baby_sport">母婴运动</button>
+            </div>
+            <div class="head-actions">
+              <input id="pbSearchSeedInput" class="input-sm" type="text" placeholder="自定义品词（如 防晒霜、咖啡）..." style="width:200px !important" />
+              <button class="btn btn-secondary btn-xs" id="pbSearchSeedBtn">查该词搜索榜</button>
+            </div>
+          </div>
+
+          <div class="pb-source-bar">
+            <span class="sub-text" id="pbSourceNote">融合全站热门带货直播间实时橱窗与近 24h 监控实采商品。</span>
+          </div>
+        </div>
+
+        <!-- Smart Login-Unlock Banner (when Douyin Cookie missing/expired for nationwide live cart scanning) -->
+        <div class="pb-login-banner hidden" id="pbLoginBanner">
+          <div>
+            <strong>💡 配置有效抖音登录态 Cookie 可解锁全站实时带货橱窗扫描</strong>
+            <div class="sub-text">当前抖音 Cookie 未登录或已过期，下方展示你历史/正在监控直播间实采商品；扫码登录后将同步扫描全站热门带货直播间最新 24 小时热卖爆品！</div>
+          </div>
+          <button class="btn btn-primary btn-xs" id="pbOpenCookieBtn">📱 扫码登录抖音</button>
+        </div>
+
+        <!-- Board Summary KPI Strip -->
+        <div class="pk-stats-strip" id="pbKpiStrip" style="margin-bottom:12px"></div>
+
+        <!-- Pane 1: 24h Hot-Selling & Sales Products Table -->
+        <div class="cl-card table-card" id="pbPaneProducts">
+          <div class="table-scroll" style="max-height:66vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:52px">排名</th>
+                  <th>商品信息 / 品类 / 卖点标签</th>
+                  <th style="text-align:right">售价 / 折扣</th>
+                  <th style="text-align:right">24h / 本场热卖</th>
+                  <th style="text-align:right">累计销量</th>
+                  <th style="text-align:right">估算 GMV</th>
+                  <th>关联直播间 / 来源</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pbProductsBody">
+                <tr><td colspan="8" class="empty-mini">正在加载商品 24 小时热卖榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 2: Official Douyin Product Search Board Table -->
+        <div class="cl-card table-card hidden" id="pbPaneSearch">
+          <div class="table-scroll" style="max-height:66vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:52px">排名</th>
+                  <th>商品热搜词 / 品类 / 意图信号</th>
+                  <th style="text-align:right">综合搜索指数</th>
+                  <th style="text-align:right">电商转化指数 (CVR)</th>
+                  <th style="text-align:right">商业价值 (eCPM)</th>
+                  <th style="text-align:right">电商曝光 (商品卡/直播)</th>
+                  <th style="text-align:right">搜索热度</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pbSearchBody">
+                <tr><td colspan="8" class="empty-mini">正在拉取抖音官方商品搜索榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 3: Live E-Commerce Rooms Board Table -->
+        <div class="cl-card table-card hidden" id="pbPaneLiveEcom">
+          <div class="table-scroll" style="max-height:66vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:52px">排名</th>
+                  <th>在播带货主播 / 直播间标题</th>
+                  <th>识别品类</th>
+                  <th style="text-align:right">当前实时在线</th>
+                  <th style="text-align:right">累计场观</th>
+                  <th style="text-align:right">本场点赞</th>
+                  <th>实时橱窗 / 主推商品</th>
+                  <th style="text-align:right">快捷操作</th>
+                </tr>
+              </thead>
+              <tbody id="pbLiveEcomBody">
+                <tr><td colspan="8" class="empty-mini">正在扫描全站实时带货直播间...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 4: Official Seeding Words Board Table -->
+        <div class="cl-card table-card hidden" id="pbPaneSeeding">
+          <div class="table-scroll" style="max-height:66vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:52px">排名</th>
+                  <th>官方种草热词 / 关联品类</th>
+                  <th style="text-align:right">官方热度值</th>
+                  <th style="text-align:right">在看人数</th>
+                  <th style="text-align:right">关联视频</th>
+                  <th>上榜时间</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pbSeedingBody">
+                <tr><td colspan="7" class="empty-mini">正在同步抖音官方种草热词榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
       <!-- VIEW 3.7: Douyin Product Link Analyzer (商品链接分析) -->
       <div class="view-pane hidden" id="viewProduct">
         <div class="page-head">
           <div>
             <h2>商品链接分析</h2>
             <p class="sub-text">粘贴抖音商品链接、分享口令（v.douyin.com / haohuo.jinritemai.com）、商品 ID 或关键词，一键解析官方商品详情图、价格/历史直播带货战绩、关联推广短视频、带货达人榜与高频卖点词。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn btn-secondary btn-sm" id="jumpToProductBoardsBtn">🏆 查看商品榜单</button>
           </div>
         </div>
 
@@ -1413,9 +1606,9 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2c1 4 4 6 4 10a4 4 0 1 1-8 0c0-2 1-4 2-6 0 2 1 3 2 3 0-3-1-5 0-7z"/><path d="M4 21h16"/></svg>
         <span>榜单</span>
       </button>
-      <button class="mbn-item" data-view="product">
+      <button class="mbn-item" data-view="productboards">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-        <span>商品</span>
+        <span>商品榜</span>
       </button>
       <button class="mbn-item" data-view="recordings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>
