@@ -444,50 +444,69 @@ class TikTokRoomSession:
 
     def get_summary(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "live_id": self.live_id,
-                "platform": "tiktok",
-                "status": self._status,
-                "status_message": self._status_message,
-                "running": self._running,
-                "schedule_armed": self._schedule_armed,
-                "next_schedule_sec": self._next_schedule_sec,
-                "offline_remaining_sec": self._offline_remaining_sec(),
-                "room": dict(self._room_meta),
-                "task": dict(self.task),
-                "has_stream": bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default")),
-                "recording": self.recorder.status(),
-                "stats": self.stats.compact_summary(),
-                "pk": self.pk.compact_summary(),
-                "ecom": self.ecom.compact_summary(),
-                "analytics": self.analytics.compact_summary(),
-            }
+            status = self._status
+            status_message = self._status_message
+            running = self._running
+            schedule_armed = self._schedule_armed
+            next_schedule_sec = self._next_schedule_sec
+            offline_rem = self._offline_remaining_sec()
+            room_copy = dict(self._room_meta)
+            task_copy = dict(self.task)
+            has_stream = bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default"))
+        return {
+            "live_id": self.live_id,
+            "platform": "tiktok",
+            "status": status,
+            "status_message": status_message,
+            "running": running,
+            "schedule_armed": schedule_armed,
+            "next_schedule_sec": next_schedule_sec,
+            "offline_remaining_sec": offline_rem,
+            "room": room_copy,
+            "task": task_copy,
+            "has_stream": has_stream,
+            "recording": self.recorder.status(),
+            "stats": self.stats.compact_summary(),
+            "pk": self.pk.compact_summary(),
+            "ecom": self.ecom.compact_summary(),
+            "analytics": self.analytics.compact_summary(),
+        }
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
-            stats_snap = self.stats.snapshot()
-            ecom_snap = self.ecom.snapshot()
-            return {
-                "live_id": self.live_id,
-                "platform": "tiktok",
-                "status": self._status,
-                "status_message": self._status_message,
-                "running": self._running,
-                "schedule_armed": self._schedule_armed,
-                "next_schedule_sec": self._next_schedule_sec,
-                "offline_remaining_sec": self._offline_remaining_sec(),
-                "room": dict(self._room_meta),
-                "task": dict(self.task),
-                "has_stream": bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default")),
-                "stream_qualities": sorted(
-                    set(list((self._stream_urls.get("flv") or {}).keys()) + list((self._stream_urls.get("hls") or {}).keys()))
-                ),
-                "recording": self.recorder.status(),
-                "stats": stats_snap,
-                "pk": self.pk.snapshot(),
-                "ecom": ecom_snap,
-                "analytics": self.analytics.snapshot(stats_snap=stats_snap, ecom_snap=ecom_snap),
-            }
+            status = self._status
+            status_message = self._status_message
+            running = self._running
+            schedule_armed = self._schedule_armed
+            next_schedule_sec = self._next_schedule_sec
+            offline_rem = self._offline_remaining_sec()
+            room_copy = dict(self._room_meta)
+            task_copy = dict(self.task)
+            has_stream = bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default"))
+            qualities = sorted(
+                set(list((self._stream_urls.get("flv") or {}).keys()) + list((self._stream_urls.get("hls") or {}).keys()))
+            )
+        stats_snap = self.stats.snapshot()
+        ecom_snap = self.ecom.snapshot()
+        return {
+            "live_id": self.live_id,
+            "platform": "tiktok",
+            "status": status,
+            "status_message": status_message,
+            "running": running,
+            "schedule_armed": schedule_armed,
+            "next_schedule_sec": next_schedule_sec,
+            "offline_remaining_sec": offline_rem,
+            "room": room_copy,
+            "task": task_copy,
+            "has_stream": has_stream,
+            "stream_qualities": qualities,
+            "recording": self.recorder.status(),
+            "stats": stats_snap,
+            "pk": self.pk.snapshot(),
+            "ecom": ecom_snap,
+            "analytics": self.analytics.snapshot(stats_snap=stats_snap, ecom_snap=ecom_snap),
+        }
 
     def get_history(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
@@ -503,7 +522,7 @@ class TikTokRoomSession:
             self._status_message = message
             if room_patch:
                 self._room_meta.update(room_patch)
-            payload = self.get_summary()
+        payload = self.get_summary()
         if self._on_status:
             try:
                 self._on_status(self.live_id, payload)
@@ -541,21 +560,29 @@ class TikTokRoomSession:
     def update_task(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if self._removed:
-                return self.get_state()
-            self.task = normalize_room_task({**self.task, **(patch or {}), "live_id": self.live_id})
-            self._schedule_armed = bool(self.task.get("schedule_enabled", False))
-            if any(k in (patch or {}) for k in ("schedule_enabled", "schedule_start", "schedule_end", "schedule_daily")):
-                self._schedule_triggered_date = ""
-            if self.task.get("alias") and not self._room_meta.get("room_id"):
-                self._room_meta["anchor_name"] = self.task["alias"]
-            if self._schedule_armed and not self._running:
-                self._status = "scheduled"
-                self._status_message = f"定时待命（{self.task['schedule_start']} 开始）"
-            elif not self._schedule_armed and self._status == "scheduled":
-                self._status = "idle"
-                self._status_message = "待启动监控 (TikTok)"
-            self.config.upsert_saved_room(self.task)
-        self._set_status(self._status, self._status_message)
+                removed = True
+                task_copy = None
+            else:
+                removed = False
+                self.task = normalize_room_task({**self.task, **(patch or {}), "live_id": self.live_id})
+                self._schedule_armed = bool(self.task.get("schedule_enabled", False))
+                if any(k in (patch or {}) for k in ("schedule_enabled", "schedule_start", "schedule_end", "schedule_daily")):
+                    self._schedule_triggered_date = ""
+                if self.task.get("alias") and not self._room_meta.get("room_id"):
+                    self._room_meta["anchor_name"] = self.task["alias"]
+                if self._schedule_armed and not self._running:
+                    self._status = "scheduled"
+                    self._status_message = f"定时待命（{self.task['schedule_start']} 开始）"
+                elif not self._schedule_armed and self._status == "scheduled":
+                    self._status = "idle"
+                    self._status_message = "待启动监控 (TikTok)"
+                task_copy = dict(self.task)
+                cur_status, cur_msg = self._status, self._status_message
+        if removed:
+            return self.get_state()
+        if task_copy is not None:
+            self.config.upsert_saved_room(task_copy)
+        self._set_status(cur_status, cur_msg)
         return self.get_state()
 
     def _flush_history_to_db(self, write_snapshot: bool = True, ended: bool = False) -> None:
@@ -598,12 +625,13 @@ class TikTokRoomSession:
             self._last_history_flush_ts = 0.0
             if reset_stats:
                 self._history.clear()
-                self.stats.reset()
-                self.analytics.reset()
                 self._active_broadcast_room_id = ""
                 self._db_session_id = None
-            if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
-                self.config.set_room_auto_monitor(self.live_id, True)
+        if reset_stats:
+            self.stats.reset()
+            self.analytics.reset(keep_persisted=True)
+        if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
+            self.config.set_room_auto_monitor(self.live_id, True)
 
         prefix = "【定时触发】" if triggered_by_schedule else ""
         self._set_status("connecting", f"{prefix}正在连接 TikTok 直播间 @{self.unique_id}...")
@@ -648,11 +676,14 @@ class TikTokRoomSession:
         if allow_persist and hasattr(self.config, "set_room_auto_monitor"):
             self.config.set_room_auto_monitor(self.live_id, False)
         if disarm_schedule:
+            task_to_save = None
             with self._lock:
                 self._schedule_armed = False
                 self.task["schedule_enabled"] = False
                 if allow_persist:
-                    self.config.upsert_saved_room(self.task)
+                    task_to_save = dict(self.task)
+            if task_to_save is not None:
+                self.config.upsert_saved_room(task_to_save)
         else:
             with self._lock:
                 if self._schedule_armed:
@@ -893,7 +924,7 @@ class TikTokRoomSession:
                 if info.get("stream_urls", {}).get("default"):
                     self._stream_urls = info["stream_urls"]
                 if info.get("follower_count", 0) > 0:
-                    self.analytics.ingest_anchor_followers(info["follower_count"], is_intro=True)
+                    self.analytics.ingest_anchor_intro(int(info["follower_count"]), display_id=self.unique_id)
                 if info.get("current_viewers", 0) > 0 or info.get("total_viewers", 0) > 0:
                     self.stats.record_viewer_stats(
                         current=info.get("current_viewers") or None,
@@ -1005,16 +1036,16 @@ class TikTokRoomSession:
                 async def _on_follow(ev: FollowEvent):
                     self.stats.mark_ws_frame()
                     self.stats.record_social()
-                    self.analytics.ingest_social(is_follow=True)
                     u = _tt_user_dict(getattr(ev, "user", None))
+                    self.analytics.ingest_social(action=1, user_id=u["id"])
                     self._emit_event("social", "关注了主播", user=u)
 
                 @client.on(ShareEvent)
                 async def _on_share(ev: ShareEvent):
                     self.stats.mark_ws_frame()
                     self.stats.record_social()
-                    self.analytics.ingest_social(is_share=True)
                     u = _tt_user_dict(getattr(ev, "user", None))
+                    self.analytics.ingest_social(action=3, user_id=u["id"])
                     self._emit_event("social", "分享了直播间", user=u)
 
                 @client.on(RoomUserSeqEvent)

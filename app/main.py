@@ -328,14 +328,23 @@ def main(argv: list[str] | None = None) -> int:
     url = server.start()
 
     if args.server_only:
+        import faulthandler
         import signal
         import time
 
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True, chain=False)
+            except Exception:
+                pass
+
         stop_evt = False
+        stop_sig = 0
 
         def _on_signal(signum, _frame):
-            nonlocal stop_evt
-            logger.info(f"收到停止信号 ({signum})，正在优雅保存历史数据与录制文件...")
+            nonlocal stop_evt, stop_sig
+            # Never call logger inside a POSIX signal handler (can deadlock on loguru's internal lock)
+            stop_sig = signum
             stop_evt = True
 
         signal.signal(signal.SIGTERM, _on_signal)
@@ -347,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while not stop_evt:
                 time.sleep(0.5)
+            if stop_sig:
+                logger.info(f"收到停止信号 ({stop_sig})，正在优雅保存历史数据与录制文件...")
         except KeyboardInterrupt:
             pass
         finally:

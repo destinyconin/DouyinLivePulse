@@ -92,6 +92,10 @@ class StatsAggregator:
             self.fansclub_light_count: int = 0        # Members lighted / renewed badge
             self.fansclub_other_count: int = 0        # Ecom / other fansclub interactions
             self._active_fans_uids: set[str] = set()  # Distinct active fansclub members seen in session
+            self._fansclub_joined_uids: set[str] = set()
+            self._fansclub_lit_uids: set[str] = set()
+            self._seen_fansclub_msg_ids: set[str] = set()
+            self._seen_fansclub_msg_order: deque[str] = deque()
 
             # Sliding windows for rate calculation (capped for mega-room memory safety)
             self._chat_times: deque[float] = deque(maxlen=20000)
@@ -212,7 +216,9 @@ class StatsAggregator:
         now = time.time()
         grp_cnt = max(1, int(group_count or 1))
         combo = max(1, int(combo_count or 1))
-        cumulative_units = max(int(total_units or 0), combo * grp_cnt)
+        # In Douyin GiftMessage, combo_count/repeat_count/total_count are already cumulative totals
+        # across the combo (group_count is the latest batch size, NOT an outer multiplier).
+        cumulative_units = max(1, int(total_units or 0), combo, grp_cnt)
         unit = max(0, int(diamond_unit or 0))
         clean_uid = str(user_id or "").strip()
         clean_nick = str(nickname or "").strip()
@@ -290,6 +296,14 @@ class StatsAggregator:
                     entry["fans_level"] = int(fans_level)
                 entry["diamonds"] += delta_diamonds
                 entry["gifts"] += delta_units
+                # Cap _named_gifters for multi-hour mega-rooms (distinct counts stay in _session_gifter_keys)
+                if len(self._named_gifters) > 20000:
+                    top_keys = sorted(
+                        self._named_gifters.keys(),
+                        key=lambda k: self._named_gifters[k].get("diamonds", 0),
+                        reverse=True,
+                    )[:12000]
+                    self._named_gifters = {k: self._named_gifters[k] for k in top_keys}
 
             return {
                 "delta_units": delta_units,
@@ -550,7 +564,7 @@ class StatsAggregator:
         with self._lock:
             merged, ranklist_sum, inferred, source_label, gm = self._build_merged_contributors()
             return {
-                "items": merged,
+                "items": merged[:500],
                 "count": len(merged),
                 "gifter_count": gm["gifter_count"],
                 "paid_gifter_count": gm["paid_gifter_count"],
@@ -602,24 +616,51 @@ class StatsAggregator:
             self.member_count += 1
             self._record_event_tick(now)
 
-    def record_fansclub(self, sub_type: str = "other", user_id: str = "", fans_level: int = 0, club_name: str = "") -> None:
-        """Record detailed fansclub event categorized into join / upgrade / light / other."""
+    def record_fansclub(
+        self,
+        sub_type: str = "other",
+        user_id: str = "",
+        fans_level: int = 0,
+        club_name: str = "",
+        msg_id: str = "",
+    ) -> bool:
+        """Record detailed fansclub event categorized into join / upgrade / light / other.
+        Returns True if recorded as a fresh event, False if deduplicated.
+        """
         now = time.time()
+        mid = str(msg_id or "").strip()
+        uid = str(user_id or "").strip()
         with self._lock:
-            self.fansclub_count += 1
+            if mid:
+                if mid in self._seen_fansclub_msg_ids:
+                    return False
+                self._seen_fansclub_msg_ids.add(mid)
+                self._seen_fansclub_msg_order.append(mid)
+                while len(self._seen_fansclub_msg_order) > 10000:
+                    self._seen_fansclub_msg_ids.discard(self._seen_fansclub_msg_order.popleft())
             if sub_type == "join":
+                if uid and uid in self._fansclub_joined_uids:
+                    return False
+                if uid and len(self._fansclub_joined_uids) < 100000:
+                    self._fansclub_joined_uids.add(uid)
                 self.fansclub_join_count += 1
             elif sub_type == "upgrade":
                 self.fansclub_upgrade_count += 1
             elif sub_type == "light":
+                if uid and uid in self._fansclub_lit_uids:
+                    return False
+                if uid and len(self._fansclub_lit_uids) < 100000:
+                    self._fansclub_lit_uids.add(uid)
                 self.fansclub_light_count += 1
             else:
                 self.fansclub_other_count += 1
+            self.fansclub_count += 1
             if club_name and not self.fansclub_name:
                 self.fansclub_name = club_name
-            if user_id and len(self._active_fans_uids) < 50000:
-                self._active_fans_uids.add(str(user_id))
+            if uid and len(self._active_fans_uids) < 50000:
+                self._active_fans_uids.add(uid)
             self._record_event_tick(now)
+            return True
 
     def update_fansclub_statistics(self, fans_count: int, name: str = "") -> None:
         """Ingest authoritative FansclubStatisticsMessage (total fansclub member count & club name)."""

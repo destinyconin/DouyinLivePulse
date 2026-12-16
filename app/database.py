@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -114,16 +115,31 @@ class Database:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=20.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=15000;")
-        return conn
+        try:
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=15000;")
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -356,6 +372,19 @@ class Database:
                     "UPDATE pk_battles SET status='finished', result=?, ended_at=?, duration_sec=CASE WHEN duration_sec>0 THEN duration_sec ELSE ? END WHERE id=?",
                     (res, end_ts, dur_s, pr["id"]),
                 )
+            # Close any stale open monitor_sessions left over from an unclean shutdown (ended_at=0)
+            stale_ms = conn.execute(
+                "SELECT id, started_at, uptime_sec FROM monitor_sessions WHERE ended_at=0 AND started_at < ?",
+                (now - 300,),
+            ).fetchall()
+            for ms in stale_ms:
+                last_snap = conn.execute(
+                    "SELECT MAX(ts) AS mts FROM monitor_snapshots WHERE session_id=?",
+                    (ms["id"],),
+                ).fetchone()
+                end_ts = float((last_snap["mts"] if last_snap and last_snap["mts"] else 0) or (float(ms["started_at"] or now) + float(ms["uptime_sec"] or 0)))
+                end_ts = max(float(ms["started_at"] or now), end_ts)
+                conn.execute("UPDATE monitor_sessions SET ended_at=? WHERE id=?", (end_ts, ms["id"]))
             conn.commit()
 
     def get_user_recordings_dir(self, user_id: int) -> Path:

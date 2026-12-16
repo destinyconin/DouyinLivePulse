@@ -19,6 +19,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -67,6 +68,12 @@ from app.tenant_config import UserConfigManager
 from app.tiktok_engine import validate_tiktok_cookie
 
 SESSION_COOKIE_NAME = "pulse_session"
+
+
+def _safe_filename_part(val: Any, default: str = "room") -> str:
+    s = re.sub(r"[^A-Za-z0-9_.\-]", "_", str(val or "").strip())
+    s = s.strip("._")
+    return (s[:64] if s else default)
 
 
 def _find_free_port() -> int:
@@ -133,7 +140,7 @@ class UserTenant:
         dead: list[web.WebSocketResponse] = []
         for ws in list(self.ws_clients.keys()):
             try:
-                await ws.send_str(text)
+                await asyncio.wait_for(ws.send_str(text), timeout=3.0)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -387,86 +394,97 @@ class LocalAppServer:
         last_cleanup_ts = time.time()
         while not self._stop_requested.is_set():
             await asyncio.sleep(0.25)
-            now = time.time()
-            # Daily retention cleanup (keep 30 days of snapshots)
-            if now - last_cleanup_ts >= 6 * 3600:
-                last_cleanup_ts = now
-                try:
-                    await asyncio.to_thread(self.db.cleanup_old_history, 30)
-                except Exception:
-                    pass
+            try:
+                now = time.time()
+                # Daily retention cleanup (keep 30 days of snapshots)
+                if now - last_cleanup_ts >= 6 * 3600:
+                    last_cleanup_ts = now
+                    try:
+                        await asyncio.to_thread(self.db.cleanup_old_history, 30)
+                    except Exception:
+                        pass
 
-            with self._tenants_lock:
-                tenants = list(self._tenants.values())
+                with self._tenants_lock:
+                    tenants = list(self._tenants.values())
 
-            do_tick = (now - last_tick_ts) >= 1.5
-            if do_tick:
-                last_tick_ts = now
+                do_tick = (now - last_tick_ts) >= 1.5
+                if do_tick:
+                    last_tick_ts = now
 
-            for t in tenants:
-                if not t.ws_clients:
+                for t in tenants:
+                    if not t.ws_clients:
+                        with t.pending_lock:
+                            t.pending_by_room.clear()
+                            t.rooms_dirty = False
+                        # Even without browser clients, keep sampling trend in memory for active rooms
+                        if do_tick:
+                            await asyncio.to_thread(t.manager.sample_trends)
+                        continue
+
+                    drained: dict[str, list[dict[str, Any]]] = {}
+                    status_dirty = False
                     with t.pending_lock:
-                        t.pending_by_room.clear()
+                        for lid, q in list(t.pending_by_room.items()):
+                            if not q:
+                                continue
+                            items = []
+                            while q and len(items) < 50:
+                                items.append(q.popleft())
+                            if len(q) > 200:
+                                while len(q) > 80:
+                                    q.popleft()
+                            if items:
+                                drained[lid] = items
+                        status_dirty = t.rooms_dirty
                         t.rooms_dirty = False
-                    # Even without browser clients, keep sampling trend in memory for active rooms
-                    if do_tick:
-                        t.manager.sample_trends()
-                    continue
 
-                drained: dict[str, list[dict[str, Any]]] = {}
-                status_dirty = False
-                with t.pending_lock:
-                    for lid, q in list(t.pending_by_room.items()):
-                        if not q:
-                            continue
-                        items = []
-                        while q and len(items) < 50:
-                            items.append(q.popleft())
-                        if len(q) > 200:
-                            while len(q) > 80:
-                                q.popleft()
-                        if items:
-                            drained[lid] = items
-                    status_dirty = t.rooms_dirty
-                    t.rooms_dirty = False
+                    if drained:
+                        dead: list[web.WebSocketResponse] = []
+                        for ws, active_rid in list(t.ws_clients.items()):
+                            batch = drained.get(active_rid)
+                            if not batch:
+                                continue
+                            try:
+                                await asyncio.wait_for(
+                                    ws.send_str(json.dumps({"kind": "events", "room_id": active_rid, "data": batch}, ensure_ascii=False)),
+                                    timeout=3.0,
+                                )
+                            except Exception:
+                                dead.append(ws)
+                        for ws in dead:
+                            t.ws_clients.pop(ws, None)
 
-                if drained:
-                    dead: list[web.WebSocketResponse] = []
-                    for ws, active_rid in list(t.ws_clients.items()):
-                        batch = drained.get(active_rid)
-                        if not batch:
-                            continue
-                        try:
-                            await ws.send_str(json.dumps({"kind": "events", "room_id": active_rid, "data": batch}, ensure_ascii=False))
-                        except Exception:
-                            dead.append(ws)
-                    for ws in dead:
-                        t.ws_clients.pop(ws, None)
-
-                if status_dirty or do_tick:
-                    active_rids = {rid for rid in t.ws_clients.values() if rid}
-                    def _collect_tick_data():
-                        t.manager.sample_trends()
-                        summs = t.manager.get_all_summaries()
-                        sc = {rid: t.manager.get_room_state(rid) for rid in active_rids}
-                        return summs, sc
-                    summaries, state_cache = await asyncio.to_thread(_collect_tick_data)
-                    dead = []
-                    for ws, active_rid in list(t.ws_clients.items()):
-                        payload = {
-                            "kind": "tick",
-                            "data": {
-                                "rooms": summaries,
-                                "active_room_id": active_rid,
-                                "active": state_cache.get(active_rid) if active_rid else None,
-                            },
-                        }
-                        try:
-                            await ws.send_str(json.dumps(payload, ensure_ascii=False))
-                        except Exception:
-                            dead.append(ws)
-                    for ws in dead:
-                        t.ws_clients.pop(ws, None)
+                    if status_dirty or do_tick:
+                        active_rids = {rid for rid in t.ws_clients.values() if rid}
+                        def _collect_tick_data(mgr=t.manager, rids=active_rids):
+                            mgr.sample_trends()
+                            summs = mgr.get_all_summaries()
+                            sc = {rid: mgr.get_room_state(rid) for rid in rids}
+                            return summs, sc
+                        summaries, state_cache = await asyncio.to_thread(_collect_tick_data)
+                        dead = []
+                        for ws, active_rid in list(t.ws_clients.items()):
+                            payload = {
+                                "kind": "tick",
+                                "data": {
+                                    "rooms": summaries,
+                                    "active_room_id": active_rid,
+                                    "active": state_cache.get(active_rid) if active_rid else None,
+                                },
+                            }
+                            try:
+                                await asyncio.wait_for(
+                                    ws.send_str(json.dumps(payload, ensure_ascii=False)),
+                                    timeout=3.0,
+                                )
+                            except Exception:
+                                dead.append(ws)
+                        for ws in dead:
+                            t.ws_clients.pop(ws, None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"广播循环单次异常（已恢复继续）: {exc}")
 
     # ---------- Auth Helpers ----------
 
@@ -1007,7 +1025,7 @@ class LocalAppServer:
                 m.get("theme", ""),
                 m.get("battle_id", ""),
             ])
-        filename = f"douyin_pk_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"douyin_pk_{_safe_filename_part(lid)}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         return web.Response(
             text=buf.getvalue(),
             headers={
@@ -1206,7 +1224,7 @@ class LocalAppServer:
                 p.get("updated_at", ""),
                 p.get("promotion_id", ""),
             ])
-        filename = f"douyin_ecom_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"douyin_ecom_{_safe_filename_part(lid)}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         return web.Response(
             text=buf.getvalue(),
             headers={
@@ -1473,12 +1491,15 @@ class LocalAppServer:
         lid = str(request.match_info["live_id"] or "").strip()
         sess = tenant.manager.get_room(lid)
         if sess is not None:
-            stats_s = sess.stats.snapshot()
-            ecom_s = sess.ecom.snapshot()
+            def _snap_analytics():
+                st_s = sess.stats.snapshot()
+                ec_s = sess.ecom.snapshot()
+                return sess.analytics.snapshot(stats_snap=st_s, ecom_snap=ec_s), ec_s
+            an_s, ecom_s = await asyncio.to_thread(_snap_analytics)
             return web.json_response({
                 "ok": True,
                 "live_id": lid,
-                "analytics": sess.analytics.snapshot(stats_snap=stats_s, ecom_snap=ecom_s),
+                "analytics": an_s,
                 "ecom": ecom_s,
             })
         lots = await asyncio.to_thread(self.db.get_room_lotteries, user["id"], lid, 30)
@@ -1506,8 +1527,10 @@ class LocalAppServer:
         w = csv.writer(buf)
         w.writerow(["类型", "时间", "标题/词条", "详情/指标", "数值/拉流/GMV"])
         if sess is not None:
-            snap = sess.analytics.snapshot(sess.stats.snapshot(), sess.ecom.snapshot())
-            ecom_snap = sess.ecom.snapshot()
+            def _snap_csv():
+                ec_s = sess.ecom.snapshot()
+                return sess.analytics.snapshot(sess.stats.snapshot(), ec_s), ec_s
+            snap, ecom_snap = await asyncio.to_thread(_snap_csv)
             for seg in (ecom_snap.get("explain_segments") or []):
                 w.writerow([
                     "讲解切片", seg.get("start_str", ""),
@@ -1533,7 +1556,7 @@ class LocalAppServer:
             body=("\ufeff" + buf.getvalue()).encode("utf-8"),
             content_type="text/csv",
             charset="utf-8",
-            headers={"Content-Disposition": f'attachment; filename="douyin_analytics_{lid}.csv"'},
+            headers={"Content-Disposition": f'attachment; filename="douyin_analytics_{_safe_filename_part(lid)}.csv"'},
         )
 
     async def _handle_recording_clip(self, request: web.Request) -> web.StreamResponse:
@@ -1543,8 +1566,11 @@ class LocalAppServer:
             body = await request.json()
         except Exception:
             body = {}
-        start_sec = max(0.0, float(body.get("start_sec") or 0.0))
-        duration_sec = max(3.0, min(600.0, float(body.get("duration_sec") or 45.0)))
+        try:
+            start_sec = max(0.0, float(body.get("start_sec") or 0.0))
+            duration_sec = max(3.0, min(600.0, float(body.get("duration_sec") or 45.0)))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "起止时间参数无效"}, status=400)
         ff = detect_ffmpeg_binary("")
         if not ff:
             return web.json_response({"ok": False, "error": "服务器未安装 FFmpeg，无法切片"}, status=500)
@@ -1552,7 +1578,7 @@ class LocalAppServer:
         fd, tmp_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
         os.close(fd)
 
-        def _do_clip() -> bytes:
+        def _do_clip() -> int:
             cmd = [
                 ff, "-y", "-hide_banner", "-loglevel", "error",
                 "-ss", f"{start_sec:.2f}",
@@ -1567,12 +1593,36 @@ class LocalAppServer:
             if proc.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
                 err = proc.stderr.decode("utf-8", errors="ignore").strip()
                 raise RuntimeError(err or "FFmpeg 切片失败，请确认起止时间在视频总时长范围内")
-            with open(tmp_path, "rb") as f:
-                return f.read()
+            return os.path.getsize(tmp_path)
 
+        resp: web.StreamResponse | None = None
         try:
-            clip_bytes = await asyncio.to_thread(_do_clip)
+            clip_size = await asyncio.to_thread(_do_clip)
+            from urllib.parse import quote
+            stem = target.stem[:40]
+            fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
+            disp = f"attachment; filename=\"clip.mp4\"; filename*=UTF-8''{quote(fname)}"
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(clip_size),
+                    "Content-Disposition": disp,
+                },
+            )
+            await resp.prepare(request)
+            # Stream in 256 KB chunks so 10-minute 1080p clips never spike server RAM
+            with open(tmp_path, "rb") as f:
+                while True:
+                    chunk = await asyncio.to_thread(f.read, 262144)
+                    if not chunk:
+                        break
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
         except Exception as exc:
+            if resp is not None and resp.prepared:
+                return resp
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         finally:
             try:
@@ -1580,16 +1630,6 @@ class LocalAppServer:
                     os.unlink(tmp_path)
             except Exception:
                 pass
-
-        from urllib.parse import quote
-        stem = target.stem[:40]
-        fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
-        disp = f"attachment; filename=\"clip.mp4\"; filename*=UTF-8''{quote(fname)}"
-        return web.Response(
-            body=clip_bytes,
-            content_type="video/mp4",
-            headers={"Content-Disposition": disp},
-        )
 
     # ---------- Short-Video & Audience Portrait Analytics ----------
 
@@ -1622,7 +1662,7 @@ class LocalAppServer:
                 f"达人/关键词：{title}",
                 report,
             )
-            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "video_only")
             return web.json_response({"ok": True, "report_id": rep_id, "report": report, "reports": reports_list})
         except Exception as exc:
             logger.warning(f"短视频达人分析异常: {exc}")
@@ -1659,7 +1699,7 @@ class LocalAppServer:
                 f"视频深度拆解：{title}",
                 report,
             )
-            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+            reports_list = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "video_only")
             return web.json_response({"ok": True, "report_id": rep_id, "report": report, "reports": reports_list})
         except Exception as exc:
             logger.warning(f"短视频深度拆解异常: {exc}")
@@ -1740,7 +1780,7 @@ class LocalAppServer:
         except ValueError:
             return web.json_response({"ok": False, "error": "无效的报告 ID"}, status=400)
         ok = await asyncio.to_thread(self.db.delete_short_video_report, user["id"], rid)
-        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30)
+        reports = await asyncio.to_thread(self.db.list_short_video_reports, user["id"], 30, "video_only")
         return web.json_response({"ok": ok, "reports": reports})
 
     async def _handle_board_hot_search(self, request: web.Request) -> web.Response:
@@ -1943,15 +1983,17 @@ class LocalAppServer:
             days = max(1, min(max_days, int(request.query.get("days") or 7)))
         except ValueError:
             days = 7
-        # Flush active running sessions first so the user sees up-to-the-minute data!
-        active_summaries = {r["live_id"]: r for r in tenant.manager.get_all_summaries()}
-        for lid, summ in active_summaries.items():
-            if summ.get("running"):
-                s = tenant.manager.get_room(lid)
-                if s:
-                    s._flush_history_to_db(write_snapshot=False, ended=False)
+        # Flush active running sessions off the event loop so the user sees up-to-the-minute data!
+        def _flush_and_list():
+            summs = {r["live_id"]: r for r in tenant.manager.get_all_summaries()}
+            for lid, summ in summs.items():
+                if summ.get("running"):
+                    s = tenant.manager.get_room(lid)
+                    if s:
+                        s._flush_history_to_db(write_snapshot=False, ended=False)
+            return summs, self.db.get_user_all_history_rooms(user["id"], days)
 
-        db_rooms = await asyncio.to_thread(self.db.get_user_all_history_rooms, user["id"], days)
+        active_summaries, db_rooms = await asyncio.to_thread(_flush_and_list)
         saved_map = {r["live_id"]: r for r in tenant.config.get_saved_rooms() if r.get("live_id")}
         recent_list = tenant.config.snapshot().get("recent_rooms") or []
         recent_map = {r["live_id"]: r for r in recent_list if isinstance(r, dict) and r.get("live_id")}
@@ -2163,19 +2205,22 @@ class LocalAppServer:
             days = max(1, min(max_days, int(request.query.get("days") or 7)))
         except ValueError:
             days = 7
-        sess = tenant.manager.get_room(lid)
-        if sess and sess.get_summary().get("running"):
-            sess._flush_history_to_db(write_snapshot=False, ended=False)
-        data = await asyncio.to_thread(self.db.get_room_history, user["id"], lid, days)
+        def _flush_and_detail():
+            sess = tenant.manager.get_room(lid)
+            if sess and sess.get_summary().get("running"):
+                sess._flush_history_to_db(write_snapshot=False, ended=False)
+            return self.db.get_room_history(user["id"], lid, days)
+        data = await asyncio.to_thread(_flush_and_detail)
         return web.json_response({"ok": True, **data})
 
     async def _handle_history_export_csv(self, request: web.Request) -> web.Response:
         user, _ = self._require_user(request)
         lid = request.match_info["live_id"]
+        max_days = int(user["tier_limits"].get("history_days", 7))
         try:
-            days = max(1, min(30, int(request.query.get("days") or 7)))
+            days = max(1, min(max_days, int(request.query.get("days") or 7)))
         except ValueError:
-            days = 7
+            days = min(7, max_days)
         data = await asyncio.to_thread(self.db.get_room_history, user["id"], lid, days)
         buf = io.StringIO()
         buf.write("\ufeff")
@@ -2187,7 +2232,7 @@ class LocalAppServer:
                 d["session_diamonds"], f"{d['session_diamonds'] / 10.0:.1f}",
                 d["max_gifters"], d["chat_count"], d["session_likes"], d["uptime_sec"],
             ])
-        filename = f"douyin_history_{lid}_{days}d.csv"
+        filename = f"douyin_history_{_safe_filename_part(lid)}_{days}d.csv"
         return web.Response(
             text=buf.getvalue(),
             headers={
@@ -2201,15 +2246,21 @@ class LocalAppServer:
     async def _handle_admin_overview(self, request: web.Request) -> web.Response:
         self._require_admin(request)
         stats = await asyncio.to_thread(self.db.get_admin_stats)
-        active_monitors = 0
-        active_recordings = 0
         with self._tenants_lock:
-            for t in self._tenants.values():
+            tenants_snap = list(self._tenants.values())
+
+        def _count_active():
+            am = 0
+            ar = 0
+            for t in tenants_snap:
                 for r in t.manager.get_all_summaries():
                     if r.get("running"):
-                        active_monitors += 1
+                        am += 1
                     if (r.get("recording") or {}).get("recording"):
-                        active_recordings += 1
+                        ar += 1
+            return am, ar
+
+        active_monitors, active_recordings = await asyncio.to_thread(_count_active)
         stats["active_monitors"] = active_monitors
         stats["active_recordings"] = active_recordings
         return web.json_response({"ok": True, "stats": stats, "tiers": TIER_CONFIG})
@@ -2218,8 +2269,11 @@ class LocalAppServer:
         self._require_admin(request)
         users = await asyncio.to_thread(self.db.list_users_admin)
         with self._tenants_lock:
+            tenants_map = dict(self._tenants)
+
+        def _attach_counts():
             for u in users:
-                t = self._tenants.get(u["id"])
+                t = tenants_map.get(u["id"])
                 running_cnt = 0
                 rec_cnt = 0
                 if t:
@@ -2230,6 +2284,8 @@ class LocalAppServer:
                             rec_cnt += 1
                 u["running_monitors"] = running_cnt
                 u["active_recordings"] = rec_cnt
+
+        await asyncio.to_thread(_attach_counts)
         return web.json_response({"ok": True, "users": users, "tiers": TIER_CONFIG})
 
     async def _handle_admin_update_user(self, request: web.Request) -> web.Response:
@@ -2344,7 +2400,7 @@ class LocalAppServer:
                 u.get("nickname", ""), u.get("pay_level", 0), u.get("fans_level", 0),
                 ev.get("content", ""),
             ])
-        filename = f"douyin_live_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"douyin_live_{_safe_filename_part(lid)}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         return web.Response(
             text=buf.getvalue(),
             headers={
@@ -2370,7 +2426,7 @@ class LocalAppServer:
                 item.get("user_id", ""), item.get("pay_level", 0), sc, sd,
                 item.get("share_pct", 0.0), f"{sc / 10.0:.1f}",
             ])
-        filename = f"douyin_ranklist_{lid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"douyin_ranklist_{_safe_filename_part(lid)}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         return web.Response(
             text=buf.getvalue(),
             headers={

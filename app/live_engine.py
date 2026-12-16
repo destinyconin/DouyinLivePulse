@@ -765,50 +765,70 @@ class RoomMonitorSession:
 
     def get_summary(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "live_id": self.live_id,
-                "platform": self.platform,
-                "status": self._status,
-                "status_message": self._status_message,
-                "running": self._running,
-                "schedule_armed": self._schedule_armed,
-                "next_schedule_sec": self._next_schedule_sec,
-                "offline_remaining_sec": self._offline_remaining_sec(),
-                "room": dict(self._room_meta),
-                "task": dict(self.task),
-                "has_stream": bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default")),
-                "recording": self.recorder.status(),
-                "stats": self.stats.compact_summary(),
-                "pk": self.pk.compact_summary(),
-                "ecom": self.ecom.compact_summary(),
-                "analytics": self.analytics.compact_summary(),
-            }
+            status = self._status
+            status_message = self._status_message
+            running = self._running
+            schedule_armed = self._schedule_armed
+            next_schedule_sec = self._next_schedule_sec
+            offline_rem = self._offline_remaining_sec()
+            room_copy = dict(self._room_meta)
+            task_copy = dict(self.task)
+            has_stream = bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default"))
+        # Read sub-component snapshots strictly outside self._lock to guarantee acyclic lock ordering
+        return {
+            "live_id": self.live_id,
+            "platform": self.platform,
+            "status": status,
+            "status_message": status_message,
+            "running": running,
+            "schedule_armed": schedule_armed,
+            "next_schedule_sec": next_schedule_sec,
+            "offline_remaining_sec": offline_rem,
+            "room": room_copy,
+            "task": task_copy,
+            "has_stream": has_stream,
+            "recording": self.recorder.status(),
+            "stats": self.stats.compact_summary(),
+            "pk": self.pk.compact_summary(),
+            "ecom": self.ecom.compact_summary(),
+            "analytics": self.analytics.compact_summary(),
+        }
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
-            stats_snap = self.stats.snapshot()
-            ecom_snap = self.ecom.snapshot()
-            return {
-                "live_id": self.live_id,
-                "platform": self.platform,
-                "status": self._status,
-                "status_message": self._status_message,
-                "running": self._running,
-                "schedule_armed": self._schedule_armed,
-                "next_schedule_sec": self._next_schedule_sec,
-                "offline_remaining_sec": self._offline_remaining_sec(),
-                "room": dict(self._room_meta),
-                "task": dict(self.task),
-                "has_stream": bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default")),
-                "stream_qualities": sorted(
-                    set(list((self._stream_urls.get("flv") or {}).keys()) + list((self._stream_urls.get("hls") or {}).keys()))
-                ),
-                "recording": self.recorder.status(),
-                "stats": stats_snap,
-                "pk": self.pk.snapshot(),
-                "ecom": ecom_snap,
-                "analytics": self.analytics.snapshot(stats_snap=stats_snap, ecom_snap=ecom_snap),
-            }
+            status = self._status
+            status_message = self._status_message
+            running = self._running
+            schedule_armed = self._schedule_armed
+            next_schedule_sec = self._next_schedule_sec
+            offline_rem = self._offline_remaining_sec()
+            room_copy = dict(self._room_meta)
+            task_copy = dict(self.task)
+            has_stream = bool(self._stream_urls.get("flv") or self._stream_urls.get("hls") or self._stream_urls.get("default"))
+            qualities = sorted(
+                set(list((self._stream_urls.get("flv") or {}).keys()) + list((self._stream_urls.get("hls") or {}).keys()))
+            )
+        stats_snap = self.stats.snapshot()
+        ecom_snap = self.ecom.snapshot()
+        return {
+            "live_id": self.live_id,
+            "platform": self.platform,
+            "status": status,
+            "status_message": status_message,
+            "running": running,
+            "schedule_armed": schedule_armed,
+            "next_schedule_sec": next_schedule_sec,
+            "offline_remaining_sec": offline_rem,
+            "room": room_copy,
+            "task": task_copy,
+            "has_stream": has_stream,
+            "stream_qualities": qualities,
+            "recording": self.recorder.status(),
+            "stats": stats_snap,
+            "pk": self.pk.snapshot(),
+            "ecom": ecom_snap,
+            "analytics": self.analytics.snapshot(stats_snap=stats_snap, ecom_snap=ecom_snap),
+        }
 
     def get_history(self, limit: int = 250) -> list[dict[str, Any]]:
         with self._lock:
@@ -822,23 +842,31 @@ class RoomMonitorSession:
     def update_task(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if self._removed:
-                return self.get_state()
-            merged = {**self.task, **(patch or {}), "live_id": self.live_id}
-            self.task = normalize_room_task(merged)
-            self._schedule_armed = bool(self.task.get("schedule_enabled", False))
-            # Reset daily trigger lock when user explicitly updates schedule parameters
-            if any(k in (patch or {}) for k in ("schedule_enabled", "schedule_start", "schedule_end", "schedule_daily")):
-                self._schedule_triggered_date = ""
-            if self.task.get("alias") and not self._room_meta.get("room_id"):
-                self._room_meta["anchor_name"] = self.task["alias"]
-            if self._schedule_armed and not self._running:
-                self._status = "scheduled"
-                self._status_message = f"定时待命（{self.task['schedule_start']} 开始）"
-            elif not self._schedule_armed and self._status == "scheduled":
-                self._status = "idle"
-                self._status_message = "待启动监控"
-            self.config.upsert_saved_room(self.task)
-        self._set_status(self._status, self._status_message)
+                removed = True
+                task_copy = None
+            else:
+                removed = False
+                merged = {**self.task, **(patch or {}), "live_id": self.live_id}
+                self.task = normalize_room_task(merged)
+                self._schedule_armed = bool(self.task.get("schedule_enabled", False))
+                # Reset daily trigger lock when user explicitly updates schedule parameters
+                if any(k in (patch or {}) for k in ("schedule_enabled", "schedule_start", "schedule_end", "schedule_daily")):
+                    self._schedule_triggered_date = ""
+                if self.task.get("alias") and not self._room_meta.get("room_id"):
+                    self._room_meta["anchor_name"] = self.task["alias"]
+                if self._schedule_armed and not self._running:
+                    self._status = "scheduled"
+                    self._status_message = f"定时待命（{self.task['schedule_start']} 开始）"
+                elif not self._schedule_armed and self._status == "scheduled":
+                    self._status = "idle"
+                    self._status_message = "待启动监控"
+                task_copy = dict(self.task)
+                cur_status, cur_msg = self._status, self._status_message
+        if removed:
+            return self.get_state()
+        if task_copy is not None:
+            self.config.upsert_saved_room(task_copy)
+        self._set_status(cur_status, cur_msg)
         return self.get_state()
 
     def _set_status(self, status: str, message: str, room_patch: dict[str, Any] | None = None) -> None:
@@ -847,7 +875,7 @@ class RoomMonitorSession:
             self._status_message = message
             if room_patch:
                 self._room_meta.update(room_patch)
-            payload = self.get_summary()
+        payload = self.get_summary()
         if self._on_status:
             try:
                 self._on_status(self.live_id, payload)
@@ -926,11 +954,14 @@ class RoomMonitorSession:
             self._last_history_flush_ts = 0.0
             if reset_stats:
                 self._history.clear()
-                self.stats.reset()
                 self._active_broadcast_room_id = ""
                 self._db_session_id = None
-            if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
-                self.config.set_room_auto_monitor(self.live_id, True)
+        if reset_stats:
+            self.stats.reset()
+            self.analytics.reset(keep_persisted=True)
+            self.ecom.reset_session_counters()
+        if hasattr(self.config, "set_room_auto_monitor") and not triggered_by_schedule:
+            self.config.set_room_auto_monitor(self.live_id, True)
 
         if self._db and self._user_id is not None and self._db_session_id is None:
             try:
@@ -988,11 +1019,14 @@ class RoomMonitorSession:
         if allow_persist and hasattr(self.config, "set_room_auto_monitor"):
             self.config.set_room_auto_monitor(self.live_id, False)
         if disarm_schedule:
+            task_to_save = None
             with self._lock:
                 self._schedule_armed = False
                 self.task["schedule_enabled"] = False
                 if allow_persist:
-                    self.config.upsert_saved_room(self.task)
+                    task_to_save = dict(self.task)
+            if task_to_save is not None:
+                self.config.upsert_saved_room(task_to_save)
         else:
             with self._lock:
                 if self._schedule_armed:
@@ -1379,7 +1413,7 @@ class RoomMonitorSession:
                     if prev_rid and new_rid and new_rid != prev_rid:
                         self._flush_history_to_db(write_snapshot=True, ended=True)
                         self.stats.reset()
-                        self.analytics.reset()
+                        self.analytics.reset(keep_persisted=True)
                         self.ecom.reset_session_counters()
                         self._emit_event("system", f"检测到新一轮开播（RoomID {new_rid}），已自动重置当场贡献榜与本场数据")
                     if new_rid:
@@ -1781,8 +1815,10 @@ class RoomMonitorSession:
             combo_cnt = int(getattr(m, "combo_count", 0) or 0)
             total_cnt = int(getattr(m, "total_count", 0) or 0)
             direct_cnt = int(getattr(m, "count", 0) or 0)
-            combo_count = max(1, repeat_cnt, combo_cnt)
-            total_units = max(total_cnt, direct_cnt, combo_count * group_count)
+            # In Douyin GiftMessage, repeat_count/combo_count/total_count are already cumulative totals
+            # (group_count is the latest batch size, NOT multiplied again — multiplying caused 520x520 / 1314x1314 squaring!).
+            combo_count = max(1, repeat_cnt, combo_cnt, group_count)
+            total_units = max(1, total_cnt, direct_cnt, combo_count, group_count)
             repeat_end = bool(getattr(m, "repeat_end", 0))
             group_id = str(getattr(m, "group_id", "") or "")
             to_nick = str(getattr(m.to_user, "nickname", "") or "").replace(ZWSP, "")
@@ -1790,10 +1826,6 @@ class RoomMonitorSession:
             room_ft = int(getattr(m, "room_fan_ticket_count", 0) or 0)
             if room_ft > 0:
                 self.stats.update_room_fan_ticket(room_ft)
-
-            # Fansclub badge gift detection
-            if bool(getattr(m.gift, "for_fansclub", False)) or "灯牌" in gift_name:
-                self.stats.record_fansclub("light", u["id"], max(1, u["fans_level"]), u["fans_club_name"])
 
             calc = self.stats.record_gift(
                 user_id=u["id"],
@@ -1813,9 +1845,16 @@ class RoomMonitorSession:
             )
             if calc.get("duplicate"):
                 return
+            # Fansclub badge gift detection (only once on first frame of a combo, after dedup; record_fansclub also dedups per user)
+            if (
+                calc.get("delta_units", 0) > 0
+                and calc["delta_units"] == calc["combo_units"]
+                and (bool(getattr(m.gift, "for_fansclub", False)) or "灯牌" in gift_name)
+            ):
+                self.stats.record_fansclub("light", u["id"], max(1, u["fans_level"]), u["fans_club_name"])
             to_hint = f" 给 {to_nick}" if to_nick and to_nick != self._room_meta.get("anchor_name") else ""
-            qty_label = f"×{group_count}×{combo_count}连击" if (group_count > 1 and combo_count > 1) else f"×{calc['combo_units']}"
-            end_tag = "（连击结束）" if (repeat_end and combo_count > 1) else ""
+            qty_label = f"×{calc['combo_units']}"
+            end_tag = "（连击结束）" if (repeat_end and calc["combo_units"] > group_count) else ""
             diamond_str = f" · {calc['combo_diamonds']} 音浪" if calc["combo_diamonds"] > 0 else ""
             content = f"送出 {gift_name} {qty_label}{to_hint}{diamond_str}{end_tag}"
             self.analytics.ingest_audience_user(
@@ -1846,9 +1885,9 @@ class RoomMonitorSession:
             if diamond_unit <= 0 and gift_id in LIGHT_GIFT_DIAMONDS:
                 diamond_unit = LIGHT_GIFT_DIAMONDS[gift_id]
             group_count = max(1, int(getattr(m, "group_count", 0) or 1))
-            combo_count = max(1, int(getattr(m, "repeat_count", 0) or 0), int(getattr(m, "combo_count", 0) or 0))
+            combo_count = max(1, int(getattr(m, "repeat_count", 0) or 0), int(getattr(m, "combo_count", 0) or 0), group_count)
             direct_cnt = int(getattr(m, "count", 0) or 0)
-            total_units = max(direct_cnt, combo_count * group_count)
+            total_units = max(1, direct_cnt, combo_count, group_count)
             u = _extract_user_info(getattr(m.common, "user", None))
             has_real_user = bool(u["id"]) or u["nickname"] not in ("系统", "匿名用户", "", "热心观众")
             if u["nickname"] in ("系统", "匿名用户", ""):
@@ -1938,7 +1977,8 @@ class RoomMonitorSession:
                     content = "点亮了粉丝团灯牌"
                 else:
                     content = f"粉丝团互动 (Lv.{u['fans_level']})" if u["fans_level"] > 0 else "参与了粉丝团互动"
-            self.stats.record_fansclub(sub_type, u["id"], max(1, u["fans_level"]), u["fans_club_name"])
+            fc_mid = str(getattr(m.common, "msg_id", "") or "")
+            self.stats.record_fansclub(sub_type, u["id"], max(1, u["fans_level"]), u["fans_club_name"], msg_id=fc_mid)
             self._emit_event(
                 "fansclub",
                 f"[{sub_label}] {content}",
@@ -1971,7 +2011,15 @@ class RoomMonitorSession:
             self.stats.record_social()
             action = int(getattr(m, "action", 0) or 0)
             follow_count = int(getattr(m, "follow_count", 0) or 0)
-            self.analytics.ingest_social(action, follow_count)
+            share_total = int(getattr(m, "share_total_count", 0) or 0)
+            soc_mid = str(getattr(m.common, "msg_id", "") or "")
+            soc_rid = str(getattr(m.common, "room_id", "") or "")
+            my_rid = str(self._room_meta.get("room_id") or "")
+            if soc_rid and soc_rid != "0" and my_rid and soc_rid != my_rid:
+                # Ignore foreign-room follow_count during cross-room PK/linkmic
+                follow_count = 0
+                share_total = 0
+            self.analytics.ingest_social(action, follow_count, msg_id=soc_mid, user_id=u["id"], share_total=share_total)
             text = _safe_render_text(m.common.display_text)
             if not text:
                 text = "关注了主播" if action == 1 else "分享了直播间"
@@ -2118,6 +2166,10 @@ class RoomMonitorSession:
         elif method == "RoomIntroMessage":
             u = getattr(m, "user", None)
             if u is not None:
+                intro_uid = str(getattr(u, "id_str", "") or getattr(u, "id", "") or "").strip()
+                my_aid = str(self._room_meta.get("anchor_id") or "").strip()
+                if my_aid and intro_uid and intro_uid != "0" and intro_uid != my_aid:
+                    return
                 fi = getattr(u, "follow_info", None)
                 fc = int(getattr(fi, "follower_count", 0) or 0) if fi is not None else 0
                 disp_id = str(getattr(u, "display_id", "") or "")
@@ -2918,7 +2970,8 @@ class MultiRoomManager:
 
     def get_all_summaries(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._rooms[lid].get_summary() for lid in self._room_order if lid in self._rooms]
+            sessions = [self._rooms[lid] for lid in self._room_order if lid in self._rooms]
+        return [s.get_summary() for s in sessions]
 
     def get_room_state(self, live_id: str) -> dict[str, Any] | None:
         sess = self.get_room(live_id)

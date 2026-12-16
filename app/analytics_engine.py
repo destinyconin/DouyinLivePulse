@@ -193,6 +193,12 @@ class LiveAnalyticsEngine:
     """Thread-safe per-room P0+P1+P2 real-time intelligence engine."""
 
     MAX_SEEN_USERS = 12000
+    MAX_SEEN_CHATTERS = 100000
+    MAX_SEEN_KOLS = 10000
+    MAX_SEEN_SOCIAL_MSGS = 10000
+    MAX_SEEN_FOLLOW_UIDS = 100000
+    MAX_WORD_COUNTS = 5000
+    MAX_LOTTERIES_BY_ID = 200
     MAX_SAMPLE_QUEUE = 120
     MAX_PROFILES_PER_SESSION = 80
     MAX_TIMELINE_EVENTS = 200
@@ -215,8 +221,10 @@ class LiveAnalyticsEngine:
         self.reset()
         self._load_persisted()
 
-    def reset(self) -> None:
+    def reset(self, keep_persisted: bool = False) -> None:
         with self._lock:
+            prev_lot_hist = list(self.lottery_history) if (keep_persisted and hasattr(self, "lottery_history")) else []
+            prev_tline = list(self.timeline_events) if (keep_persisted and hasattr(self, "timeline_events")) else []
             self._start_ts = time.time()
             # P0.1 Official Ranklists
             self.rankings: dict[str, dict[str, Any]] = {}  # key -> {title, label, rank_num, bucket, ranklist_type, updated_at}
@@ -227,8 +235,14 @@ class LiveAnalyticsEngine:
             self.anchor_display_id: str = ""
             self.initial_followers: int = 0
             self.current_followers: int = 0
+            self._pending_follower_outlier: tuple[int, int] | None = None
             self.social_follow_events: int = 0
             self.social_share_events: int = 0
+            self._initial_share_total: int = -1
+            self._current_share_total: int = 0
+            self._seen_social_msg_ids: set[str] = set()
+            self._seen_social_msg_order: deque[str] = deque()
+            self._seen_follow_uids: set[str] = set()
             self._last_viewer_sample_ts: float = 0.0
             self._last_viewer_val: int = 0
             self._viewer_seconds_integral: float = 0.0
@@ -240,7 +254,7 @@ class LiveAnalyticsEngine:
 
             # P0.3 WRDS Lucky Bag (福袋) Tracker
             self.active_lottery: dict[str, Any] | None = None
-            self.lottery_history: deque[dict[str, Any]] = deque(maxlen=self.MAX_LOTTERY_HISTORY)
+            self.lottery_history: deque[dict[str, Any]] = deque(prev_lot_hist, maxlen=self.MAX_LOTTERY_HISTORY)
             self._lotteries_by_id: dict[str, dict[str, Any]] = {}
 
             # P1.1 Audience Portrait & KOL Radar
@@ -273,7 +287,7 @@ class LiveAnalyticsEngine:
             self.negative_alerts: deque[dict[str, Any]] = deque(maxlen=20)
 
             # P1.3 Operational Rhythm Timeline & P2.2 Recording Highlights
-            self.timeline_events: deque[dict[str, Any]] = deque(maxlen=self.MAX_TIMELINE_EVENTS)
+            self.timeline_events: deque[dict[str, Any]] = deque(prev_tline, maxlen=self.MAX_TIMELINE_EVENTS)
 
             # P2.1 Group Live Member Scoreboard
             self.group_live_active: bool = False
@@ -374,6 +388,7 @@ class LiveAnalyticsEngine:
     # ---------- P0.2 Followers & Little's Law Stay Integral ----------
 
     def ingest_anchor_intro(self, follower_count: int, display_id: str = "") -> None:
+        """Ingest authoritative anchor total follower count (from verified anchor RoomIntro or TikTok API)."""
         fc = max(0, int(follower_count or 0))
         with self._lock:
             if display_id:
@@ -381,18 +396,84 @@ class LiveAnalyticsEngine:
             if fc > 0:
                 if self.initial_followers <= 0:
                     self.initial_followers = fc
-                self.current_followers = max(self.current_followers, fc)
+                    self.current_followers = fc
+                    self._pending_follower_outlier = None
+                else:
+                    # If the initial baseline was seeded within the first 90s and differs wildly from
+                    # the verified anchor intro (e.g. a foreign PK anchor packet arrived first), re-anchor.
+                    threshold = max(50_000, int(max(fc, self.initial_followers) * 0.2))
+                    if (time.time() - self._start_ts) < 90.0 and abs(fc - self.initial_followers) > threshold:
+                        self.initial_followers = fc
+                        self.current_followers = fc
+                        self._pending_follower_outlier = None
+                    else:
+                        self.current_followers = fc
+                        self._pending_follower_outlier = None
 
-    def ingest_social(self, action: int, follow_count: int = 0) -> None:
+    def ingest_social(
+        self,
+        action: int = 0,
+        follow_count: int = 0,
+        *,
+        msg_id: str = "",
+        user_id: str = "",
+        share_total: int = 0,
+    ) -> None:
+        """Ingest SocialMessage (action=1 follow, action=3 share) with msg_id/uid dedup and outlier guard."""
+        mid = str(msg_id or "").strip()
+        uid = str(user_id or "").strip()
+        fc = max(0, int(follow_count or 0))
+        st = max(0, int(share_total or 0))
         with self._lock:
+            if mid:
+                if mid in self._seen_social_msg_ids:
+                    return
+                self._seen_social_msg_ids.add(mid)
+                self._seen_social_msg_order.append(mid)
+                while len(self._seen_social_msg_order) > self.MAX_SEEN_SOCIAL_MSGS:
+                    self._seen_social_msg_ids.discard(self._seen_social_msg_order.popleft())
             if action == 1:
-                self.social_follow_events += 1
-                if follow_count > 0:
+                if not uid or uid not in self._seen_follow_uids:
+                    self.social_follow_events += 1
+                    if uid and len(self._seen_follow_uids) < self.MAX_SEEN_FOLLOW_UIDS:
+                        self._seen_follow_uids.add(uid)
+                if fc > 0:
                     if self.initial_followers <= 0:
-                        self.initial_followers = max(0, follow_count - 1)
-                    self.current_followers = max(self.current_followers, int(follow_count))
+                        self.initial_followers = max(0, fc - 1)
+                        self.current_followers = fc
+                        self._pending_follower_outlier = None
+                    else:
+                        threshold = max(50_000, int(self.current_followers * 0.2))
+                        if abs(fc - self.current_followers) > threshold:
+                            # Guard against single-frame foreign PK anchor or corrupt follower_count spikes
+                            prev = self._pending_follower_outlier
+                            if prev and abs(fc - prev[0]) <= 200:
+                                cnt = prev[1] + 1
+                                if cnt >= 3:
+                                    self.current_followers = fc
+                                    self._pending_follower_outlier = None
+                                else:
+                                    self._pending_follower_outlier = (fc, cnt)
+                            else:
+                                self._pending_follower_outlier = (fc, 1)
+                        else:
+                            # Track exact latest authoritative total (do NOT max-ratchet; unfollows are real!)
+                            self.current_followers = fc
+                            self._pending_follower_outlier = None
             elif action == 3:
                 self.social_share_events += 1
+                if st > 0:
+                    if self._initial_share_total < 0:
+                        self._initial_share_total = max(0, st - 1)
+                    if st > self._current_share_total:
+                        self._current_share_total = st
+
+    def _compute_net_followers_locked(self) -> int:
+        # Prefer authoritative total follower delta without max(..., social_follow_events),
+        # so unfollows / follow-unfollow churn never cause net gain to ratchet up infinitely.
+        if self.initial_followers > 0:
+            return max(0, self.current_followers - self.initial_followers)
+        return self.social_follow_events
 
     def ingest_double_like(self, users_cnt: int) -> None:
         if users_cnt > 0:
@@ -455,6 +536,10 @@ class LiveAnalyticsEngine:
                     "start_str": datetime.fromtimestamp(float(start_time or now), BJ_TZ).strftime("%H:%M:%S"),
                 }
                 self._lotteries_by_id[lid] = rec
+                if len(self._lotteries_by_id) > self.MAX_LOTTERIES_BY_ID:
+                    for old_lid in list(self._lotteries_by_id.keys())[:50]:
+                        if not (self.active_lottery and self.active_lottery.get("lottery_id") == old_lid):
+                            self._lotteries_by_id.pop(old_lid, None)
             else:
                 if prize_count > 0:
                     rec["prize_count"] = int(prize_count)
@@ -506,6 +591,10 @@ class LiveAnalyticsEngine:
                     "start_str": datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S"),
                 }
                 self._lotteries_by_id[lid] = rec
+                if len(self._lotteries_by_id) > self.MAX_LOTTERIES_BY_ID:
+                    for old_lid in list(self._lotteries_by_id.keys())[:50]:
+                        if not (self.active_lottery and self.active_lottery.get("lottery_id") == old_lid):
+                            self._lotteries_by_id.pop(old_lid, None)
             else:
                 rec["status"] = "drawn"
                 rec["viewers_draw"] = cv
@@ -593,6 +682,8 @@ class LiveAnalyticsEngine:
 
             # KOL / Creator arrival radar (>= 10,000 followers)
             if follower_count >= 10_000 and uid not in self._seen_kols:
+                if len(self._seen_kols) >= self.MAX_SEEN_KOLS:
+                    self._seen_kols.clear()
                 self._seen_kols.add(uid)
                 self.kol_arrivals.appendleft({
                     "user_id": uid,
@@ -644,10 +735,12 @@ class LiveAnalyticsEngine:
         now_str = datetime.now(BJ_TZ).strftime("%H:%M:%S")
         kws = extract_cn_keywords(txt)
         with self._lock:
-            if user_id:
+            if user_id and len(self._seen_chatters) < self.MAX_SEEN_CHATTERS:
                 self._seen_chatters.add(user_id)
             for k in kws:
                 self.word_counts[k] += 1
+            if len(self.word_counts) > self.MAX_WORD_COUNTS:
+                self.word_counts = Counter(dict(self.word_counts.most_common(2000)))
             if msg_id:
                 self._recent_chats_by_id[msg_id] = {"msg_id": msg_id, "nickname": nickname, "content": txt, "time_str": now_str, "likes": 0}
                 if len(self._recent_chats_by_id) > 600:
@@ -763,11 +856,18 @@ class LiveAnalyticsEngine:
         tot_gmv = float(ecom_snap.get("observed_total_gmv") or 0.0)
         gmv_for_calc = sess_gmv if sess_gmv > 0 else 0.0
 
-        # Exact net follower gain (prefer authoritative follower delta; fall back to SocialMessage count)
-        if self.initial_followers > 0 and self.current_followers >= self.initial_followers:
-            net_followers = max(self.current_followers - self.initial_followers, self.social_follow_events)
-        else:
-            net_followers = self.social_follow_events
+        # Exact net follower gain (prefer authoritative follower delta; fall back to deduped SocialMessage count)
+        net_followers = self._compute_net_followers_locked()
+        signed_follower_delta = (
+            self.current_followers - self.initial_followers
+            if self.initial_followers > 0
+            else self.social_follow_events
+        )
+        share_delta = (
+            max(0, self._current_share_total - self._initial_share_total)
+            if self._initial_share_total >= 0
+            else self.social_share_events
+        )
 
         # Session incremental viewers for Little's Law
         delta_tv = max(0, total_v - self._initial_total_viewers) if self._initial_total_viewers >= 0 else 0
@@ -800,8 +900,11 @@ class LiveAnalyticsEngine:
             "initial_followers": self.initial_followers,
             "current_followers": self.current_followers,
             "net_follower_gain": net_followers,
+            "follower_delta_signed": signed_follower_delta,
+            "gross_follow_events": self.social_follow_events,
+            "follower_source": "authoritative" if self.initial_followers > 0 else "events",
             "follow_rate": follow_rate,
-            "share_count": self.social_share_events,
+            "share_count": share_delta,
             "avg_stay_sec": avg_stay_sec,
             "stay_reliable": stay_reliable,
             "interaction_rate": interaction_rate,
@@ -818,10 +921,7 @@ class LiveAnalyticsEngine:
                 "active_lottery": bool(self.active_lottery),
                 "lottery_count": len(self.lottery_history) + (1 if self.active_lottery else 0),
                 "group_live": self.group_live_active,
-                "net_followers": max(
-                    self.current_followers - self.initial_followers if self.initial_followers > 0 else 0,
-                    self.social_follow_events,
-                ),
+                "net_followers": self._compute_net_followers_locked(),
             }
 
     def snapshot(self, stats_snap: dict[str, Any] | None = None, ecom_snap: dict[str, Any] | None = None) -> dict[str, Any]:

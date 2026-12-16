@@ -1114,7 +1114,13 @@
     // Derived Business KPI Strip
     if ($("dkStay")) $("dkStay").textContent = drv.avg_stay_sec > 0 ? formatMinSec(drv.avg_stay_sec) : "-";
     if ($("dkInteract")) $("dkInteract").textContent = `${Number(drv.interaction_rate || 0).toFixed(2)}%`;
-    if ($("dkFollow")) $("dkFollow").textContent = `+${Number(drv.net_follower_gain || 0).toLocaleString("zh-CN")} · ${Number(drv.follow_rate || 0).toFixed(2)}%`;
+    if ($("dkFollow")) {
+      $("dkFollow").textContent = `+${Number(drv.net_follower_gain || 0).toLocaleString("zh-CN")} · ${Number(drv.follow_rate || 0).toFixed(2)}%`;
+      const srcTip = drv.follower_source === "authoritative"
+        ? `权威总粉差值：${Number(drv.initial_followers || 0).toLocaleString("zh-CN")} → ${Number(drv.current_followers || 0).toLocaleString("zh-CN")}（去重关注事件 ${Number(drv.gross_follow_events || 0).toLocaleString("zh-CN")} 人）`
+        : `基于去重关注事件统计（${Number(drv.gross_follow_events || 0).toLocaleString("zh-CN")} 人，等待官方总粉丝数校准）`;
+      $("dkFollow").title = srcTip;
+    }
     if ($("dkGpm")) $("dkGpm").textContent = drv.gpm > 0 ? formatYuan(drv.gpm) : "¥0.0";
     if ($("dkUv")) $("dkUv").textContent = `¥${Number(drv.uv_value || 0).toFixed(2)}`;
     if ($("dkLottery")) {
@@ -1501,6 +1507,9 @@
     const fcActive = Number(st.fansclub_active_seen || 0);
     $("kpiFansLabel").textContent = st.fansclub_name ? `粉丝团·${st.fansclub_name}` : "粉丝团全景";
     $("kpiFansMain").textContent = fcTotal > 0 ? (st.fansclub_total_members_str || formatCompact(fcTotal)) : formatCompact(fcEvents);
+    $("kpiFansMain").title = fcTotal > 0
+      ? `粉丝团总人数：${fcTotal.toLocaleString("zh-CN")} 人（本场去重入团 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}）`
+      : `本场去重粉丝团互动：${fcEvents.toLocaleString("zh-CN")}（入团 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}，暂未收到总团员数广播）`;
     $("kpiFansBreakdown").textContent = `入${fcJoin}·升${fcUpg}·亮${fcLight}`;
     $("kpiFansActive").textContent = `活${formatCompact(fcActive)}`;
 

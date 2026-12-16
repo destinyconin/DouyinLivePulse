@@ -245,6 +245,44 @@ class ConfigManager:
             ]
             self.save()
 
+    def set_room_auto_monitor(self, live_id: str, enabled: bool) -> None:
+        lid = str(live_id or "").strip()
+        if not lid:
+            return
+        with self._lock:
+            changed = False
+            for r in self._data["saved_rooms"]:
+                if r.get("live_id") == lid:
+                    r["auto_monitor"] = bool(enabled)
+                    changed = True
+            if changed:
+                self.save()
+
+    def remove_recent_room(self, live_id: str) -> bool:
+        lid = str(live_id or "").strip()
+        if not lid:
+            return False
+        with self._lock:
+            before = len(self._data.get("recent_rooms") or [])
+            self._data["recent_rooms"] = [
+                r for r in (self._data.get("recent_rooms") or []) if r.get("live_id") != lid
+            ]
+            if self._data.get("last_room") == lid:
+                self._data["last_room"] = ""
+            changed = len(self._data["recent_rooms"]) != before
+            if changed:
+                self.save()
+            return changed
+
+    def clear_recent_rooms(self) -> int:
+        with self._lock:
+            cnt = len(self._data.get("recent_rooms") or [])
+            self._data["recent_rooms"] = []
+            self._data["last_room"] = ""
+            if cnt > 0:
+                self.save()
+            return cnt
+
     def remember_room(self, live_id: str, anchor_name: str = "", room_title: str = "") -> None:
         live_id = str(live_id).strip()
         if not live_id:

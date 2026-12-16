@@ -358,6 +358,13 @@ class FFmpegRecorder:
         except Exception as exc:
             rc = -1
             logger.debug(f"[{self.live_id}] FFmpeg watcher exception: {exc}")
+        finally:
+            for stream in (proc.stdin, proc.stderr, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
         final_file = out_file
         if ext == "mp4" and rec_target != out_file:

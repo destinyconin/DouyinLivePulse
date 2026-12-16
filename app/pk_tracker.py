@@ -58,6 +58,9 @@ class PKTracker:
         self._on_resolve_anchor = on_resolve_anchor
         self._on_pk_updated = on_pk_updated
         self._lock = threading.RLock()
+        self._pending_notices: list[tuple[str, dict[str, Any]]] = []
+        self._pending_resolves: list[str] = []
+        self._pending_updated: bool = False
         self._resolve_requested: dict[str, float] = {}
 
         # Self room anchor identity
@@ -162,11 +165,13 @@ class PKTracker:
             if sec_uid:
                 self._self_sec_uid = str(sec_uid).strip()
             if self._self_anchor_id or self._self_room_id:
-                self.register_anchor(
+                if self._register_anchor_locked(
                     uid=self._self_anchor_id,
                     nickname=self._self_anchor_name,
                     room_id=self._self_room_id,
-                )
+                ):
+                    self._pending_updated = True
+        self._flush_callbacks()
 
     def register_anchor(
         self,
@@ -176,15 +181,35 @@ class PKTracker:
         room_id: str = "",
         display_id: str = "",
     ) -> None:
+        with self._lock:
+            if self._register_anchor_locked(
+                uid=uid,
+                nickname=nickname,
+                open_id=open_id,
+                room_id=room_id,
+                display_id=display_id,
+            ):
+                self._pending_updated = True
+        self._flush_callbacks()
+
+    def _register_anchor_locked(
+        self,
+        uid: str = "",
+        nickname: str = "",
+        open_id: str = "",
+        room_id: str = "",
+        display_id: str = "",
+    ) -> bool:
+        """Must be called with self._lock held. Never invokes external callbacks."""
         u_str = str(uid or "").strip()
         o_str = str(open_id or "").strip()
         r_str = str(room_id or "").strip()
         d_str = str(display_id or "").strip()
         nick = _clean_name(nickname)
         if not (u_str or o_str or r_str):
-            return
+            return False
         updated_any = False
-        with self._lock:
+        if True:
             existing: dict[str, str] = {}
             for key in (u_str, o_str, r_str):
                 if key and key in self._known_anchors:
@@ -238,13 +263,10 @@ class PKTracker:
                             self._recompute_match(rec)
                             self._persist_match(rec, force=True)
                         updated_any = True
-        if updated_any and self._on_pk_updated:
-            try:
-                self._on_pk_updated()
-            except Exception:
-                pass
+        return updated_any
 
     def _request_anchor_resolution(self, uid: str) -> None:
+        """Queue anchor nickname resolution; caller flushes outside self._lock."""
         if not self._on_resolve_anchor:
             return
         u_str = str(uid or "").strip()
@@ -257,10 +279,7 @@ class PKTracker:
         if now - last < 120.0:
             return
         self._resolve_requested[u_str] = now
-        try:
-            self._on_resolve_anchor(u_str)
-        except Exception:
-            pass
+        self._pending_resolves.append(u_str)
 
     def heal_unresolved_names(self) -> list[str]:
         """Trigger background Douyin nickname resolution for any historical matches still showing 主播#xxxx."""
@@ -274,8 +293,10 @@ class PKTracker:
                 if oid.isdigit() and not _valid_name(rec.get("opponent_name", "")):
                     pending.append(oid)
         uniq = list(dict.fromkeys(pending))
-        for uid in uniq:
-            self._request_anchor_resolution(uid)
+        with self._lock:
+            for uid in uniq:
+                self._request_anchor_resolution(uid)
+        self._flush_callbacks()
         return uniq
 
     def remove_match_by_battle_id(self, battle_id: str) -> bool:
@@ -573,9 +594,34 @@ class PKTracker:
             pass
 
     def _emit_pk_notice(self, content: str, meta: dict[str, Any] | None = None) -> None:
+        """Queue notice while under self._lock; dispatched strictly after releasing self._lock."""
         if self._on_pk_event:
+            self._pending_notices.append((content, dict(meta or {})))
+
+    def _flush_callbacks(self) -> None:
+        """Dispatch queued external callbacks strictly WITHOUT holding self._lock (prevents AB-BA deadlocks)."""
+        with self._lock:
+            notices = self._pending_notices
+            self._pending_notices = []
+            resolves = self._pending_resolves
+            self._pending_resolves = []
+            updated = self._pending_updated
+            self._pending_updated = False
+        if self._on_pk_event:
+            for content, meta in notices:
+                try:
+                    self._on_pk_event(content, meta)
+                except Exception:
+                    pass
+        if self._on_resolve_anchor:
+            for uid in resolves:
+                try:
+                    self._on_resolve_anchor(uid)
+                except Exception:
+                    pass
+        if updated and self._on_pk_updated:
             try:
-                self._on_pk_event(content, meta or {})
+                self._on_pk_updated()
             except Exception:
                 pass
 
@@ -620,12 +666,13 @@ class PKTracker:
     ) -> dict[str, Any]:
         with self._lock:
             for p in (participants or []):
-                self.register_anchor(
+                if self._register_anchor_locked(
                     uid=str(p.get("uid") or ""),
                     nickname=str(p.get("nickname") or ""),
                     open_id=str(p.get("open_id") or ""),
                     room_id=str(p.get("room_id") or ""),
-                )
+                ):
+                    self._pending_updated = True
             rec, is_new = self._get_or_create_match(
                 battle_id=battle_id,
                 channel_id=channel_id,
@@ -665,7 +712,9 @@ class PKTracker:
                         f"⚔ PK 开始（{rec['mode_label']}）：{rec['anchor_name']} vs {rec['opponent_name']}{dur_hint}{theme_hint}",
                         meta={"battle_id": rec["battle_id"], "phase": "start", "opponent_name": rec["opponent_name"]},
                     )
-            return self.snapshot()
+            snap = self.snapshot()
+        self._flush_callbacks()
+        return snap
 
     def ingest_scores(
         self,
@@ -701,7 +750,8 @@ class PKTracker:
                 rid = str(s.get("room_id") or "").strip()
                 nick = _clean_name(s.get("nickname") or "")
                 if _valid_name(nick):
-                    self.register_anchor(uid=raw_uid, nickname=nick, open_id=oid, room_id=rid)
+                    if self._register_anchor_locked(uid=raw_uid, nickname=nick, open_id=oid, room_id=rid):
+                        self._pending_updated = True
                 if not (raw_uid or oid or rid):
                     continue
                 entry = self._canonical_participant(rec, raw_uid, oid, rid)
@@ -741,7 +791,9 @@ class PKTracker:
                 first_nonzero = (prev_pair[0] == 0 and rec["self_score"] > 0) or (prev_pair[1] == 0 and rec["opponent_score"] > 0)
                 if changed:
                     self._persist_match(rec, force=is_new or first_nonzero or prev_pair[2] != rec["opponent_name"])
-            return self.snapshot()
+            snap = self.snapshot()
+        self._flush_callbacks()
+        return snap
 
     def ingest_armies(
         self,
@@ -812,6 +864,7 @@ class PKTracker:
                     f"⏱ PK 计时结束进入惩罚（{res_cn}）：{rec['anchor_name']} {rec['self_score']:,} vs {rec['opponent_name']} {rec['opponent_score']:,}{mvp_hint}",
                     meta={"battle_id": rec["battle_id"], "phase": "punish"},
                 )
+        self._flush_callbacks()
 
     def ingest_finish(
         self,
@@ -825,12 +878,13 @@ class PKTracker:
     ) -> dict[str, Any] | None:
         with self._lock:
             for p in (participants or []):
-                self.register_anchor(
+                if self._register_anchor_locked(
                     uid=str(p.get("uid") or ""),
                     nickname=str(p.get("nickname") or ""),
                     open_id=str(p.get("open_id") or ""),
                     room_id=str(p.get("room_id") or ""),
-                )
+                ):
+                    self._pending_updated = True
             bid = str(battle_id or "").strip()
             if bid in ("0", "None", ""):
                 bid = self._active_battle_id
@@ -873,7 +927,9 @@ class PKTracker:
                 if s.get("top_contributors"):
                     entry["top_contributors"] = list(s["top_contributors"])[:3]
             self._finalize_match_internal(rec, announce=True)
-            return self.snapshot()
+            snap = self.snapshot()
+        self._flush_callbacks()
+        return snap
 
     def check_timeouts(self, force_close: bool = False) -> None:
         now = time.time()
@@ -901,6 +957,7 @@ class PKTracker:
                 p_dur = max(int(rec.get("punish_duration_sec") or 0), 120)
                 if idle_sec > p_dur + 30:
                     self._finalize_match_internal(rec, ended_ts=float(rec["ended_at_ts"] or now), announce=False)
+        self._flush_callbacks()
 
     def clear_history(self) -> int:
         with self._lock:
