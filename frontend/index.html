@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>抖韵直播看板 · Douyin Live Pulse</title>
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.5.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.5.1" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -1156,8 +1156,8 @@
       <div class="view-pane hidden" id="viewProductBoards">
         <div class="page-head">
           <div>
-            <h2>抖音商品榜单</h2>
-            <p class="sub-text">整合商品 24 小时热卖榜、商品销量榜、官方商品搜索榜、实时带货直播间榜与官方种草榜，支持品类/价格带筛选、CSV 导出与一键商品深度拆解。</p>
+            <h2>抖音全站商品榜单</h2>
+            <p class="sub-text">基于抖音官方「带货总榜 TOP 100」实时滚动采集（不含个人监控房间），整合全站 24 小时热卖榜、商品销量榜、官方商品搜索榜、带货总榜直播间与官方种草榜，支持品类/价格带筛选、CSV 导出与一键商品深度拆解。</p>
           </div>
           <div class="head-actions">
             <span class="pill-muted mono-text" id="pbUpdatedAt">等待加载</span>
@@ -1203,12 +1203,12 @@
           <!-- Extra Sort Sub-row for Sales Board -->
           <div class="hb-sub-row hidden" id="pbSalesSortRow">
             <div class="gift-subtabs" id="pbSalesSortTabs">
-              <button class="sub-pill active" data-pbsort="sales">累计销量榜</button>
+              <button class="sub-pill active" data-pbsort="sales">峰值销量榜</button>
               <button class="sub-pill" data-pbsort="gmv">估算 GMV 榜</button>
               <button class="sub-pill" data-pbsort="high_price">高客单热销榜 (¥199+)</button>
-              <button class="sub-pill" data-pbsort="explain">直播讲解与加购榜</button>
+              <button class="sub-pill" data-pbsort="explain">高频主推榜</button>
             </div>
-            <span class="sub-text">按真实采集的累计销量、估算流水、客单价与直播讲解热度多维排序</span>
+            <span class="sub-text">基于官方带货总榜 TOP 100 近 7 天滚动实采商品库，按真实销量、估算流水、客单价与主推频次排序</span>
           </div>
 
           <!-- Sub-filters for Product Search Board -->
@@ -1230,15 +1230,15 @@
           </div>
 
           <div class="pb-source-bar">
-            <span class="sub-text" id="pbSourceNote">融合全站热门带货直播间实时橱窗与近 24h 监控实采商品。</span>
+            <span class="sub-text" id="pbSourceNote">纯抖音全站排行（不含个人监控房间）· 基于抖音官方「带货总榜 TOP 100」实时滚动采集。</span>
           </div>
         </div>
 
         <!-- Smart Login-Unlock Banner (when Douyin Cookie missing/expired for nationwide live cart scanning) -->
         <div class="pb-login-banner hidden" id="pbLoginBanner">
           <div>
-            <strong>💡 配置有效抖音登录态 Cookie 可解锁全站实时带货橱窗扫描</strong>
-            <div class="sub-text">当前抖音 Cookie 未登录或已过期，下方展示你历史/正在监控直播间实采商品；扫码登录后将同步扫描全站热门带货直播间最新 24 小时热卖爆品！</div>
+            <strong>💡 配置有效抖音登录态 Cookie 可实时采集全站带货榜商品</strong>
+            <div class="sub-text">「24小时热卖榜」与「商品销量榜」为纯抖音全站排行（不再混入个人监控房间），读取官方带货总榜直播间商品卡需登录态 Cookie；「商品搜索榜 / 实时带货直播间榜 / 官方种草榜」无需登录即可查看。</div>
           </div>
           <button class="btn btn-primary btn-xs" id="pbOpenCookieBtn">📱 扫码登录抖音</button>
         </div>
@@ -1255,15 +1255,15 @@
                   <th style="width:52px">排名</th>
                   <th>商品信息 / 品类 / 卖点标签</th>
                   <th style="text-align:right">售价 / 折扣</th>
-                  <th style="text-align:right">24h / 本场热卖</th>
-                  <th style="text-align:right">累计销量</th>
+                  <th style="text-align:right">直播热卖件数</th>
+                  <th style="text-align:right">峰值销量</th>
                   <th style="text-align:right">估算 GMV</th>
-                  <th>关联直播间 / 来源</th>
+                  <th>上榜直播间 / 官方排名</th>
                   <th style="text-align:right">操作</th>
                 </tr>
               </thead>
               <tbody id="pbProductsBody">
-                <tr><td colspan="8" class="empty-mini">正在加载商品 24 小时热卖榜...</td></tr>
+                <tr><td colspan="8" class="empty-mini">正在加载抖音全站 24 小时热卖榜...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1298,18 +1298,18 @@
             <table class="cl-table">
               <thead>
                 <tr>
-                  <th style="width:52px">排名</th>
-                  <th>在播带货主播 / 直播间标题</th>
+                  <th style="width:62px">官方排名</th>
+                  <th>带货主播 / 抖音号</th>
                   <th>识别品类</th>
-                  <th style="text-align:right">当前实时在线</th>
-                  <th style="text-align:right">累计场观</th>
-                  <th style="text-align:right">本场点赞</th>
-                  <th>实时橱窗 / 主推商品</th>
+                  <th style="text-align:right">官方带货热度</th>
+                  <th>当前主推 / 在讲商品</th>
+                  <th style="text-align:right">主推售价</th>
+                  <th style="text-align:right">主推热卖件数</th>
                   <th style="text-align:right">快捷操作</th>
                 </tr>
               </thead>
               <tbody id="pbLiveEcomBody">
-                <tr><td colspan="8" class="empty-mini">正在扫描全站实时带货直播间...</td></tr>
+                <tr><td colspan="8" class="empty-mini">正在同步抖音官方带货总榜 TOP 100...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1911,6 +1911,6 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=4.5.0"></script>
+  <script src="/static/app.js?v=4.5.1"></script>
 </body>
 </html>

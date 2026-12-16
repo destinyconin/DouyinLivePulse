@@ -2823,17 +2823,20 @@
     const kw = (state.pbFilter || "").trim().toLowerCase();
     const rkCls = (rk) => (rk === 1 ? "r1" : rk === 2 ? "r2" : rk === 3 ? "r3" : "");
 
-    // 1. 24h Hot-Selling & Sales Products Table
+    // 1. 24h Hot-Selling & Sales Products Table (Strictly Douyin Site-Wide)
     if (isProdTable) {
       const s = data.summary || {};
+      const scanHint = s.last_scan_at ? ` · 最近采集 ${s.last_scan_at}` : "";
+      const scannedTxt = s.scanned_rooms > 0 ? `（最近扫描 ${s.scanned_rooms} 间，命中 ${s.hit_rooms || 0} 间在讲）` : "";
+      const sortLabel = { sales: "峰值销量", gmv: "估算 GMV", high_price: "高客单 (¥199+)", explain: "高频主推" }[state.pbSalesSort] || "峰值销量";
       $("pbSourceNote").textContent = tab === "hot_24h"
-        ? `融合全站实时带货直播间（${s.live_scanned_count || 0} 件）与监控实采商品（${s.monitored_db_count || 0} 件），按 24h 热卖热度综合排序。`
-        : `多维销量榜 · 当前排序：${{ sales: "累计销量", gmv: "估算 GMV", high_price: "高客单 (¥199+)", explain: "直播讲解与加购" }[state.pbSalesSort] || "累计销量"}`;
+        ? `纯抖音全站排行（不含个人监控房间）· 抖音官方「带货总榜 TOP 100」近 24h 滚动实采（库内 ${s.catalog_24h_count || 0} 品${scannedTxt}，每 10 分钟自动采集${scanHint}）。注：抖音网页端未开放商城全站 24h 销量总榜接口，本榜以官方 TOP 100 带货榜实时商品卡销量聚合为准。`
+        : `纯抖音全站排行（不含个人监控房间）· 抖音官方「带货总榜 TOP 100」近 7 天滚动实采库（共 ${s.catalog_7d_count || 0} 品${scanHint}）· 当前排序：${sortLabel}`;
       $("pbKpiStrip").innerHTML = `
-        <div class="pk-stat-box"><span>上榜商品数</span><strong>${formatCompact(s.total_products || 0)} 品</strong></div>
-        <div class="pk-stat-box"><span>平均客单价</span><strong class="text-accent">¥${Number(s.avg_price || 0).toFixed(1)}</strong></div>
-        <div class="pk-stat-box"><span>24h / 本场热卖</span><strong>${formatCompact(s.sum_sales_24h || 0)} 件</strong></div>
-        <div class="pk-stat-box"><span>累计估算 GMV</span><strong class="pk-diff-pos">¥${formatCompact(Math.round(s.sum_est_gmv || 0))}</strong></div>
+        <div class="pk-stat-box"><span>当前上榜商品</span><strong>${formatCompact(s.total_products || 0)} 品</strong></div>
+        <div class="pk-stat-box"><span>平均客单价</span><strong class="text-accent">${s.avg_price > 0 ? "¥" + Number(s.avg_price).toFixed(1) : "-"}</strong></div>
+        <div class="pk-stat-box"><span>上榜热卖总件数</span><strong>${formatCompact(s.sum_sales_24h || 0)} 件</strong></div>
+        <div class="pk-stat-box"><span>估算总 GMV</span><strong class="pk-diff-pos">${s.sum_est_gmv > 0 ? "¥" + formatCompact(Math.round(s.sum_est_gmv)) : "-"}</strong></div>
       `;
 
       let rows = data.items || [];
@@ -2847,7 +2850,7 @@
       }
       const tbody = $("pbProductsBody");
       if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">当前筛选条件下暂无实采商品（可切换品类、扫码登录抖音扫描全站带货直播间，或先在「实时带货直播间榜」添加监控）</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">当前筛选条件下暂无全站实采商品（请确认已配置有效抖音登录态 Cookie 后点击右上角「刷新榜单」，系统也会每 10 分钟自动滚动采集官方带货总榜 TOP 100）</td></tr>`;
         return;
       }
       tbody.innerHTML = rows.map((p, i) => {
@@ -2859,12 +2862,18 @@
           `<span class="pb-tag">${escapeHtml(p.category_label || "综合好物")}</span>`,
           p.is_explaining ? `<span class="pb-tag live">正在讲解</span>` : "",
           p.room_count > 1 ? `<span class="pb-tag accent">${p.room_count} 直播间同卖</span>` : "",
+          p.explain_count > 1 ? `<span class="pb-tag teal">捕 ${p.explain_count} 轮</span>` : "",
           ...(p.benefit_tags || []).slice(0, 2).map((t) => `<span class="pb-tag good">${escapeHtml(t)}</span>`),
         ].filter(Boolean).join("");
         const origHtml = p.regular_price > p.price && p.price > 0
           ? `<span class="pb-price-orig">¥${Number(p.regular_price).toFixed(0)}</span>` : "";
         const discHtml = p.discount_label ? `<span class="pb-disc-badge">${escapeHtml(p.discount_label)}</span>` : "";
         const gmvTxt = p.total_est_gmv > 0 ? `¥${formatCompact(Math.round(p.total_est_gmv))}` : (p.gmv_24h > 0 ? `¥${formatCompact(Math.round(p.gmv_24h))}` : "-");
+        const rankBadge = p.anchor_rank > 0
+          ? `<span class="pb-tag accent" style="margin-right:4px">带货榜 #${p.anchor_rank}</span>`
+          : "";
+        const scoreTxt = p.anchor_score_str ? `热度 ${escapeHtml(p.anchor_score_str)}` : "";
+        const metaLine = [scoreTxt, p.updated_at ? escapeHtml(p.updated_at) : ""].filter(Boolean).join(" · ");
         return `
           <tr>
             <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
@@ -2881,14 +2890,13 @@
               <span class="pb-price-main">${p.price > 0 ? "¥" + Number(p.price).toFixed(2) : "-"}</span>${origHtml}${discHtml}
             </td>
             <td style="text-align:right" class="mono-text">
-              <strong>${p.sales_24h > 0 ? "+" + formatCompact(p.sales_24h) : "-"}</strong>
-              ${p.buy_intention > 0 ? `<div class="sub-text" style="font-size:11px">意向 ${formatCompact(p.buy_intention)}</div>` : ""}
+              <strong>${p.sales_24h > 0 ? formatCompact(p.sales_24h) : "-"}</strong>
             </td>
             <td style="text-align:right" class="mono-text">${p.sales_total > 0 ? formatCompact(p.sales_total) : "-"}</td>
             <td style="text-align:right" class="mono-text"><strong>${gmvTxt}</strong></td>
             <td>
-              <div style="font-size:12.5px;font-weight:600">${escapeHtml(p.anchor_name || "-")}</div>
-              <div class="sub-text" style="font-size:11px">${escapeHtml(p.source_label || "")}${p.updated_at ? " · " + escapeHtml(p.updated_at) : ""}</div>
+              <div style="font-size:12.5px;font-weight:600;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(p.anchor_name || "-")}">${escapeHtml(p.anchor_name || "-")}</div>
+              <div class="sub-text" style="font-size:11px;margin-top:2px">${rankBadge}${metaLine || escapeHtml(p.source_label || "")}</div>
             </td>
             <td style="text-align:right;white-space:nowrap">
               <button class="btn btn-primary btn-xxs" data-pb-analyze-idx="${i}">深度分析</button>
@@ -2986,40 +2994,44 @@
       return;
     }
 
-    // 3. Live E-Commerce Rooms Board
+    // 3. Official Site-Wide Live E-Commerce Rooms Board (带货总榜 TOP 100)
     if (tab === "live_ecom") {
-      $("pbSourceNote").textContent = data.source_note || "实时扫描全站在播带货直播间。";
+      $("pbSourceNote").textContent = data.source_note || "同步自抖音官方「带货总榜 TOP 100」。";
       let rows = data.items || [];
       if (kw) {
         rows = rows.filter((r) =>
           (r.anchor_name || "").toLowerCase().includes(kw)
-          || (r.title || "").toLowerCase().includes(kw)
+          || (r.display_id || "").toLowerCase().includes(kw)
+          || (r.top_product_title || "").toLowerCase().includes(kw)
           || (r.category_label || "").toLowerCase().includes(kw)
         );
       }
-      const totalOnline = rows.reduce((a, b) => a + Number(b.user_count || 0), 0);
-      const maxOnline = rows.length ? Math.max(...rows.map((r) => Number(r.user_count || 0))) : 0;
-      const withCart = rows.filter((r) => Number(r.cart_count || 0) > 0).length;
+      const millionCnt = rows.filter((r) => Number(r.score_num || 0) >= 1000000 || String(r.score_str || "").includes("100万+")).length;
+      const withProd = rows.filter((r) => Boolean(r.top_product_title)).length;
+      const topAnchor = rows[0]?.anchor_name || "-";
       $("pbKpiStrip").innerHTML = `
-        <div class="pk-stat-box"><span>在播带货直播间</span><strong>${rows.length} 场</strong></div>
-        <div class="pk-stat-box"><span>实时总在线人数</span><strong class="text-accent">${formatCompact(totalOnline)}</strong></div>
-        <div class="pk-stat-box"><span>单场最高实时在线</span><strong>${formatCompact(maxOnline)}</strong></div>
-        <div class="pk-stat-box"><span>已扫出橱窗商品</span><strong>${withCart} 场</strong></div>
+        <div class="pk-stat-box"><span>官方带货榜上榜</span><strong>${rows.length} 场</strong></div>
+        <div class="pk-stat-box"><span>100万+ 爆款间</span><strong class="text-accent">${millionCnt} 场</strong></div>
+        <div class="pk-stat-box"><span>当前榜首主播</span><strong style="font-size:14px">${escapeHtml(topAnchor)}</strong></div>
+        <div class="pk-stat-box"><span>已抓到在讲商品</span><strong>${withProd} 场</strong></div>
       `;
 
       const tbody = $("pbLiveEcomBody");
       if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂未扫描到在播带货直播间，请点击右上角「刷新榜单」重试</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-mini">暂未获取到抖音官方带货总榜数据，请点击右上角「刷新榜单」重试</td></tr>`;
         return;
       }
       tbody.innerHTML = rows.map((r, i) => {
         const rk = r.rank || i + 1;
         const av = r.avatar
-          ? `<img class="pb-avatar" src="${escapeHtml(r.avatar)}" alt="" loading="lazy" />`
+          ? `<img class="pb-avatar" src="${escapeHtml(r.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'" />`
           : `<div class="pb-avatar" style="display:flex;align-items:center;justify-content:center">📺</div>`;
-        const cartInfo = r.cart_count > 0
-          ? `<div><strong>${r.cart_count} 款在售</strong></div><div class="sub-text" style="font-size:11px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.top_product_title)}">${escapeHtml(r.top_product_title || "")} ${r.top_product_price > 0 ? "¥" + Number(r.top_product_price).toFixed(0) : ""}</div>`
-          : `<span class="sub-text">${data.need_login ? "扫码登录可直读橱窗" : "已挂小黄车"}</span>`;
+        const prodCell = r.top_product_title
+          ? `<div style="display:flex;align-items:center;gap:6px;max-width:290px">
+               ${r.top_product_explaining ? `<span class="pb-tag live" style="flex-shrink:0">讲解</span>` : ""}
+               <span style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.top_product_title)}">${escapeHtml(r.top_product_title)}</span>
+             </div>`
+          : `<span class="sub-text">${data.need_login ? "登录抖音可直读在讲商品" : "当前未弹窗讲解"}</span>`;
         return `
           <tr>
             <td><span class="hb-rank-num ${rkCls(rk)}">${rk}</span></td>
@@ -3027,16 +3039,16 @@
               <div class="pb-prod-cell">
                 ${av}
                 <div>
-                  <div style="font-weight:700">${escapeHtml(r.anchor_name)}</div>
-                  <div class="sub-text" style="font-size:11.5px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.title)}">${escapeHtml(r.title || "正在带货直播中")}</div>
+                  <div style="font-weight:700;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.anchor_name)}">${escapeHtml(r.anchor_name)}</div>
+                  <div class="sub-text" style="font-size:11px">${r.display_id ? "抖音号 " + escapeHtml(r.display_id) : "官方带货榜在播"}</div>
                 </div>
               </div>
             </td>
             <td><span class="pb-tag">${escapeHtml(r.category_label || "综合好物")}</span></td>
-            <td style="text-align:right" class="mono-text"><strong class="text-accent">${formatCompact(r.user_count || 0)}</strong></td>
-            <td style="text-align:right" class="mono-text">${formatCompact(r.total_user || 0)}</td>
-            <td style="text-align:right" class="mono-text">${formatCompact(r.like_count || 0)}</td>
-            <td>${cartInfo}</td>
+            <td style="text-align:right" class="mono-text"><strong class="text-accent">${escapeHtml(r.score_str || "-")}</strong></td>
+            <td>${prodCell}</td>
+            <td style="text-align:right;white-space:nowrap" class="mono-text">${r.top_product_price > 0 ? "¥" + Number(r.top_product_price).toFixed(2) : "-"}</td>
+            <td style="text-align:right" class="mono-text"><strong>${r.top_product_sales > 0 ? formatCompact(r.top_product_sales) : "-"}</strong></td>
             <td style="text-align:right;white-space:nowrap">
               ${r.web_rid ? `<button class="btn btn-primary btn-xxs" data-pb-mon="${escapeHtml(r.web_rid)}" data-pb-mon-name="${escapeHtml(r.anchor_name)}">+ 加入监控</button>` : `<button class="btn btn-secondary btn-xxs" data-pb-sv-anchor="${escapeHtml(r.anchor_name)}">查主播</button>`}
               <a class="btn btn-ghost btn-xxs" href="${escapeHtml(r.room_url)}" target="_blank" rel="noopener">打开</a>
@@ -4534,7 +4546,7 @@
       btn.onclick = () => {
         state.pbTab = btn.dataset.pbtab || "hot_24h";
         document.querySelectorAll("#pbMainTabs .tab-pill").forEach((b) => b.classList.toggle("active", b === btn));
-        if (!state.pbData[state.pbTab]) loadProductBoard(false);
+        if (state.pbTab === "hot_24h" || state.pbTab === "sales" || !state.pbData[state.pbTab]) loadProductBoard(false);
         else renderProductBoard();
       };
     });
@@ -4581,7 +4593,14 @@
         renderProductBoard();
       };
     }
-    if ($("pbRefreshBtn")) $("pbRefreshBtn").onclick = () => loadProductBoard(true);
+    if ($("pbRefreshBtn")) $("pbRefreshBtn").onclick = () => {
+      if (state.pbTab === "hot_24h" || state.pbTab === "sales" || state.pbTab === "live_ecom") {
+        state.pbData.hot_24h = null;
+        state.pbData.sales = null;
+        state.pbData.live_ecom = null;
+      }
+      loadProductBoard(true);
+    };
     if ($("pbExportBtn")) {
       $("pbExportBtn").onclick = () => {
         const b = state.pbTab || "hot_24h";

@@ -2,38 +2,39 @@
 """
 Douyin Product Rankings & E-Commerce Boards Engine (商品榜单聚合引擎).
 
-Strictly built on LIVE VERIFIED official Douyin endpoints & real monitored room captures
-(ZERO fabricated metrics or mock products):
+Strictly built on LIVE VERIFIED official Douyin site-wide endpoints
+(ZERO fabricated metrics, ZERO mock products, NO mixing of personal monitored rooms
+into site-wide 24h Hot / Sales rankings):
 
-1. 商品 24 小时热卖榜 (hot_24h) & 商品销量榜 (sales):
-   - Live real-time scanning of active Douyin live e-commerce rooms via
-     live.douyin.com/webcast/feed/ + /live/promotions/page/ + /live/promotions/pop/v3/
-     (automatically unlocked when the user configures a logged-in Douyin Cookie)
-   - Fused with user's active real-time monitored rooms & SQLite ecom_products (24h + 7d/all-time)
-   - Cross-room deduplication, category classification, discount ratio, price band filter,
-     real cumulative sales, real 24h/live hot sales, estimated GMV, and live explain status
+1. 全站 24 小时热卖榜 (hot_24h) & 全站商品销量榜 (sales):
+   - Anchored to Douyin's official site-wide 带货总榜 TOP 100
+     (live.douyin.com/webcast/ranklist/hour_detail/?ranklist_type=2)
+   - Polls live explaining product cards via /live/promotions/pop/v3/
+     (aid=6383 for real-time hot_atmosphere.sale_num + web detail_url, paired with
+      aid=1128 for exact min_price / regular_price in fen when aid=6383 omits price)
+   - Persists deduplicated public product snapshots in SQLite (site_ecom_products)
+     across rolling 24h (hot_24h) and 7d (sales) windows; periodically refreshed in
+     the background so the catalog accumulates continuously
+   - Note: Douyin web does not expose a single public "抖音商城全站24h商品销量总榜"
+     API (mall.douyin.com is an App download page; buyin.jinritemai.com requires a
+     separate 巨量百应 login).
 
 2. 抖音商品搜索榜 (search) — Works 100% live WITHOUT login:
-   - Official /aweme/v1/web/search/sug/ real-time e-commerce ranking signals:
-     * ecom_cvr (real e-commerce conversion score)
-     * ecpm_score (real commercial eCPM bid value)
-     * sug_ecom_shw / sug_ecom_shw_good / sug_ecom_shw_live (product-card vs live exposure)
-     * roughsort_score (real-time search recall heat) & ctr_score
-   - Supports 8 e-commerce categories + custom keyword expansion
+   - Official /aweme/v1/web/search/sug/ real-time e-commerce ranking signals
 
-3. 实时带货直播间热度榜 (live_ecom) — Works 100% live WITHOUT login:
-   - Official live.douyin.com/webcast/feed/ filtered for has_commerce_goods=True rooms
-   - Real online viewer count, total room views, likes, anchor info, and 1-click "加入监控"
-   - When Douyin login Cookie is configured, enriches top rooms with live shelf counts & active explaining product
+3. 实时带货直播间榜 (live_ecom) — Works 100% live WITHOUT login:
+   - Official live.douyin.com/webcast/ranklist/hour_detail/?ranklist_type=2 TOP 100
+   - Official rank (#1..#100) and 带货热度 (score_str, e.g. 100万+)
+   - Enriched with currently explaining product when a logged-in Douyin Cookie is available
 
 4. 官方种草热词榜 (seeding) — Works 100% live WITHOUT login:
-   - Official /aweme/v1/web/hot/search/list/ (board_type=2, board_sub_type=seeding) + rising list
+   - Official /aweme/v1/web/hot/search/list/ (board_type=2, board_sub_type=seeding)
 """
 
 from __future__ import annotations
 
 import json
-import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -41,7 +42,6 @@ from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-import curl_cffi.requests as creq
 from loguru import logger
 
 from app.ecom_tracker import _parse_fen_to_yuan, _parse_int_num
@@ -51,12 +51,27 @@ from app.short_video import _signed_web_get, fetch_hot_search_board
 ensure_vendor_on_path()
 
 from builder.auth import DouyinAuth  # noqa: E402
-from builder.header import HeaderBuilder  # noqa: E402
+from dy_apis.douyin_api import DouyinAPI  # noqa: E402
 
 BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 _PB_CACHE: dict[str, tuple[float, Any]] = {}
+_PB_CACHE_LOCK = threading.Lock()
 _PB_CACHE_TTL = 75.0
+
+_SEED_LOCK = threading.Lock()
+_LAST_SEED_ROOM: tuple[str, str] = ("", "")
+_FALLBACK_SEED_WEB_RIDS = ("646454278948", "80017709309", "168465302284")
+
+_SITE_SCAN_LOCK = threading.Lock()
+_LAST_SCAN_META: dict[str, Any] = {
+    "ts": 0.0,
+    "scanned_rooms": 0,
+    "hit_rooms": 0,
+    "saved": 0,
+    "need_login": False,
+}
+_THREAD_LOCAL = threading.local()
 
 PRODUCT_CATEGORIES: list[tuple[str, str]] = [
     ("all", "全部品类"),
@@ -136,18 +151,53 @@ def classify_product_category(title: str, raw_category: str = "") -> str:
     return "other"
 
 
-def _cache_get(key: str, force: bool = False) -> Any | None:
+def _cache_get(key: str, force: bool = False, ttl: float | None = None) -> Any | None:
     if force:
         return None
-    hit = _PB_CACHE.get(key)
-    if hit and (time.time() - hit[0]) < _PB_CACHE_TTL:
+    max_age = _PB_CACHE_TTL if ttl is None else float(ttl)
+    with _PB_CACHE_LOCK:
+        hit = _PB_CACHE.get(key)
+    if hit and (time.time() - hit[0]) < max_age:
         return hit[1]
     return None
 
 
 def _cache_set(key: str, val: Any) -> Any:
-    _PB_CACHE[key] = (time.time(), val)
+    with _PB_CACHE_LOCK:
+        _PB_CACHE[key] = (time.time(), val)
     return val
+
+
+def _cache_delete(key: str) -> None:
+    with _PB_CACHE_LOCK:
+        _PB_CACHE.pop(key, None)
+
+
+def _has_login_cookie(cookie: str) -> bool:
+    ck = str(cookie or "").strip()
+    return bool(ck and any(k in ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=")))
+
+
+def _get_thread_auth(cookie: str = "") -> DouyinAuth:
+    ck = str(cookie or "").strip()
+    cached_ck = getattr(_THREAD_LOCAL, "cookie", None)
+    auth = getattr(_THREAD_LOCAL, "auth", None)
+    if auth is None or cached_ck != ck:
+        auth = DouyinAuth()
+        auth.perepare_auth(ck, "", "")
+        _THREAD_LOCAL.auth = auth
+        _THREAD_LOCAL.cookie = ck
+    return auth
+
+
+def _is_login_required_payload(payload: dict[str, Any]) -> bool:
+    code = str(payload.get("code") or payload.get("status_code") or "").strip()
+    msg = str(payload.get("msg") or payload.get("status_msg") or "").strip()
+    if code == "10001010A":
+        return True
+    if any(k in msg for k in ("未登录", "请登录", "登录态失效", "登录已过期")):
+        return True
+    return False
 
 
 def _price_matches_band(price: float, band: str) -> bool:
@@ -323,512 +373,761 @@ def fetch_product_search_board(
     return res
 
 
-# ---------- 2. Real-Time Live E-Commerce Rooms Discovery & Live Cart Scanner ----------
+# ---------- 2. Official Site-Wide 带货总榜 TOP 100 & Live Explaining Product Scanner ----------
 
 
-def _discover_live_ecom_rooms(cookie: str = "", draws: int = 8) -> list[dict[str, Any]]:
-    """Concurrently discover currently live Douyin shopping rooms (has_commerce_goods=True)."""
-    channels = [21, 1, 2, 3, 21, 1, 2, 3][: max(2, min(8, draws))]
-    hdrs = {
-        "Referer": "https://live.douyin.com/",
-        "User-Agent": HeaderBuilder.ua,
-        "Accept": "application/json",
-    }
-    if cookie:
-        hdrs["Cookie"] = cookie
+def _get_seed_live_room(auth: DouyinAuth, skip_cache: bool = False) -> tuple[str, str]:
+    """Obtain any valid live (room_id, anchor_id) seed required by webcast/ranklist/hour_detail."""
+    global _LAST_SEED_ROOM
+    if not skip_cache:
+        with _SEED_LOCK:
+            if _LAST_SEED_ROOM[0] and _LAST_SEED_ROOM[1]:
+                return _LAST_SEED_ROOM
 
-    def _one_draw(ch_id: int) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
+    hdrs = {"referer": "https://live.douyin.com/", "accept": "application/json, text/plain, */*"}
+    for ch_id in ("1", "2", "3"):
         try:
-            s = creq.Session(impersonate="chrome124")
-            r = s.get(
-                f"https://live.douyin.com/webcast/feed/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&channel_id={ch_id}&count=20",
+            r = auth.request(
+                "GET",
+                "https://live.douyin.com/webcast/feed/",
+                params={
+                    "aid": "6383",
+                    "app_name": "douyin_web",
+                    "live_id": "1",
+                    "device_platform": "web",
+                    "channel_id": ch_id,
+                    "count": "10",
+                },
                 headers=hdrs,
-                timeout=9,
+                verify=False,
+                timeout=8,
             )
-            if r.status_code != 200 or not r.text.strip().startswith("{"):
-                return out
-            j = r.json()
-            for x in (j.get("data") or []):
-                if not isinstance(x, dict):
-                    continue
-                rd = x.get("data") or {}
-                if not isinstance(rd, dict) or not rd.get("has_commerce_goods"):
-                    continue
-                rid = str(rd.get("id_str") or rd.get("id") or "").strip()
-                if not rid:
-                    continue
-                ow = rd.get("owner") or {}
-                stats = rd.get("stats") or {}
-                av_list = ((ow.get("avatar_thumb") or {}).get("url_list") or [""])
-                cov_list = ((rd.get("cover") or {}).get("url_list") or [""])
-                wrid = str(x.get("web_rid") or ow.get("web_rid") or "").strip()
-                disp_id = str(ow.get("display_id") or "").strip()
-                out.append({
-                    "room_id": rid,
-                    "web_rid": wrid,
-                    "anchor_id": str(ow.get("id_str") or ow.get("id") or "").strip(),
-                    "sec_uid": str(ow.get("sec_uid") or "").strip(),
-                    "anchor_name": str(ow.get("nickname") or "带货主播").strip(),
-                    "display_id": disp_id,
-                    "avatar": av_list[0] if av_list else "",
-                    "cover": cov_list[0] if cov_list else "",
-                    "title": str(rd.get("title") or "").strip(),
-                    "user_count": int(rd.get("user_count") or 0),
-                    "total_user": int(stats.get("total_user") or 0),
-                    "like_count": int(rd.get("like_count") or 0),
-                    "category": classify_product_category(f"{ow.get('nickname') or ''} {rd.get('title') or ''}"),
-                })
+            if r.status_code == 200 and r.text and r.text.strip().startswith("{"):
+                j = r.json()
+                for item in (j.get("data") or []):
+                    rd = (item or {}).get("data") or {}
+                    ow = rd.get("owner") or {}
+                    rid = str(rd.get("id_str") or rd.get("id") or "").strip()
+                    aid = str(ow.get("id_str") or ow.get("id") or "").strip()
+                    if rid and aid:
+                        with _SEED_LOCK:
+                            _LAST_SEED_ROOM = (rid, aid)
+                        return rid, aid
         except Exception as exc:
-            logger.debug(f"live ecom feed draw ch={ch_id} err: {exc}")
-        return out
+            logger.debug(f"ranklist seed feed ch={ch_id} err: {exc}")
 
-    found: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(_one_draw, ch) for ch in channels]
-        for fut in as_completed(futs):
-            for rm in (fut.result() or []):
-                prev = found.get(rm["room_id"])
-                if prev is None or rm["user_count"] > prev["user_count"]:
-                    found[rm["room_id"]] = rm
+    for wrid in _FALLBACK_SEED_WEB_RIDS:
+        try:
+            ri, _ = DouyinAPI.get_live_info(auth, wrid)
+            if isinstance(ri, dict):
+                rid = str(ri.get("room_id") or "").strip()
+                aid = str(ri.get("anchor_id") or "").strip()
+                if rid and aid:
+                    with _SEED_LOCK:
+                        _LAST_SEED_ROOM = (rid, aid)
+                    return rid, aid
+        except Exception as exc:
+            logger.debug(f"ranklist seed fallback wrid={wrid} err: {exc}")
 
-    rooms = sorted(
-        found.values(),
-        key=lambda x: (x["user_count"], x["total_user"], x["like_count"]),
-        reverse=True,
-    )
-    for rm in rooms:
-        rm["category_label"] = _CAT_LABEL_MAP.get(rm["category"], "综合好物")
-        # Construct best clickable live room identifier for "一键监控"
-        rm["monitor_target"] = rm["web_rid"] or (f"https://live.douyin.com/{rm['web_rid']}" if rm["web_rid"] else rm["room_id"])
-        rm["room_url"] = f"https://live.douyin.com/{rm['web_rid']}" if rm["web_rid"] else "https://live.douyin.com/"
-    return rooms
+    return "", ""
+
+
+def _fetch_official_ecom_ranklist(cookie: str = "", force_refresh: bool = False) -> list[dict[str, Any]]:
+    """
+    Fetch Douyin's official site-wide 带货总榜 TOP 100 (ranklist_type=2).
+    Works live even without a login cookie.
+    """
+    global _LAST_SEED_ROOM
+    cache_key = "official_ecom_rt2"
+    cached = _cache_get(cache_key, force=force_refresh, ttl=60.0)
+    if cached is not None:
+        return [dict(x) for x in cached]
+
+    auth = _get_thread_auth(cookie)
+    hdrs = {"referer": "https://live.douyin.com/", "accept": "application/json, text/plain, */*"}
+    ranks: list[dict[str, Any]] = []
+
+    for attempt in range(2):
+        seed_rid, seed_aid = _get_seed_live_room(auth, skip_cache=(attempt > 0))
+        if not seed_rid or not seed_aid:
+            continue
+        try:
+            r = auth.request(
+                "GET",
+                "https://live.douyin.com/webcast/ranklist/hour_detail/",
+                params={
+                    "aid": "6383",
+                    "app_name": "douyin_web",
+                    "live_id": "1",
+                    "device_platform": "web",
+                    "ranklist_type": "2",
+                    "room_id": seed_rid,
+                    "anchor_id": seed_aid,
+                },
+                headers=hdrs,
+                verify=False,
+                timeout=12,
+            )
+            if r.status_code != 200 or not r.text or not r.text.strip().startswith("{"):
+                continue
+            j = r.json()
+            if j.get("status_code") == 0:
+                ranks = (j.get("data") or {}).get("ranks") or []
+                if ranks:
+                    break
+            else:
+                logger.debug(f"rt=2 ranklist attempt={attempt} sc={j.get('status_code')}")
+        except Exception as exc:
+            logger.debug(f"rt=2 ranklist attempt={attempt} err: {exc}")
+
+    rooms: list[dict[str, Any]] = []
+    seen_rids: set[str] = set()
+    first_valid_seed: tuple[str, str] | None = None
+    for idx, rk in enumerate(ranks, 1):
+        if not isinstance(rk, dict):
+            continue
+        u = rk.get("user") or {}
+        if not isinstance(u, dict):
+            continue
+        own_rids = (u.get("own_room") or {}).get("room_ids_str") or []
+        rid = str(own_rids[0] if own_rids else "").strip()
+        aid = str(u.get("id_str") or u.get("id") or "").strip()
+        if not aid and not rid:
+            continue
+        dedup_k = rid or f"aid:{aid}"
+        if dedup_k in seen_rids:
+            continue
+        seen_rids.add(dedup_k)
+
+        if rid and aid and first_valid_seed is None:
+            first_valid_seed = (rid, aid)
+
+        sec_uid = str(u.get("sec_uid") or "").strip()
+        wrid = str(u.get("web_rid") or "").strip()
+        disp_id = str(u.get("display_id") or "").strip()
+        nickname = str(u.get("nickname") or "带货主播").strip()
+        av_list = (u.get("avatar_thumb") or {}).get("url_list") or [""]
+        avatar = str(av_list[0] if av_list else "").strip()
+        score_str = str(rk.get("score_str") or "").strip()
+        score_num = _parse_int_num(score_str)
+        rank_num = int(rk.get("index") or rk.get("rank") or idx)
+        cat_key = classify_product_category(nickname)
+        room_url = (
+            f"https://live.douyin.com/{wrid}"
+            if wrid
+            else (f"https://www.douyin.com/user/{sec_uid}" if sec_uid else "https://live.douyin.com/")
+        )
+        rooms.append({
+            "rank": rank_num,
+            "room_id": rid,
+            "web_rid": wrid,
+            "anchor_id": aid,
+            "sec_uid": sec_uid,
+            "anchor_name": nickname,
+            "display_id": disp_id,
+            "avatar": avatar,
+            "score_str": score_str,
+            "score_num": score_num,
+            "category": cat_key,
+            "category_label": _CAT_LABEL_MAP.get(cat_key, "综合好物"),
+            "room_url": room_url,
+            "monitor_target": wrid,
+            "top_product_id": "",
+            "top_product_title": "",
+            "top_product_cover": "",
+            "top_product_price": 0.0,
+            "top_product_sales": 0,
+            "top_product_explaining": False,
+        })
+
+    rooms.sort(key=lambda x: (x["rank"] if x["rank"] > 0 else 9999))
+    if first_valid_seed:
+        with _SEED_LOCK:
+            _LAST_SEED_ROOM = first_valid_seed
+    if rooms:
+        _cache_set(cache_key, rooms)
+    return [dict(x) for x in rooms]
+
+
+def _extract_cover_url(raw: Any) -> str:
+    if isinstance(raw, dict):
+        urls = raw.get("url_list") or []
+        return str(urls[0] if urls else "").strip()
+    return str(raw or "").strip()
+
+
+def _extract_promo_tags(pr: dict[str, Any]) -> list[str]:
+    tags: list[str] = []
+    ph = str(pr.get("price_header") or "").strip()
+    if ph and len(ph) <= 10:
+        tags.append(ph)
+    et = str(pr.get("elastic_title") or "").strip()
+    if et and len(et) <= 16 and et not in tags:
+        tags.append(et)
+    for src_key in ("discount_label", "tag_list", "benefit_tags"):
+        for tg in (pr.get(src_key) or []):
+            txt = ""
+            if isinstance(tg, dict):
+                txt = str(tg.get("text") or tg.get("title") or "").strip()
+            elif isinstance(tg, str):
+                txt = tg.strip()
+            if txt and len(txt) <= 18 and txt not in tags:
+                tags.append(txt)
+            if len(tags) >= 3:
+                return tags
+    rit = pr.get("rit_tags")
+    if isinstance(rit, dict):
+        for arr in rit.values():
+            if not isinstance(arr, list):
+                continue
+            for tg in arr:
+                if isinstance(tg, dict):
+                    txt = str(tg.get("text") or "").strip()
+                    if txt and len(txt) <= 18 and txt not in tags:
+                        tags.append(txt)
+                    if len(tags) >= 3:
+                        return tags
+    return tags[:3]
 
 
 def _scan_room_promotions(
     room: dict[str, Any],
     cookie: str,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Fetch real live shopping cart & active explaining card for one live ecom room. Returns (products, need_login)."""
-    if not cookie or not room.get("room_id") or not room.get("anchor_id"):
+    """
+    Fetch the currently explaining product card (/live/promotions/pop/v3/) for one live room.
+    - aid=6383 returns `promotions` (list) with exact `hot_atmosphere.sale_num` and web `detail_url`,
+      but sets `min_price=-1`.
+    - When `min_price <= 0`, pairs with aid=1128 to retrieve exact `min_price` & `regular_price` in fen.
+    Returns (products, need_login).
+    """
+    rid = str(room.get("room_id") or "").strip()
+    aid = str(room.get("anchor_id") or "").strip()
+    suid = str(room.get("sec_uid") or "").strip()
+    if not _has_login_cookie(cookie):
         return [], True
+    if not rid or not aid:
+        return [], False
 
-    rid = room["room_id"]
-    aid = room["anchor_id"]
-    suid = room.get("sec_uid") or ""
-    hdrs = {
-        "Referer": "https://live.douyin.com/",
-        "User-Agent": HeaderBuilder.ua,
-        "Accept": "application/json, text/plain, */*",
-        "Cookie": cookie,
-    }
-    s = creq.Session(impersonate="chrome124")
-    products: dict[str, dict[str, Any]] = {}
-    need_login = False
+    auth = _get_thread_auth(cookie)
+    hdrs = {"referer": "https://live.douyin.com/", "accept": "application/json, text/plain, */*"}
+    pop_url = "https://live.douyin.com/live/promotions/pop/v3/"
 
-    # 1. Cart list (aid=1128)
     try:
-        r = s.get(
-            f"https://live.douyin.com/live/promotions/page/?aid=1128&room_id={rid}&author_id={aid}&sec_author_id={suid}&offset=0&limit=30&need_promotion_list=1",
+        r6 = auth.request(
+            "GET",
+            pop_url,
+            params={
+                "aid": "6383",
+                "live_id": "1",
+                "device_platform": "web",
+                "room_id": rid,
+                "author_id": aid,
+                "sec_author_id": suid,
+            },
             headers=hdrs,
+            verify=False,
             timeout=7,
         )
-        if r.status_code == 200 and r.text.strip().startswith("{"):
-            j = r.json()
-            if str(j.get("code") or "") == "10001010A" or "未登录" in str(j.get("msg") or ""):
-                return [], True
-            promos = j.get("promotions") or (j.get("data") or {}).get("promotions") or []
-            for idx, pr in enumerate(promos, 1):
-                if not isinstance(pr, dict):
-                    continue
-                pid = str(pr.get("product_id") or pr.get("promotion_id") or "").strip()
-                promo_id = str(pr.get("promotion_id") or pid).strip()
-                if not pid:
-                    continue
-                price = _parse_fen_to_yuan(pr.get("min_price") or pr.get("price") or (pr.get("price_info") or {}).get("min_price"))
-                reg_price = _parse_fen_to_yuan(pr.get("market_price") or pr.get("regular_price") or (pr.get("price_info") or {}).get("regular_price"))
-                sales_tot = _parse_int_num(pr.get("sales") or pr.get("sales_number") or (pr.get("hot_atmosphere") or {}).get("sale_num"))
-                hot_atm = pr.get("hot_atmosphere") if isinstance(pr.get("hot_atmosphere"), dict) else {}
-                hot_sale = _parse_int_num(hot_atm.get("sale_num"))
-                title = str(pr.get("title") or "").strip()
-                raw_cat = str(pr.get("first_cid_name") or pr.get("category_name") or "").strip()
-                cov = pr.get("cover") or ""
-                if isinstance(cov, dict):
-                    cov = (cov.get("url_list") or [""])[0]
-                tags = []
-                for tg in (pr.get("tag_list") or pr.get("benefit_tags") or []):
-                    if isinstance(tg, dict) and (tg.get("text") or tg.get("title")):
-                        tags.append(str(tg.get("text") or tg.get("title")))
-                    elif isinstance(tg, str) and tg.strip():
-                        tags.append(tg.strip())
-                products[pid] = {
-                    "product_id": pid,
-                    "promotion_id": promo_id,
-                    "title": title,
-                    "cover": str(cov or "").strip(),
-                    "price": round(price, 2),
-                    "regular_price": round(reg_price, 2),
-                    "sales_total": max(sales_tot, hot_sale),
-                    "sales_24h": hot_sale,
-                    "buy_intention": 0,
-                    "explain_count": 1 if idx == 1 else 0,
-                    "is_explaining": False,
-                    "benefit_tags": tags[:3],
-                    "category": classify_product_category(title, raw_cat),
-                    "raw_category": raw_cat,
-                    "detail_url": str(pr.get("detail_url") or f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={pid}"),
-                    "anchor_name": room["anchor_name"],
-                    "room_id": rid,
-                    "web_rid": room.get("web_rid") or "",
-                    "room_viewers": room["user_count"],
-                    "source": "live_scan",
-                    "updated_at": datetime.now(BJ_TZ).strftime("%H:%M:%S"),
-                }
+        if r6.status_code != 200 or not r6.text or not r6.text.strip().startswith("{"):
+            return [], False
+        j6 = r6.json()
+        if not isinstance(j6, dict):
+            return [], False
+        if _is_login_required_payload(j6):
+            return [], True
+        raw_promos = j6.get("promotions") or (j6.get("data") or {}).get("promotions") or []
+        if not raw_promos:
+            single = j6.get("promotion") or (j6.get("data") or {}).get("promotion")
+            if isinstance(single, dict) and (single.get("product_id") or single.get("promotion_id")):
+                raw_promos = [single]
+        promos = [p for p in raw_promos if isinstance(p, dict)]
+        if not promos:
+            return [], False
     except Exception as exc:
-        logger.debug(f"scan_room_promotions list err rid={rid}: {exc}")
+        logger.debug(f"pop/v3 aid=6383 err rid={rid}: {exc}")
+        return [], False
 
-    # 2. Currently explaining pop card (aid=6383 -> exact real-time hot_atmosphere.sale_num!)
-    try:
-        r2 = s.get(
-            f"https://live.douyin.com/live/promotions/pop/v3/?aid=6383&live_id=1&device_platform=web&room_id={rid}&author_id={aid}&sec_author_id={suid}",
-            headers=hdrs,
-            timeout=6,
-        )
-        if r2.status_code == 200 and r2.text.strip().startswith("{"):
-            j2 = r2.json()
-            if str(j2.get("code") or "") == "10001010A":
-                need_login = True
-            else:
-                pr = (j2.get("data") or {}).get("promotion") or j2.get("promotion") or {}
-                if isinstance(pr, dict) and (pr.get("product_id") or pr.get("promotion_id")):
-                    pid = str(pr.get("product_id") or pr.get("promotion_id")).strip()
-                    hot_atm = pr.get("hot_atmosphere") if isinstance(pr.get("hot_atmosphere"), dict) else {}
-                    hot_sale = _parse_int_num(hot_atm.get("sale_num"))
-                    price = _parse_fen_to_yuan(pr.get("min_price") or pr.get("price"))
-                    if pid in products:
-                        products[pid]["is_explaining"] = True
-                        products[pid]["explain_count"] = max(1, products[pid]["explain_count"])
-                        if hot_sale > 0:
-                            products[pid]["sales_24h"] = max(products[pid]["sales_24h"], hot_sale)
-                            products[pid]["sales_total"] = max(products[pid]["sales_total"], hot_sale)
-                        if price > 0 and products[pid]["price"] <= 0:
-                            products[pid]["price"] = round(price, 2)
+    # Check if any card is missing exact fen price (aid=6383 commonly sends min_price=-1)
+    need_price_lookup = any(
+        _parse_fen_to_yuan(pr.get("min_price") if pr.get("min_price") not in (None, -1) else pr.get("price")) <= 0
+        for pr in promos
+    )
+    price_map: dict[str, tuple[float, float]] = {}
+    if need_price_lookup:
+        try:
+            r1 = auth.request(
+                "GET",
+                pop_url,
+                params={
+                    "aid": "1128",
+                    "room_id": rid,
+                    "author_id": aid,
+                    "sec_author_id": suid,
+                },
+                headers=hdrs,
+                verify=False,
+                timeout=7,
+            )
+            if r1.status_code == 200 and r1.text and r1.text.strip().startswith("{"):
+                j1 = r1.json()
+                if isinstance(j1, dict) and not _is_login_required_payload(j1):
+                    p1_list = j1.get("promotions") or (j1.get("data") or {}).get("promotions") or []
+                    for p1 in p1_list:
+                        if not isinstance(p1, dict):
+                            continue
+                        mp = _parse_fen_to_yuan(p1.get("min_price") if p1.get("min_price") not in (None, -1) else p1.get("price"))
+                        rp = _parse_fen_to_yuan(p1.get("regular_price") or p1.get("market_price"))
+                        if mp > 0 or rp > 0:
+                            k_promo = str(p1.get("promotion_id") or "").strip()
+                            k_prod = str(p1.get("product_id") or "").strip()
+                            if k_promo:
+                                price_map[k_promo] = (mp, rp)
+                            if k_prod:
+                                price_map[k_prod] = (mp, rp)
+                            price_map.setdefault("__first__", (mp, rp))
+        except Exception as exc:
+            logger.debug(f"pop/v3 aid=1128 err rid={rid}: {exc}")
+
+    out: list[dict[str, Any]] = []
+    now_str = datetime.now(BJ_TZ).strftime("%H:%M:%S")
+    for pr in promos:
+        pid = str(pr.get("product_id") or pr.get("promotion_id") or "").strip()
+        promo_id = str(pr.get("promotion_id") or pid).strip()
+        title = str(pr.get("title") or "").strip()
+        if not pid or not title:
+            continue
+
+        price = _parse_fen_to_yuan(pr.get("min_price") if pr.get("min_price") not in (None, -1) else pr.get("price"))
+        reg_price = _parse_fen_to_yuan(pr.get("regular_price") or pr.get("market_price"))
+        if price <= 0 or reg_price <= 0:
+            pm = price_map.get(promo_id) or price_map.get(pid) or (price_map.get("__first__") if len(promos) == 1 else None)
+            if pm:
+                if price <= 0 and pm[0] > 0:
+                    price = pm[0]
+                if reg_price <= 0 and pm[1] > 0:
+                    reg_price = pm[1]
+
+        hot_atm = pr.get("hot_atmosphere") if isinstance(pr.get("hot_atmosphere"), dict) else {}
+        hot_sale = _parse_int_num(hot_atm.get("sale_num") or hot_atm.get("num"))
+        sales_tot = max(hot_sale, _parse_int_num(pr.get("sales") or pr.get("sales_number")))
+
+        raw_detail = str(pr.get("detail_url") or "").strip()
+        if raw_detail.startswith("http"):
+            detail_url = raw_detail
+        else:
+            detail_url = f"https://ecom.douyin.com/ecommerce/trade/detail/index.html?id={promo_id or pid}"
+
+        cover = _extract_cover_url(pr.get("cover") or pr.get("small_cover"))
+        raw_cat = str(pr.get("first_cid_name") or pr.get("category_name") or "").strip()
+        cat_key = classify_product_category(title, raw_cat)
+        out.append({
+            "product_id": pid,
+            "promotion_id": promo_id,
+            "title": title,
+            "cover": cover,
+            "price": round(price, 2),
+            "regular_price": round(reg_price, 2),
+            "price_header": str(pr.get("price_header") or "").strip()[:32],
+            "sales_live": hot_sale,
+            "sales_total": sales_tot,
+            "category": cat_key,
+            "raw_category": raw_cat,
+            "benefit_tags": _extract_promo_tags(pr),
+            "detail_url": detail_url,
+            "anchor_name": str(room.get("anchor_name") or "").strip(),
+            "anchor_id": aid,
+            "anchor_rank": int(room.get("rank") or 0),
+            "anchor_score_str": str(room.get("score_str") or "").strip(),
+            "room_id": rid,
+            "web_rid": str(room.get("web_rid") or "").strip(),
+            "anchors": [str(room.get("anchor_name") or "").strip()] if room.get("anchor_name") else [],
+            "room_ids": [rid],
+            "is_explaining": True,
+            "updated_at": now_str,
+        })
+    return out, False
+
+
+def refresh_site_wide_product_boards(
+    db: Any,
+    cookie: str,
+    max_rooms: int = 100,
+    force: bool = False,
+    min_interval_sec: float = 540.0,
+) -> dict[str, Any]:
+    """
+    Scan Douyin's official site-wide 带货总榜 TOP 100 rooms concurrently and upsert
+    captured live explaining products into SQLite `site_ecom_products`.
+    Single-flight coalesced via `_SITE_SCAN_LOCK` to prevent duplicate bursts.
+    """
+    if not _has_login_cookie(cookie):
+        return {
+            "ok": False,
+            "skipped": True,
+            "need_login": True,
+            "scanned_rooms": 0,
+            "hit_rooms": 0,
+            "saved": 0,
+        }
+
+    with _SITE_SCAN_LOCK:
+        now = time.time()
+        meta = db.get_site_ecom_meta() if (db is not None and hasattr(db, "get_site_ecom_meta")) else {}
+        last_ts = max(float(_LAST_SCAN_META.get("ts") or 0.0), float(meta.get("last_scan_ts") or 0.0))
+        if not force and meta.get("count_24h", 0) > 0 and (now - last_ts) < float(min_interval_sec):
+            return {
+                "ok": True,
+                "skipped": True,
+                "need_login": False,
+                "scanned_rooms": int(_LAST_SCAN_META.get("scanned_rooms") or 0),
+                "hit_rooms": int(_LAST_SCAN_META.get("hit_rooms") or 0),
+                "saved": int(_LAST_SCAN_META.get("saved") or 0),
+            }
+
+        rooms = _fetch_official_ecom_ranklist(cookie=cookie, force_refresh=force)
+        targets = [rm for rm in rooms[: max(1, min(100, int(max_rooms or 100)))] if rm.get("room_id") and rm.get("anchor_id")]
+        if not targets:
+            return {
+                "ok": False,
+                "skipped": False,
+                "need_login": False,
+                "scanned_rooms": 0,
+                "hit_rooms": 0,
+                "saved": 0,
+            }
+
+        login_failed = threading.Event()
+        scanned = 0
+        hit_rooms = 0
+        dedup: dict[str, dict[str, Any]] = {}
+
+        def _worker(rm: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+            if login_failed.is_set():
+                return [], False
+            prods, req_login = _scan_room_promotions(rm, cookie)
+            if req_login:
+                login_failed.set()
+            return prods, req_login
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            futs = [pool.submit(_worker, rm) for rm in targets]
+            for fut in as_completed(futs):
+                try:
+                    prods, req_login = fut.result()
+                except Exception:
+                    continue
+                if req_login:
+                    continue
+                scanned += 1
+                if prods:
+                    hit_rooms += 1
+                for p in prods:
+                    pid = p["product_id"]
+                    prev = dedup.get(pid)
+                    if prev is None:
+                        dedup[pid] = p
                     else:
-                        title = str(pr.get("title") or "").strip()
-                        cov = pr.get("cover") or ""
-                        if isinstance(cov, dict):
-                            cov = (cov.get("url_list") or [""])[0]
-                        products[pid] = {
-                            "product_id": pid,
-                            "promotion_id": str(pr.get("promotion_id") or pid),
-                            "title": title,
-                            "cover": str(cov or "").strip(),
-                            "price": round(price, 2),
-                            "regular_price": round(_parse_fen_to_yuan(pr.get("market_price") or 0), 2),
-                            "sales_total": hot_sale,
-                            "sales_24h": hot_sale,
-                            "buy_intention": 0,
-                            "explain_count": 1,
-                            "is_explaining": True,
-                            "benefit_tags": [],
-                            "category": classify_product_category(title),
-                            "raw_category": "",
-                            "detail_url": f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={pid}",
-                            "anchor_name": room["anchor_name"],
-                            "room_id": rid,
-                            "web_rid": room.get("web_rid") or "",
-                            "room_viewers": room["user_count"],
-                            "source": "live_scan",
-                            "updated_at": datetime.now(BJ_TZ).strftime("%H:%M:%S"),
-                        }
-    except Exception:
-        pass
+                        if p["price"] > 0 and prev["price"] <= 0:
+                            prev["price"] = p["price"]
+                        if p["regular_price"] > 0 and prev["regular_price"] <= 0:
+                            prev["regular_price"] = p["regular_price"]
+                        if not prev["cover"] and p["cover"]:
+                            prev["cover"] = p["cover"]
+                        prev["sales_live"] = max(prev["sales_live"], p["sales_live"])
+                        prev["sales_total"] = max(prev["sales_total"], p["sales_total"])
+                        for an in p.get("anchors") or []:
+                            if an and an not in prev["anchors"]:
+                                prev["anchors"].append(an)
+                        for rr in p.get("room_ids") or []:
+                            if rr and rr not in prev["room_ids"]:
+                                prev["room_ids"].append(rr)
+                        # Prefer the higher-ranked (smaller rank number) official room as primary display
+                        if 0 < p["anchor_rank"] < (prev["anchor_rank"] or 9999):
+                            prev["anchor_rank"] = p["anchor_rank"]
+                            prev["anchor_score_str"] = p["anchor_score_str"]
+                            prev["anchor_name"] = p["anchor_name"]
+                            prev["anchor_id"] = p["anchor_id"]
+                            prev["room_id"] = p["room_id"]
 
-    return list(products.values()), need_login
+        items = list(dedup.values())
+        need_login = login_failed.is_set() and not items
+        saved = 0
+        if db is not None and items and hasattr(db, "upsert_site_ecom_products"):
+            saved = db.upsert_site_ecom_products(items, scan_ts=time.time(), mark_others_not_explaining=True)
+            _cache_delete("live_ecom_rooms")
+
+        _LAST_SCAN_META.update({
+            "ts": time.time() if (items or not need_login) else float(_LAST_SCAN_META.get("ts") or 0.0),
+            "scanned_rooms": scanned,
+            "hit_rooms": hit_rooms,
+            "saved": saved,
+            "need_login": need_login,
+        })
+        if need_login:
+            logger.warning("全站商品榜单采集跳过：当前抖音 Cookie 登录态已失效")
+        else:
+            logger.info(
+                f"全站商品榜单采集完成: 扫描官方带货榜 {scanned}/{len(targets)} 间，"
+                f"命中在讲商品 {hit_rooms} 间，去重入库 {saved} 品"
+            )
+        return {
+            "ok": not need_login,
+            "skipped": False,
+            "need_login": need_login,
+            "scanned_rooms": scanned,
+            "hit_rooms": hit_rooms,
+            "saved": saved,
+            "items": items,
+        }
 
 
 def fetch_live_ecom_rooms_board(
     cookie: str = "",
     force_refresh: bool = False,
+    db: Any = None,
 ) -> dict[str, Any]:
-    """Fetch Real-Time Live E-Commerce Rooms Board (实时带货直播间热度榜)."""
-    has_login = any(k in (cookie or "") for k in ("sessionid=", "sessionid_ss=", "sid_tt="))
-    cache_key = f"live_ecom_rooms:{'auth' if has_login else 'guest'}"
-    cached = _cache_get(cache_key, force=force_refresh)
-    if cached is not None:
-        return cached
-
-    rooms = _discover_live_ecom_rooms(cookie=cookie, draws=8)
+    """Fetch official site-wide Real-Time Live E-Commerce Rooms Board (抖音官方带货总榜 TOP 100)."""
+    has_login = _has_login_cookie(cookie)
     need_login = not has_login
-    live_products: list[dict[str, Any]] = []
 
-    if has_login and rooms:
-        top_scan = rooms[:10]
+    if has_login and db is not None and hasattr(db, "get_site_ecom_meta"):
+        meta = db.get_site_ecom_meta()
+        stale = (meta.get("count_24h", 0) == 0) or ((time.time() - float(meta.get("last_scan_ts") or 0.0)) >= 600.0)
+        if force_refresh or stale:
+            scan_res = refresh_site_wide_product_boards(
+                db, cookie, max_rooms=100, force=force_refresh, min_interval_sec=30.0 if force_refresh else 600.0
+            )
+            if scan_res.get("need_login"):
+                need_login = True
+
+    rooms = _fetch_official_ecom_ranklist(cookie=cookie, force_refresh=force_refresh)
+    by_room: dict[str, dict[str, Any]] = {}
+    if db is not None and hasattr(db, "get_latest_site_ecom_by_room"):
+        try:
+            by_room = db.get_latest_site_ecom_by_room(hours=3.0)
+        except Exception as exc:
+            logger.debug(f"get_latest_site_ecom_by_room err: {exc}")
+    elif has_login and rooms:
+        # Fallback enrichment when invoked without DB
         with ThreadPoolExecutor(max_workers=6) as pool:
-            fmap = {pool.submit(_scan_room_promotions, rm, cookie): rm for rm in top_scan}
+            fmap = {pool.submit(_scan_room_promotions, rm, cookie): rm for rm in rooms[:15]}
             for fut in as_completed(fmap):
                 rm = fmap[fut]
                 try:
                     prods, req_login = fut.result()
                     if req_login:
                         need_login = True
-                    rm["cart_count"] = len(prods)
-                    exp = next((p for p in prods if p.get("is_explaining")), prods[0] if prods else None)
-                    if exp:
-                        rm["top_product_title"] = exp["title"]
-                        rm["top_product_price"] = exp["price"]
-                        rm["top_product_sales"] = exp["sales_total"]
-                    live_products.extend(prods)
+                    if prods:
+                        by_room[rm["room_id"]] = prods[0]
                 except Exception:
                     pass
 
-    for idx, rm in enumerate(rooms, 1):
-        rm["rank"] = idx
-        rm.setdefault("cart_count", 0)
-        rm.setdefault("top_product_title", "")
-        rm.setdefault("top_product_price", 0.0)
-        rm.setdefault("top_product_sales", 0)
+    with_prod = 0
+    million_plus = 0
+    for rm in rooms:
+        if rm.get("score_num", 0) >= 1_000_000 or "100万+" in (rm.get("score_str") or ""):
+            million_plus += 1
+        prod = by_room.get(rm.get("room_id") or "") or by_room.get(f"aid:{rm.get('anchor_id') or ''}")
+        if prod:
+            with_prod += 1
+            rm["top_product_id"] = str(prod.get("product_id") or "")
+            rm["top_product_title"] = str(prod.get("title") or "")
+            rm["top_product_cover"] = str(prod.get("cover") or "")
+            rm["top_product_price"] = round(float(prod.get("price") or 0.0), 2)
+            rm["top_product_sales"] = int(prod.get("sales_live") or prod.get("sales_total") or 0)
+            rm["top_product_explaining"] = bool(prod.get("is_explaining", False))
+            if rm["category"] == "other" and rm["top_product_title"]:
+                rm["category"] = classify_product_category(rm["top_product_title"])
+                rm["category_label"] = _CAT_LABEL_MAP.get(rm["category"], "综合好物")
 
-    res = {
+    # If DB already has fresh explaining product data (e.g. from admin background scan), don't alarm non-admin viewers
+    if not has_login and with_prod > 0:
+        need_login = False
+
+    return {
         "board": "live_ecom",
         "updated_at": datetime.now(BJ_TZ).strftime("%H:%M:%S"),
         "need_login": need_login,
         "total": len(rooms),
-        "items": rooms[:50],
-        "live_products": live_products,
-        "source_note": "实时采自抖音直播大盘（筛选已挂小黄车的在播带货直播间），按实时在线人数排序；支持一键加入实时监控。",
+        "million_plus_count": million_plus,
+        "with_product_count": with_prod,
+        "items": rooms[:100],
+        "source_note": "同步自抖音官方「带货总榜 TOP 100」（全站实时排名与带货热度，无需登录即可查看）；配置有效抖音登录态 Cookie 后同步显示各榜上直播间当前在讲主推商品。",
     }
-    if rooms:
-        _cache_set(cache_key, res)
-    return res
 
 
-# ---------- 3. 商品 24 小时热卖榜 (hot_24h) & 商品销量榜 (sales) ----------
+# ---------- 3. 全站 24 小时热卖榜 (hot_24h) & 全站商品销量榜 (sales) ----------
 
 
 def fetch_product_hot_and_sales_board(
     db: Any,
-    user_id: int,
     cookie: str = "",
     board_mode: str = "hot_24h",  # "hot_24h" | "sales"
     sort_by: str = "hot",         # "hot" | "sales" | "gmv" | "high_price" | "explain"
     category: str = "all",
     price_band: str = "all",
-    active_products: list[dict[str, Any]] | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """
-    Build unified real-data 24h Hot-Selling Product Board & Product Sales Board.
-    Fuses:
-      1) Live active Douyin e-commerce rooms' shopping carts (when Douyin login Cookie is valid)
-      2) Currently running rooms in user's MultiRoomManager
-      3) User's SQLite ecom_products records (last 24h + all monitored rooms)
+    Build strictly Douyin SITE-WIDE 24h Hot-Selling Product Board & Product Sales Board.
+    Queries ONLY `site_ecom_products` (rolling captures from Douyin's official 带货总榜 TOP 100)
+    — NEVER mixes in any user's personal monitored rooms or `ecom_products` table!
     """
-    has_login = any(k in (cookie or "") for k in ("sessionid=", "sessionid_ss=", "sid_tt="))
-    need_login = not has_login
+    mode = "sales" if board_mode == "sales" else "hot_24h"
+    has_login = _has_login_cookie(cookie)
+    now = time.time()
+    meta = db.get_site_ecom_meta() if (db is not None and hasattr(db, "get_site_ecom_meta")) else {
+        "count_24h": 0, "count_all": 0, "last_scan_ts": 0.0
+    }
 
-    # 1. Pull live e-commerce rooms' products (cached for 75s unless force_refresh)
-    live_products: list[dict[str, Any]] = []
-    if has_login:
-        live_res = fetch_live_ecom_rooms_board(cookie=cookie, force_refresh=force_refresh)
-        need_login = bool(live_res.get("need_login", False))
-        live_products = list(live_res.get("live_products") or [])
+    scan_need_login = False
+    last_scan_ts = float(meta.get("last_scan_ts") or 0.0)
+    is_stale = (meta.get("count_24h", 0) == 0) or ((now - last_scan_ts) >= 600.0)
+    if has_login and (force_refresh or is_stale):
+        scan_res = refresh_site_wide_product_boards(
+            db,
+            cookie,
+            max_rooms=100,
+            force=force_refresh,
+            min_interval_sec=30.0 if force_refresh else 600.0,
+        )
+        scan_need_login = bool(scan_res.get("need_login", False))
+        if db is not None and hasattr(db, "get_site_ecom_meta"):
+            meta = db.get_site_ecom_meta()
+            last_scan_ts = float(meta.get("last_scan_ts") or 0.0)
 
-    # 2. Pull user's monitored SQLite products (all + mark 24h)
-    db_rows: list[dict[str, Any]] = []
-    if db is not None and hasattr(db, "get_all_user_ecom_products"):
+    # Show login banner if caller's cookie was rejected, OR if no login cookie and shared catalog is empty/stale > 1h
+    need_login = bool(
+        scan_need_login
+        or (not has_login and (meta.get("count_24h", 0) == 0 or (now - last_scan_ts) > 3600.0))
+    )
+
+    window_hours = 24.0 if mode == "hot_24h" else 168.0
+    rows: list[dict[str, Any]] = []
+    if db is not None and hasattr(db, "query_site_ecom_products"):
         try:
-            db_rows = db.get_all_user_ecom_products(user_id, hours=None, limit=400)
+            rows = db.query_site_ecom_products(hours=window_hours, limit=800)
         except Exception as exc:
-            logger.debug(f"get_all_user_ecom_products err: {exc}")
+            logger.debug(f"query_site_ecom_products err: {exc}")
 
-    # 3. Merge & deduplicate strictly by product_id / promotion_id (or normalized title)
-    merged: dict[str, dict[str, Any]] = {}
-
-    def _merge_one(item: dict[str, Any], src_tag: str) -> None:
-        pid = str(item.get("product_id") or item.get("promotion_id") or "").strip()
-        title = str(item.get("title") or "").strip()
-        if not pid and not title:
-            return
-        key = pid or title[:40]
-        price = round(float(item.get("price") or 0.0), 2)
-        reg_price = round(float(item.get("regular_price") or 0.0), 2)
-        sales_tot = int(item.get("sales_total") or 0)
-        sales_24 = int(item.get("sales_24h") or item.get("session_sales") or item.get("session_sales_delta") or 0)
-        buy_int = int(item.get("buy_intention") or 0)
-        exp_cnt = int(item.get("explain_count") or 0)
-        is_exp = bool(item.get("is_explaining", False))
-        viewers = int(item.get("room_viewers") or 0)
-        anchor = str(item.get("anchor_name") or "").strip()
-        cat_key = item.get("category") or classify_product_category(title, str(item.get("raw_category") or ""))
-        tags = list(item.get("benefit_tags") or [])
-        if item.get("elastic_title") and str(item["elastic_title"]).strip() not in tags:
-            tags.append(str(item["elastic_title"]).strip())
-
-        prev = merged.get(key)
-        if prev is None:
-            merged[key] = {
-                "product_id": pid,
-                "promotion_id": str(item.get("promotion_id") or pid),
-                "title": title,
-                "cover": str(item.get("cover") or "").strip(),
-                "price": price,
-                "regular_price": reg_price,
-                "sales_total": sales_tot,
-                "sales_24h": sales_24,
-                "buy_intention": buy_int,
-                "explain_count": exp_cnt,
-                "is_explaining": is_exp,
-                "room_viewers": viewers,
-                "anchors": [anchor] if anchor else [],
-                "live_ids": [str(item.get("live_id") or item.get("web_rid") or item.get("room_id") or "")],
-                "category": cat_key,
-                "category_label": _CAT_LABEL_MAP.get(cat_key, "综合好物"),
-                "benefit_tags": tags[:3],
-                "detail_url": str(item.get("detail_url") or (f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={pid}" if pid else "")),
-                "sources": {src_tag},
-                "is_within_24h": bool(item.get("is_within_24h", src_tag in ("live_scan", "active_room"))),
-                "updated_at": str(item.get("updated_at") or ""),
-            }
-        else:
-            if not prev["cover"] and item.get("cover"):
-                prev["cover"] = str(item["cover"]).strip()
-            if price > 0 and (prev["price"] <= 0 or src_tag == "live_scan"):
-                prev["price"] = price
-            if reg_price > prev["regular_price"]:
-                prev["regular_price"] = reg_price
-            prev["sales_total"] = max(prev["sales_total"], sales_tot)
-            prev["sales_24h"] = max(prev["sales_24h"], sales_24) if src_tag == "db" else (prev["sales_24h"] + sales_24)
-            prev["buy_intention"] += buy_int
-            prev["explain_count"] += exp_cnt
-            prev["is_explaining"] = prev["is_explaining"] or is_exp
-            prev["room_viewers"] = max(prev["room_viewers"], viewers)
-            if anchor and anchor not in prev["anchors"]:
-                prev["anchors"].append(anchor)
-            lid_val = str(item.get("live_id") or item.get("web_rid") or item.get("room_id") or "")
-            if lid_val and lid_val not in prev["live_ids"]:
-                prev["live_ids"].append(lid_val)
-            prev["sources"].add(src_tag)
-            if item.get("is_within_24h") or src_tag in ("live_scan", "active_room"):
-                prev["is_within_24h"] = True
-            for tg in tags:
-                if tg and tg not in prev["benefit_tags"] and len(prev["benefit_tags"]) < 3:
-                    prev["benefit_tags"].append(tg)
-
-    for lp in live_products:
-        _merge_one(lp, "live_scan")
-    for ap in (active_products or []):
-        _merge_one(ap, "active_room")
-    for dr in db_rows:
-        _merge_one(dr, "db")
-
-    # Compute derived real metrics (discount, GMV, 24h heat index)
     all_items: list[dict[str, Any]] = []
     cat_counts: dict[str, int] = {}
-    for p in merged.values():
-        pr = p["price"]
-        rp = p["regular_price"]
+    for r in rows:
+        pid = str(r.get("product_id") or "").strip()
+        promo_id = str(r.get("promotion_id") or pid).strip()
+        title = str(r.get("title") or "").strip()
+        if not pid or not title:
+            continue
+        pr = max(0.0, round(float(r.get("price") or 0.0), 2))
+        rp = max(0.0, round(float(r.get("regular_price") or 0.0), 2))
+        sales_live = max(0, int(r.get("sales_live") or 0))
+        sales_tot = max(sales_live, int(r.get("sales_total") or 0))
+        anchor_rank = max(0, int(r.get("anchor_rank") or 0))
+        anchor_score_str = str(r.get("anchor_score_str") or "").strip()
+        seen_count = max(1, int(r.get("seen_count") or 1))
+        is_exp = bool(r.get("is_explaining", False))
+        anchors = list(r.get("anchors") or [])
+        if not anchors and r.get("anchor_name"):
+            anchors = [str(r["anchor_name"]).strip()]
+        room_ids = list(r.get("room_ids") or [])
+        room_cnt = max(1, len([x for x in room_ids if x]))
+        cat_key = str(r.get("category") or "other")
+        if cat_key not in _CAT_LABEL_MAP:
+            cat_key = classify_product_category(title, str(r.get("raw_category") or ""))
+
         discount_label = ""
         if rp > pr > 0 and (pr / rp) <= 0.96:
             discount_label = f"{(pr / rp) * 10:.1f}折"
 
-        gmv_24h = round(p["sales_24h"] * pr, 2) if (p["sales_24h"] > 0 and pr > 0) else 0.0
-        total_est_gmv = round(max(p["sales_total"], p["sales_24h"]) * pr, 2) if (max(p["sales_total"], p["sales_24h"]) > 0 and pr > 0) else 0.0
-        room_cnt = max(1, len([x for x in p["live_ids"] if x]))
+        gmv_24h = round(sales_live * pr, 2) if (sales_live > 0 and pr > 0) else 0.0
+        total_est_gmv = round(sales_tot * pr, 2) if (sales_tot > 0 and pr > 0) else 0.0
 
-        # Transparent 24h hot-selling heat score (only from real signals)
+        # Transparent site-wide heat score strictly derived from official signals
+        rank_bonus = (101 - anchor_rank) * 5.0 if 1 <= anchor_rank <= 100 else 0.0
         hot_score = (
-            p["sales_24h"] * 8.0
-            + p["sales_total"] * 0.15
-            + p["buy_intention"] * 3.0
-            + p["explain_count"] * 12.0
-            + (60.0 if p["is_explaining"] else 0.0)
-            + min(p["room_viewers"], 50000) * 0.01
-            + (room_cnt - 1) * 40.0
-            + (25.0 if p["is_within_24h"] else 0.0)
-            + (pr * 0.02 if pr > 0 else 0.0)
+            sales_live * 10.0
+            + rank_bonus
+            + (300.0 if is_exp else 0.0)
+            + min(seen_count, 60) * 40.0
+            + max(0, room_cnt - 1) * 500.0
         )
 
-        srcs = p["sources"]
-        if "live_scan" in srcs:
-            src_label = "全站直播实采"
-        elif "active_room" in srcs:
-            src_label = "正在监控实采"
-        elif p["is_within_24h"]:
-            src_label = "近24h监控实采"
-        else:
-            src_label = "历史监控实采"
+        detail_url = str(r.get("detail_url") or "").strip()
+        if not detail_url.startswith("http"):
+            detail_url = f"https://ecom.douyin.com/ecommerce/trade/detail/index.html?id={promo_id or pid}"
 
-        cat_counts[p["category"]] = cat_counts.get(p["category"], 0) + 1
+        cat_counts[cat_key] = cat_counts.get(cat_key, 0) + 1
         all_items.append({
-            "product_id": p["product_id"],
-            "promotion_id": p["promotion_id"],
-            "title": p["title"],
-            "cover": p["cover"],
+            "product_id": pid,
+            "promotion_id": promo_id,
+            "title": title,
+            "cover": str(r.get("cover") or "").strip(),
             "price": pr,
             "regular_price": rp,
             "discount_label": discount_label,
-            "sales_total": p["sales_total"],
-            "sales_24h": p["sales_24h"],
+            "sales_total": sales_tot,
+            "sales_24h": sales_live,
             "gmv_24h": gmv_24h,
             "total_est_gmv": total_est_gmv,
-            "buy_intention": p["buy_intention"],
-            "explain_count": p["explain_count"],
-            "is_explaining": p["is_explaining"],
-            "room_viewers": p["room_viewers"],
+            "explain_count": seen_count,
+            "is_explaining": is_exp,
             "room_count": room_cnt,
-            "anchor_name": " / ".join(p["anchors"][:2]) if p["anchors"] else "-",
-            "category": p["category"],
-            "category_label": p["category_label"],
-            "benefit_tags": p["benefit_tags"],
-            "detail_url": p["detail_url"],
-            "source_label": src_label,
-            "is_within_24h": p["is_within_24h"],
+            "anchor_name": " / ".join(anchors[:2]) if anchors else "-",
+            "anchor_rank": anchor_rank,
+            "anchor_score_str": anchor_score_str,
+            "category": cat_key,
+            "category_label": _CAT_LABEL_MAP.get(cat_key, "综合好物"),
+            "benefit_tags": list(r.get("benefit_tags") or [])[:3],
+            "detail_url": detail_url,
+            "source_label": f"带货榜 #{anchor_rank}" if 1 <= anchor_rank <= 100 else "全站带货榜",
+            "is_within_24h": bool(r.get("is_within_24h", True)),
             "hot_score": round(hot_score, 1),
-            "updated_at": p["updated_at"],
+            "updated_at": str(r.get("updated_at") or ""),
         })
 
-    # For hot_24h, prefer items within 24h if we have >= 5 of them; otherwise include monitored history transparently
-    only_24h = [x for x in all_items if x["is_within_24h"]]
-    working = only_24h if (board_mode == "hot_24h" and len(only_24h) >= 5) else all_items
-
-    # Apply category & price band filters
+    working = list(all_items)
     if category and category != "all":
         working = [x for x in working if x["category"] == category]
     if price_band and price_band != "all":
         working = [x for x in working if _price_matches_band(x["price"], price_band)]
 
-    # Apply sort mode
-    if sort_by == "sales" or (board_mode == "sales" and sort_by == "hot"):
+    if sort_by == "sales" or (mode == "sales" and sort_by == "hot"):
         working.sort(key=lambda x: (x["sales_total"], x["sales_24h"], x["total_est_gmv"], x["price"]), reverse=True)
     elif sort_by == "gmv":
         working.sort(key=lambda x: (x["total_est_gmv"], x["gmv_24h"], x["sales_total"], x["price"]), reverse=True)
     elif sort_by == "high_price":
-        working = [x for x in working if x["price"] >= 199] or working
+        working = [x for x in working if x["price"] >= 199]
         working.sort(key=lambda x: (x["price"], x["sales_total"], x["hot_score"]), reverse=True)
     elif sort_by == "explain":
-        working.sort(key=lambda x: (1 if x["is_explaining"] else 0, x["explain_count"], x["buy_intention"], x["hot_score"]), reverse=True)
+        working.sort(key=lambda x: (1 if x["is_explaining"] else 0, x["explain_count"], x["sales_24h"], x["hot_score"]), reverse=True)
     else:
-        working.sort(key=lambda x: (x["hot_score"], x["sales_24h"], x["sales_total"], x["price"]), reverse=True)
+        working.sort(key=lambda x: (x["hot_score"], x["sales_24h"], x["total_est_gmv"], x["price"]), reverse=True)
 
-    working = working[:120]
+    working = working[:200]
     for idx, it in enumerate(working, 1):
         it["rank"] = idx
 
     prices_pos = [x["price"] for x in working if x["price"] > 0]
+    last_scan_str = datetime.fromtimestamp(last_scan_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if last_scan_ts > 0 else ""
     summary = {
         "total_products": len(working),
-        "live_scanned_count": len(live_products),
-        "monitored_db_count": len(db_rows),
+        "catalog_24h_count": int(meta.get("count_24h") or 0),
+        "catalog_7d_count": int(meta.get("count_all") or 0),
+        "scanned_rooms": int(_LAST_SCAN_META.get("scanned_rooms") or 0),
+        "hit_rooms": int(_LAST_SCAN_META.get("hit_rooms") or 0),
         "avg_price": round(sum(prices_pos) / len(prices_pos), 1) if prices_pos else 0.0,
         "sum_sales_24h": sum(x["sales_24h"] for x in working),
         "sum_sales_total": sum(x["sales_total"] for x in working),
         "sum_est_gmv": round(sum(x["total_est_gmv"] for x in working), 2),
         "category_counts": cat_counts,
+        "last_scan_at": last_scan_str,
+        "window_label": "近 24 小时滚动" if mode == "hot_24h" else "近 7 天滚动",
     }
 
     return {
-        "board": board_mode,
+        "board": mode,
+        "scope": "site_wide",
         "sort_by": sort_by,
         "category": category,
         "price_band": price_band,

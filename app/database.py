@@ -341,6 +341,37 @@ class Database:
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_sv_user_time ON short_video_reports(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS site_ecom_products (
+                    product_id TEXT PRIMARY KEY,
+                    promotion_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    cover TEXT NOT NULL DEFAULT '',
+                    price REAL NOT NULL DEFAULT 0,
+                    regular_price REAL NOT NULL DEFAULT 0,
+                    price_header TEXT NOT NULL DEFAULT '',
+                    sales_live INTEGER NOT NULL DEFAULT 0,
+                    sales_total INTEGER NOT NULL DEFAULT 0,
+                    category TEXT NOT NULL DEFAULT 'other',
+                    raw_category TEXT NOT NULL DEFAULT '',
+                    benefit_tags_json TEXT NOT NULL DEFAULT '[]',
+                    detail_url TEXT NOT NULL DEFAULT '',
+                    anchor_name TEXT NOT NULL DEFAULT '',
+                    anchor_id TEXT NOT NULL DEFAULT '',
+                    anchor_rank INTEGER NOT NULL DEFAULT 0,
+                    anchor_score_str TEXT NOT NULL DEFAULT '',
+                    room_id TEXT NOT NULL DEFAULT '',
+                    web_rid TEXT NOT NULL DEFAULT '',
+                    anchors_json TEXT NOT NULL DEFAULT '[]',
+                    room_ids_json TEXT NOT NULL DEFAULT '[]',
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    is_explaining INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_ecom_last_seen ON site_ecom_products(last_seen_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_site_ecom_sales ON site_ecom_products(sales_live DESC, sales_total DESC);
+                CREATE INDEX IF NOT EXISTS idx_site_ecom_room ON site_ecom_products(room_id, last_seen_at DESC);
                 """
             )
             # Mark any leftover 'recording' rows from an unclean previous crash as completed/failed cleanly
@@ -579,6 +610,22 @@ class Database:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT id FROM users WHERE is_active=1 ORDER BY id ASC").fetchall()
             return [int(r["id"]) for r in rows]
+
+    def get_admin_douyin_cookie(self) -> str:
+        """Return the first active admin account's logged-in Douyin cookie (for shared public site-wide board scans)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT config_json FROM users WHERE is_active=1 AND role='admin' ORDER BY id ASC"
+            ).fetchall()
+        for r in rows:
+            try:
+                cfg = json.loads(r["config_json"] or "{}")
+            except Exception:
+                continue
+            ck = str(cfg.get("cookie") or "").strip()
+            if ck and any(tok in ck for tok in ("sessionid=", "sessionid_ss=", "sid_tt=")):
+                return ck
+        return ""
 
     # ---------- Recording Quota & Management ----------
 
@@ -881,6 +928,7 @@ class Database:
 
     def cleanup_old_history(self, keep_days: int = 30) -> None:
         cutoff = time.time() - keep_days * 86400
+        site_ecom_cutoff = time.time() - 7 * 86400
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM monitor_snapshots WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM monitor_sessions WHERE started_at < ?", (cutoff,))
@@ -888,7 +936,295 @@ class Database:
             conn.execute("DELETE FROM ecom_products WHERE updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM room_lotteries WHERE updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM room_timeline_events WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM site_ecom_products WHERE last_seen_at < ?", (site_ecom_cutoff,))
             conn.commit()
+
+    # ---------- Shared Site-Wide Douyin E-Commerce Product Catalog (Public, Non-Personal) ----------
+
+    @staticmethod
+    def _parse_json_str_list(raw: Any) -> list[str]:
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        if not raw:
+            return []
+        try:
+            val = json.loads(str(raw))
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()]
+        except Exception:
+            pass
+        return []
+
+    def upsert_site_ecom_products(
+        self,
+        items: list[dict[str, Any]],
+        scan_ts: float | None = None,
+        mark_others_not_explaining: bool = False,
+    ) -> int:
+        """Upsert public site-wide products captured from Douyin's official TOP 100 带货总榜."""
+        if not items:
+            return 0
+        now = float(scan_ts or time.time())
+        pids = [str(it.get("product_id") or "").strip() for it in items]
+        pids = [p for p in pids if p]
+        if not pids:
+            return 0
+
+        saved = 0
+        with self._lock, self._connect() as conn:
+            if mark_others_not_explaining:
+                conn.execute("UPDATE site_ecom_products SET is_explaining=0 WHERE is_explaining=1")
+
+            existing_map: dict[str, sqlite3.Row] = {}
+            chunk_size = 200
+            for i in range(0, len(pids), chunk_size):
+                chunk = pids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT * FROM site_ecom_products WHERE product_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    existing_map[str(row["product_id"])] = row
+
+            for it in items:
+                pid = str(it.get("product_id") or "").strip()
+                title = str(it.get("title") or "").strip()
+                if not pid or not title:
+                    continue
+                prev = existing_map.get(pid)
+                promo_id = str(it.get("promotion_id") or pid).strip()
+                cover = str(it.get("cover") or "").strip()
+                price = max(0.0, round(float(it.get("price") or 0.0), 2))
+                reg_price = max(0.0, round(float(it.get("regular_price") or 0.0), 2))
+                price_header = str(it.get("price_header") or "").strip()[:32]
+                sales_live = max(0, int(it.get("sales_live") or it.get("sales_24h") or 0))
+                sales_total = max(sales_live, int(it.get("sales_total") or 0))
+                category = str(it.get("category") or "other").strip() or "other"
+                raw_category = str(it.get("raw_category") or "").strip()[:60]
+                detail_url = str(it.get("detail_url") or "").strip()
+                if not detail_url.startswith("http"):
+                    detail_url = f"https://ecom.douyin.com/ecommerce/trade/detail/index.html?id={promo_id or pid}"
+                anchor_name = str(it.get("anchor_name") or "").strip()[:80]
+                anchor_id = str(it.get("anchor_id") or "").strip()[:40]
+                anchor_rank = max(0, int(it.get("anchor_rank") or 0))
+                anchor_score_str = str(it.get("anchor_score_str") or "").strip()[:32]
+                room_id = str(it.get("room_id") or "").strip()[:40]
+                web_rid = str(it.get("web_rid") or "").strip()[:40]
+                is_explaining = 1 if it.get("is_explaining", True) else 0
+                new_tags = self._parse_json_str_list(it.get("benefit_tags"))
+                new_anchors = self._parse_json_str_list(it.get("anchors"))
+                if anchor_name and anchor_name not in new_anchors:
+                    new_anchors.insert(0, anchor_name)
+                new_rids = self._parse_json_str_list(it.get("room_ids"))
+                if room_id and room_id not in new_rids:
+                    new_rids.insert(0, room_id)
+
+                if prev is not None:
+                    prev_last = float(prev["last_seen_at"] or 0.0)
+                    within_24h = (now - prev_last) < 86400.0
+                    prev_tags = self._parse_json_str_list(prev["benefit_tags_json"])
+                    for tg in prev_tags:
+                        if tg not in new_tags and len(new_tags) < 4:
+                            new_tags.append(tg)
+                    prev_anchors = self._parse_json_str_list(prev["anchors_json"])
+                    if within_24h:
+                        for an in prev_anchors:
+                            if an not in new_anchors and len(new_anchors) < 10:
+                                new_anchors.append(an)
+                    prev_rids = self._parse_json_str_list(prev["room_ids_json"])
+                    if within_24h:
+                        for rr in prev_rids:
+                            if rr not in new_rids and len(new_rids) < 20:
+                                new_rids.append(rr)
+                    if not cover:
+                        cover = str(prev["cover"] or "")
+                    if price <= 0:
+                        price = float(prev["price"] or 0.0)
+                    if reg_price <= 0:
+                        reg_price = float(prev["regular_price"] or 0.0)
+                    if not price_header:
+                        price_header = str(prev["price_header"] or "")
+                    if category == "other" and str(prev["category"] or "other") != "other":
+                        category = str(prev["category"])
+                    if not raw_category:
+                        raw_category = str(prev["raw_category"] or "")
+                    if not web_rid:
+                        web_rid = str(prev["web_rid"] or "")
+                    if anchor_rank <= 0 and within_24h:
+                        anchor_rank = int(prev["anchor_rank"] or 0)
+                        anchor_score_str = anchor_score_str or str(prev["anchor_score_str"] or "")
+                    if within_24h:
+                        sales_live = max(sales_live, int(prev["sales_live"] or 0))
+                    sales_total = max(sales_total, sales_live, int(prev["sales_total"] or 0))
+                    seen_count = (int(prev["seen_count"] or 0) + 1) if (now - prev_last) >= 60.0 else max(1, int(prev["seen_count"] or 1))
+                    first_seen_at = float(prev["first_seen_at"] or now) if (now - float(prev["first_seen_at"] or now)) < 7 * 86400 else now
+                else:
+                    seen_count = 1
+                    first_seen_at = now
+
+                conn.execute(
+                    """
+                    INSERT INTO site_ecom_products (
+                        product_id, promotion_id, title, cover, price, regular_price, price_header,
+                        sales_live, sales_total, category, raw_category, benefit_tags_json,
+                        detail_url, anchor_name, anchor_id, anchor_rank, anchor_score_str,
+                        room_id, web_rid, anchors_json, room_ids_json,
+                        seen_count, is_explaining, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(product_id) DO UPDATE SET
+                        promotion_id = excluded.promotion_id,
+                        title = excluded.title,
+                        cover = excluded.cover,
+                        price = excluded.price,
+                        regular_price = excluded.regular_price,
+                        price_header = excluded.price_header,
+                        sales_live = excluded.sales_live,
+                        sales_total = excluded.sales_total,
+                        category = excluded.category,
+                        raw_category = excluded.raw_category,
+                        benefit_tags_json = excluded.benefit_tags_json,
+                        detail_url = excluded.detail_url,
+                        anchor_name = excluded.anchor_name,
+                        anchor_id = excluded.anchor_id,
+                        anchor_rank = excluded.anchor_rank,
+                        anchor_score_str = excluded.anchor_score_str,
+                        room_id = excluded.room_id,
+                        web_rid = excluded.web_rid,
+                        anchors_json = excluded.anchors_json,
+                        room_ids_json = excluded.room_ids_json,
+                        seen_count = excluded.seen_count,
+                        is_explaining = excluded.is_explaining,
+                        first_seen_at = excluded.first_seen_at,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        pid, promo_id, title[:220], cover, price, reg_price, price_header,
+                        sales_live, sales_total, category, raw_category,
+                        json.dumps(new_tags[:4], ensure_ascii=False),
+                        detail_url, anchor_name, anchor_id, anchor_rank, anchor_score_str,
+                        room_id, web_rid,
+                        json.dumps(new_anchors[:10], ensure_ascii=False),
+                        json.dumps(new_rids[:20], ensure_ascii=False),
+                        seen_count, is_explaining, first_seen_at, now,
+                    ),
+                )
+                saved += 1
+            conn.commit()
+        return saved
+
+    def get_site_ecom_meta(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS count_all,
+                    SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS count_24h,
+                    MAX(last_seen_at) AS last_scan_ts
+                FROM site_ecom_products
+                """,
+                (now - 86400.0,),
+            ).fetchone()
+        return {
+            "count_all": int((row["count_all"] if row else 0) or 0),
+            "count_24h": int((row["count_24h"] if row else 0) or 0),
+            "last_scan_ts": float((row["last_scan_ts"] if row else 0.0) or 0.0),
+        }
+
+    def query_site_ecom_products(self, hours: float | None = 24.0, limit: int = 800) -> list[dict[str, Any]]:
+        lim = max(1, min(2000, int(limit or 800)))
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if hours is not None and hours > 0:
+                since = now - float(hours) * 3600.0
+                rows = conn.execute(
+                    """
+                    SELECT * FROM site_ecom_products
+                    WHERE last_seen_at >= ?
+                    ORDER BY sales_live DESC, sales_total DESC, last_seen_at DESC
+                    LIMIT ?
+                    """,
+                    (since, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM site_ecom_products
+                    ORDER BY sales_total DESC, sales_live DESC, last_seen_at DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            last_ts = float(r["last_seen_at"] or 0.0)
+            first_ts = float(r["first_seen_at"] or last_ts)
+            anchors = self._parse_json_str_list(r["anchors_json"])
+            room_ids = self._parse_json_str_list(r["room_ids_json"])
+            tags = self._parse_json_str_list(r["benefit_tags_json"])
+            out.append({
+                "product_id": str(r["product_id"] or ""),
+                "promotion_id": str(r["promotion_id"] or r["product_id"] or ""),
+                "title": str(r["title"] or ""),
+                "cover": str(r["cover"] or ""),
+                "price": round(float(r["price"] or 0.0), 2),
+                "regular_price": round(float(r["regular_price"] or 0.0), 2),
+                "price_header": str(r["price_header"] or ""),
+                "sales_live": int(r["sales_live"] or 0),
+                "sales_total": int(r["sales_total"] or 0),
+                "category": str(r["category"] or "other"),
+                "raw_category": str(r["raw_category"] or ""),
+                "benefit_tags": tags,
+                "detail_url": str(r["detail_url"] or ""),
+                "anchor_name": str(r["anchor_name"] or (anchors[0] if anchors else "")),
+                "anchor_id": str(r["anchor_id"] or ""),
+                "anchor_rank": int(r["anchor_rank"] or 0),
+                "anchor_score_str": str(r["anchor_score_str"] or ""),
+                "room_id": str(r["room_id"] or ""),
+                "web_rid": str(r["web_rid"] or ""),
+                "anchors": anchors,
+                "room_ids": room_ids,
+                "seen_count": int(r["seen_count"] or 1),
+                "is_explaining": bool(r["is_explaining"]),
+                "first_seen_at": first_ts,
+                "last_seen_at": last_ts,
+                "is_within_24h": (now - last_ts) < 86400.0,
+                "updated_at": datetime.fromtimestamp(last_ts, BJ_TZ).strftime("%m-%d %H:%M") if last_ts else "",
+            })
+        return out
+
+    def get_latest_site_ecom_by_room(self, hours: float = 2.0) -> dict[str, dict[str, Any]]:
+        """Map room_id -> most recently captured product (preferring currently explaining)."""
+        since = time.time() - max(0.25, float(hours or 2.0)) * 3600.0
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT room_id, anchor_id, product_id, title, cover, price, sales_live, sales_total, is_explaining, last_seen_at
+                FROM site_ecom_products
+                WHERE last_seen_at >= ? AND (room_id != '' OR anchor_id != '')
+                ORDER BY is_explaining DESC, last_seen_at DESC
+                LIMIT 1000
+                """,
+                (since,),
+            ).fetchall()
+        by_room: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            rid = str(r["room_id"] or "").strip()
+            aid = str(r["anchor_id"] or "").strip()
+            rec = {
+                "product_id": str(r["product_id"] or ""),
+                "title": str(r["title"] or ""),
+                "cover": str(r["cover"] or ""),
+                "price": round(float(r["price"] or 0.0), 2),
+                "sales_live": int(r["sales_live"] or 0),
+                "sales_total": int(r["sales_total"] or 0),
+                "is_explaining": bool(r["is_explaining"]),
+            }
+            if rid and rid not in by_room:
+                by_room[rid] = rec
+            if aid and f"aid:{aid}" not in by_room:
+                by_room[f"aid:{aid}"] = rec
+        return by_room
 
     # ---------- Room Lotteries, Operational Timeline & Recording Highlights ----------
 
