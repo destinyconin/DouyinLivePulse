@@ -1,6 +1,33 @@
-# 抖韵直播看板 · Douyin Live Pulse (v4.5.1)
+# 抖韵直播看板 · Douyin Live Pulse (v4.6.0)
 
-多租户云端版 **抖音 + TikTok 双平台** 直播全维度运营洞察、**抖音多维商品榜单中心（24h热卖榜 / 商品销量榜 / 商品搜索榜 / 实时带货直播间榜 / 官方种草榜）**、**手机扫码一键登录获取双平台隔离 Cookie**、**直播小黄车 & 本地生活团购卖货看板（含 HEIC 自动转码与单价校准）**、**商品链接分析**、**实时 PK 战况与对手抖音昵称自动识别**、**短视频与受众画像分析**、**抖音三大实时热度排行榜**、7 天历史数据分析与 24h 后台抗花屏 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体 + 移动端适配）。
+多租户云端版 + Windows 桌面版 **抖音 + TikTok 双平台** 直播全维度运营洞察、**抖音多维商品榜单中心（24h热卖榜 / 商品销量榜 / 商品搜索榜 / 实时带货直播间榜 / 官方种草榜）**、**手机扫码一键登录获取双平台隔离 Cookie**、**直播小黄车 & 本地生活团购卖货看板（含 HEIC 自动转码与单价校准）**、**商品链接分析**、**实时 PK 战况与多人团战精准计分**、**短视频与受众画像分析**、**抖音三大实时热度排行榜**、7 天历史数据分析与 24h 后台抗花屏 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体 + 移动端 PWA 优化）。
+
+## v4.6.0 全面升级与核心修复
+
+- **Windows 桌面端 `.exe` 安装包与 GitHub Releases 自动发布**
+  - 修复桌面模式 `DesktopApi` 多租户适配与本机自动鉴权（双击 `DouyinLivePulse.exe` 直接免密进入本地工作台），同步完善 `build/douyin_live.spec`、`build/installer.iss`、`build/build_all.ps1`；
+  - 新增 `.github/workflows/build-windows.yml` 自动化打包流水线，每次发布标签（`v*`）自动编译并上传 **`DouyinLivePulse_Setup_v*.exe`** 安装包与便携版 ZIP 至 GitHub Releases。
+- **彻底修复多人团战 PK（1v3 / 3v1 / 2v2 / 3v3）胜负判定缺陷与历史数据校准**
+  - 修复抖音多人团战中 `multi_pk_team_id = 0` 时退化为「N人混战」导致仅按个人分比较、错把队友当对手或错判胜负的问题；结合 `multi_pk_team_rank`、`multi_pk_team_score` 自动聚类双方队伍并汇总团队总分；
+  - `LinkMicBattleFinish` 结算直接采信官方最终分值（兼容偷塔/扣分道具），并在数据库初始化时自动幂等修复历史 `pk_battles` 错判记录。
+- **监控工作台 UI 全面整合 & 修复手机添加到桌面（PWA）左右晃动**
+  - 新增 `manifest.json`、iOS/Android 独立桌面应用元标签、安全区适配、输入聚焦防缩放及全局横向防溢出/防回弹锁定，彻底消除添加到手机桌面后打开左右晃动；
+  - 重构「实时监控」为吸顶标签化工作台（`📋 综合看板` / `🏆 当场贡献榜` / `💬 互动流` / `⚔ PK 战况` / `🛒 小黄车` / `📊 趋势洞察`），电脑端默认左流右榜同屏直显，手机端一键直达「当场贡献榜」，告别长页下拉。
+- **云端录制视频下载全链路提速（数十倍吞吐提升）**
+  - 优化服务器 Linux 内核 TCP BBR + `fq` 队列与 64MB 套接字缓冲、Nginx 异步大缓冲零拷贝直出（`aio threads` + `directio` + 1 小时连接超时）；
+  - 新增 24 小时免 Cookie 签名直链（`GET /api/recordings/{id}/direct_link`），支持一键复制至 **IDM / Aria2 / 迅雷 / Motrix 16 线程下载**；并在浏览器内置 **8 线程并行 HTTP Range 直写硬盘极速下载器** 与录屏高光节点一键跳转无损切片。
+- **全项目系统体检与采集优化**
+  - 为全站商品榜单采集新增 HTTP 444/429 风控自动熔断冷却机制，防止高频重试持续触发封禁；
+  - 修复高光时间轴与录制偏移关联、录制停机大文件封装等待及崩溃残留 `.recording.ts` 后台无损恢复、TikTok 辅助轮询 Cookie 与粉丝数校准。
+
+## Windows 桌面端下载 / 本地打包
+
+- **直接下载安装包**：前往本仓库 [Releases](https://github.com/destinyconin/DouyinLivePulse/releases) 下载最新 `DouyinLivePulse_Setup_v4.6.0.exe` 双击安装即可。
+- **Windows 本地自行构建 `.exe`**：
+  ```powershell
+  pip install -r requirements.txt tzdata pyinstaller
+  powershell -ExecutionPolicy Bypass -File .\build\build_all.ps1
+  ```
 
 ## v4.5.1 全站商品榜单重构
 

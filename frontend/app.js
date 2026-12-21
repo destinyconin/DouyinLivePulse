@@ -72,6 +72,15 @@
     pendingEvents: [],
     rafScheduled: false,
     activeView: "monitor",
+    monitorTab: (() => {
+      const saved = localStorage.getItem("dlp_monitor_tab") || "";
+      const valid = ["overview", "rank", "feed", "pk", "ecom", "insights"];
+      if (window.innerWidth <= 860) {
+        return valid.includes(saved) && saved !== "overview" ? saved : "feed";
+      }
+      return valid.includes(saved) ? saved : "overview";
+    })(),
+    fastDlAbort: null,
     activeTab: "all",
     giftSubFilter: "all",
     searchKeyword: "",
@@ -283,7 +292,68 @@
     else if (view === "product") loadProductReports();
     else if (view === "recordings") loadRecordings();
     else if (view === "admin") loadAdminAll();
-    else if (view === "monitor") drawLiveChart();
+    else if (view === "monitor") {
+      applyMonitorTabUI();
+      if (state.monitorTab === "insights") requestAnimationFrame(drawLiveChart);
+    }
+  }
+
+  function setMonitorTab(tab) {
+    const valid = ["overview", "rank", "feed", "pk", "ecom", "insights"];
+    let next = valid.includes(tab) ? tab : "overview";
+    if (window.innerWidth <= 860 && next === "overview") next = "feed";
+    state.monitorTab = next;
+    try { localStorage.setItem("dlp_monitor_tab", next); } catch (_) {}
+    if (next === "pk") {
+      state.pkHistoryOpen = true;
+      state._sigs.pk = "";
+    } else if (next === "ecom") {
+      state.ecomListOpen = true;
+      state._sigs.ecom = "";
+    } else if (next === "insights") {
+      state.insightsOpen = true;
+      state._sigs.insights = "";
+    }
+    applyMonitorTabUI();
+    if (next === "pk" && state.active) renderPkDashboard(state.active.pk);
+    else if (next === "ecom" && state.active) renderEcomDashboard(state.active.ecom);
+    else if (next === "insights") {
+      if (state.active) renderDeepInsights(state.active.analytics || null);
+      requestAnimationFrame(() => drawLiveChart());
+    }
+  }
+
+  function applyMonitorTabUI() {
+    let tab = state.monitorTab || "overview";
+    if (window.innerWidth <= 860 && tab === "overview") {
+      tab = "feed";
+      state.monitorTab = "feed";
+    }
+    document.querySelectorAll("#monitorWorkbenchBar .mwb-tab[data-mwb]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mwb === tab);
+    });
+
+    const showCore = tab === "overview" || tab === "feed" || tab === "rank";
+    const coreEl = $("mwbCoreSplit");
+    if (coreEl) {
+      coreEl.classList.toggle("hidden", !showCore);
+      coreEl.classList.toggle("mwb-single", tab === "feed" || tab === "rank");
+    }
+    if ($("mwbFeedPanel")) $("mwbFeedPanel").classList.toggle("hidden", !(tab === "overview" || tab === "feed"));
+    if ($("mwbRankPanel")) $("mwbRankPanel").classList.toggle("hidden", !(tab === "overview" || tab === "rank"));
+
+    const showMod = tab === "pk" || tab === "ecom" || tab === "insights";
+    if ($("mwbModulesStack")) $("mwbModulesStack").classList.toggle("hidden", !showMod);
+    if ($("pkDashboardCard")) $("pkDashboardCard").classList.toggle("hidden", tab !== "pk");
+    if ($("ecomDashboardCard")) $("ecomDashboardCard").classList.toggle("hidden", tab !== "ecom");
+    if ($("mwbInsightsPanel")) $("mwbInsightsPanel").classList.toggle("hidden", tab !== "insights");
+
+    // Refresh PK quick alert strip visibility when switching away from PK tab
+    const pkAct = state.active?.pk?.active;
+    const pkLive = Boolean(pkAct && (pkAct.status === "active" || pkAct.status === "punish"));
+    if ($("pkQuickBanner")) {
+      $("pkQuickBanner").classList.toggle("hidden", !(pkLive && tab !== "pk"));
+    }
   }
 
   function closeMobileSidebar() {
@@ -480,6 +550,7 @@
     const theme = state.config?.theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", theme);
     $("themeBtn").textContent = theme === "dark" ? "☀ 浅色" : "☾ 深色";
+    if ($("metaThemeColor")) $("metaThemeColor").setAttribute("content", theme === "dark" ? "#1B1A18" : "#FAF9F5");
 
     const sw = state.config?.switches || {};
     document.querySelectorAll("[data-switch]").forEach((el) => {
@@ -979,6 +1050,10 @@
       ? `${isLife ? "团购 " : ""}${d.cart_total || products.length} 商品 · 本场 +${formatCompact(d.session_sales_units || 0)} 件 · ${formatYuan(d.session_est_gmv || 0)}`
       : "当前直播间未检测到小黄车或本地生活团购";
     if ($("cnt-ecom")) $("cnt-ecom").textContent = formatCompact(d.session_sales_units || d.cart_total || 0);
+    if ($("mwbEcomCnt")) {
+      $("mwbEcomCnt").textContent = formatCompact(d.cart_total || products.length || 0);
+      $("mwbEcomCnt").classList.toggle("live-pulse", Boolean(exp));
+    }
 
     $("ecomLoginTip").classList.toggle("hidden", !(d.need_login_cookie && hasCart));
     if ($("ecomLocalLifeNote")) $("ecomLocalLifeNote").classList.toggle("hidden", !isLife);
@@ -1301,14 +1376,24 @@
         if (m.opponent_display_id) oppTipParts.push(`抖音号: ${m.opponent_display_id}`);
         if (m.opponent_id) oppTipParts.push(`UID: ${m.opponent_id}`);
         const oppTip = oppTipParts.join(" · ");
-        const multiDetail =
-          Array.isArray(m.participants) && m.participants.length > 2
-            ? `<div class="sub-text">${m.participants.map((p) => `${escapeHtml(p.nickname)}:${Number(p.score || 0).toLocaleString("zh-CN")}`).join(" · ")}</div>`
-            : m.theme
-              ? `<div class="sub-text">${escapeHtml(m.theme)}</div>`
-              : m.opponent_display_id
-                ? `<div class="sub-text mono-text">抖音号: ${escapeHtml(m.opponent_display_id)}</div>`
-                : "";
+        const isTeamBattle = String(m.mode_label || "").includes("团战");
+        let multiDetail = "";
+        if (Array.isArray(m.participants) && m.participants.length > 2) {
+          if (isTeamBattle) {
+            const selfParts = m.participants.filter((p) => p.team_side === "self" || (!p.team_side && p.is_self));
+            const oppParts = m.participants.filter((p) => !(p.team_side === "self" || (!p.team_side && p.is_self)));
+            const selfStr = selfParts.map((p) => `${escapeHtml(p.nickname)}:${Number(p.score || 0).toLocaleString("zh-CN")}`).join(" + ");
+            const oppStr = oppParts.map((p) => `${escapeHtml(p.nickname)}:${Number(p.score || 0).toLocaleString("zh-CN")}`).join(" + ");
+            multiDetail = `<div class="sub-text">[我方] ${selfStr} 🆚 [对方] ${oppStr}</div>`;
+          } else {
+            multiDetail = `<div class="sub-text">${m.participants.map((p) => `${escapeHtml(p.nickname)}:${Number(p.score || 0).toLocaleString("zh-CN")}`).join(" · ")}</div>`;
+          }
+        } else if (m.theme) {
+          multiDetail = `<div class="sub-text">${escapeHtml(m.theme)}</div>`;
+        } else if (m.opponent_display_id) {
+          multiDetail = `<div class="sub-text mono-text">抖音号: ${escapeHtml(m.opponent_display_id)}</div>`;
+        }
+        const selfDisp = m.self_team_label || m.anchor_name || "我方";
         const endSub = m.ended_at ? `<div class="sub-text mono-text">止 ${escapeHtml(m.ended_at.slice(11))}</div>` : "";
         const delBtn =
           !isLive && Number(m.id || 0) > 0
@@ -1322,7 +1407,7 @@
           </td>
           <td class="mono-text">${escapeHtml(m.started_at_short || m.started_at || "-")}${endSub}</td>
           <td>
-            <strong>${escapeHtml(m.anchor_name || "我方")}</strong>
+            <strong>${escapeHtml(selfDisp)}</strong>
             <span class="sub-text"> vs </span>
             <strong class="text-accent" title="${escapeHtml(oppTip)}">${escapeHtml(m.opponent_name || "未知对手")}</strong>
             ${multiDetail}
@@ -1374,6 +1459,18 @@
 
     $("pkSummaryPill").textContent = `共 ${data.total_matches || 0} 场 · ${data.wins || 0}胜 ${data.losses || 0}负 ${data.draws || 0}平`;
     if ($("cnt-pk")) $("cnt-pk").textContent = formatCompact(data.total_matches || 0);
+    if ($("mwbPkCnt")) {
+      $("mwbPkCnt").textContent = isLive ? "LIVE" : String(data.total_matches || 0);
+      $("mwbPkCnt").classList.toggle("live-pulse", isLive);
+    }
+    if ($("pkQuickBanner")) {
+      $("pkQuickBanner").classList.toggle("hidden", !(isLive && state.monitorTab !== "pk"));
+      if (isLive && active && $("pkQuickBannerText")) {
+        const sLbl = active.self_team_label || active.anchor_name || "我方";
+        $("pkQuickBannerText").textContent =
+          `${active.mode_label || "PK"}：${sLbl} ${Number(active.self_score || 0).toLocaleString("zh-CN")} vs ${active.opponent_name || "对手"} ${Number(active.opponent_score || 0).toLocaleString("zh-CN")}`;
+      }
+    }
 
     const showTable = state.pkHistoryOpen || isLive;
     $("pkHistoryWrap").classList.toggle("hidden", !showTable);
@@ -1419,7 +1516,7 @@
         diffEl.className = "pk-diff-pill";
       }
 
-      $("pkSelfName").textContent = active.anchor_name || "我方主播";
+      $("pkSelfName").textContent = active.self_team_label || active.anchor_name || "我方主播";
       $("pkSelfScore").textContent = ss.toLocaleString("zh-CN");
       $("pkOppName").textContent = active.opponent_name || "等待识别对手";
       $("pkOppName").title = active.opponent_display_id ? `抖音号: ${active.opponent_display_id}` : (active.opponent_id ? `UID: ${active.opponent_id}` : "");
@@ -1451,11 +1548,13 @@
       const chips = $("pkMultiChips");
       const parts = active.participants || [];
       if (parts.length > 2) {
+        const isTeam = String(active.mode_label || "").includes("团战");
         chips.innerHTML = parts
-          .map(
-            (p) =>
-              `<span class="pk-pchip ${p.is_self ? "self" : ""}">${escapeHtml(p.nickname)}<strong>${Number(p.score || 0).toLocaleString("zh-CN")}</strong></span>`
-          )
+          .map((p) => {
+            const isSelfSide = p.team_side === "self" || (!p.team_side && p.is_self);
+            const sideTag = isTeam ? (isSelfSide ? "[我方] " : "[对方] ") : "";
+            return `<span class="pk-pchip ${isSelfSide ? "self pk-chip-self" : "pk-chip-opp"}">${sideTag}${escapeHtml(p.nickname)}<strong>${Number(p.score || 0).toLocaleString("zh-CN")}</strong></span>`;
+          })
           .join("");
         chips.classList.remove("hidden");
       } else {
@@ -1538,6 +1637,8 @@
     const rkCount = gifters.length;
     $("rankCountBadge").textContent = `当场 ${gifterCount}人`;
     $("rankCountBadge").title = `当场直播去重送礼人数：${gifterCount} 人（仅统计当场直播有实际音浪贡献的观众）`;
+    if ($("mwbRankCnt")) $("mwbRankCnt").textContent = formatCompact(gifterCount);
+    if ($("mwbFeedCnt")) $("mwbFeedCnt").textContent = formatCompact(Number(st.chat_count || 0) + Number(st.gift_count || 0));
     const isTT = isTikTokRoom(state.active);
     const tipEl = $("rankHiddenTip");
     tipEl.classList.toggle("hidden", !st.ranklist_score_hidden);
@@ -2241,6 +2342,10 @@
           !isRec && r.format === "mp4"
             ? `<button class="btn btn-secondary btn-xs" data-play="${r.id}" data-title="${escapeHtml(r.anchor_name)}" data-file="${escapeHtml(r.filename)}">播放</button>`
             : "";
+        const dlBtns = !isRec
+          ? `<button class="btn btn-primary btn-xs" data-fast-dl="${r.id}" data-file="${escapeHtml(r.filename)}" data-size="${Number(r.size_bytes || 0)}" title="浏览器 8 线程并行直写硬盘（不支持的浏览器自动切高速单线）">⚡ 极速下载</button>
+             <button class="btn btn-secondary btn-xs" data-direct-link="${r.id}" title="生成 24 小时免 Cookie 高速直链，粘贴到 IDM / Aria2 / 迅雷 16 线程下载">🔗 直链</button>`
+          : `<a class="btn btn-secondary btn-xs" href="/api/recordings/${r.id}/download" download>下载</a>`;
         return `
         <tr>
           <td><strong>${escapeHtml(r.anchor_name)}</strong><div class="sub-text mono-text">${escapeHtml(r.live_id)}</div></td>
@@ -2251,9 +2356,11 @@
           <td>${stBadge}</td>
           <td class="mono-text">${escapeHtml(r.started_at)}</td>
           <td style="text-align:right;white-space:nowrap">
-            ${playBtn}
-            <a class="btn btn-secondary btn-xs" href="/api/recordings/${r.id}/download" download>下载</a>
-            <button class="btn btn-outline-danger btn-xs" data-del-rec="${r.id}" ${isRec ? "disabled title='请先停止录制'" : ""}>删除</button>
+            <div class="rec-actions-cell">
+              ${playBtn}
+              ${dlBtns}
+              <button class="btn btn-outline-danger btn-xs" data-del-rec="${r.id}" ${isRec ? "disabled title='请先停止录制'" : ""}>删除</button>
+            </div>
           </td>
         </tr>`;
       })
@@ -2271,7 +2378,22 @@
         v.src = `/api/recordings/${id}/stream`;
         $("videoPlayerModal").classList.remove("hidden");
         v.play().catch(() => {});
+        loadRecordingHighlights(id);
       };
+    });
+
+    tbody.querySelectorAll("[data-fast-dl]").forEach((btn) => {
+      btn.onclick = () => {
+        startFastMultiThreadDownload(
+          btn.dataset.fastDl,
+          btn.dataset.file || "recording.mp4",
+          Number(btn.dataset.size || 0)
+        );
+      };
+    });
+
+    tbody.querySelectorAll("[data-direct-link]").forEach((btn) => {
+      btn.onclick = () => openDirectLinkModal(btn.dataset.directLink);
     });
 
     tbody.querySelectorAll("[data-del-rec]").forEach((btn) => {
@@ -2286,6 +2408,207 @@
         }
       };
     });
+  }
+
+  async function loadRecordingHighlights(recId) {
+    const wrap = $("playerHighlightsWrap");
+    const box = $("playerHighlightChips");
+    if (!wrap || !box) return;
+    wrap.classList.add("hidden");
+    box.innerHTML = "";
+    try {
+      const res = await apiGet(`/api/recordings/${encodeURIComponent(recId)}/highlights`);
+      const items = res.highlights || [];
+      if (!items.length) return;
+      box.innerHTML = items.slice(0, 40).map((h) => {
+        const dur = Number(h.duration_sec || 60);
+        return `<button type="button" class="hl-chip" data-hl-off="${Number(h.offset_sec || 0)}" data-hl-dur="${dur}" title="${escapeHtml(h.detail || h.label)}">
+          <span class="mono-text">${escapeHtml(formatDuration(h.offset_sec || 0))}</span>
+          <span>${escapeHtml(h.label || h.kind)}</span>
+        </button>`;
+      }).join("");
+      box.querySelectorAll("[data-hl-off]").forEach((chip) => {
+        chip.onclick = () => {
+          const off = Math.max(0, Number(chip.dataset.hlOff || 0));
+          const dur = Math.min(600, Math.max(15, Number(chip.dataset.hlDur || 60)));
+          const v = $("videoPlayerEl");
+          if (v) {
+            v.currentTime = off;
+            v.play().catch(() => {});
+          }
+          if ($("clipStartInput")) $("clipStartInput").value = String(off);
+          if ($("clipDurInput")) $("clipDurInput").value = String(dur);
+          showToast(`已跳至 ${formatDuration(off)} 并填入切片起点`, "success");
+        };
+      });
+      wrap.classList.remove("hidden");
+    } catch (_) {}
+  }
+
+  async function openDirectLinkModal(recId) {
+    try {
+      const data = await apiGet(`/api/recordings/${encodeURIComponent(recId)}/direct_link`);
+      const mb = (Number(data.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+      $("dlModalFileMeta").textContent = `${data.filename} · ${mb} MB · 免 Cookie 24 小时有效，支持 16 线程并行与断点续传`;
+      $("dlDirectUrlInput").value = data.url || "";
+      $("dlAria2Input").value = data.aria2c || "";
+      $("directLinkModal").classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  async function startFastMultiThreadDownload(recId, filename, knownSize) {
+    if (state.fastDlAbort) {
+      showToast("已有并行下载任务正在进行，请先等待或取消", "error");
+      return;
+    }
+    let dlUrl = `/api/recordings/${encodeURIComponent(recId)}/download`;
+    let totalSize = knownSize || 0;
+    try {
+      const info = await apiGet(`/api/recordings/${encodeURIComponent(recId)}/direct_link`);
+      if (info.url) dlUrl = info.url;
+      if (info.size_bytes) totalSize = Number(info.size_bytes);
+      if (info.filename) filename = info.filename;
+    } catch (_) {}
+
+    // Fallback cleanly to native browser download on Safari / iOS / Firefox or small files (< 16 MB)
+    if (typeof window.showSaveFilePicker !== "function" || totalSize < 16 * 1024 * 1024) {
+      const a = document.createElement("a");
+      a.href = dlUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast("已启动高速直出下载（若需 16 线程下载请点「🔗 直链」粘贴至 IDM / Aria2 / 迅雷）", "success");
+      return;
+    }
+
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: "Video File", accept: { "video/mp4": [".mp4", ".ts", ".flv"] } }],
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      window.location.href = dlUrl;
+      return;
+    }
+
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks
+    const CONCURRENCY = 8;
+    const totalChunks = Math.ceil(totalSize / CHUNK_SIZE);
+    const ac = new AbortController();
+    state.fastDlAbort = ac;
+
+    const card = $("fastDlCard");
+    card.classList.remove("hidden");
+    $("fastDlBadge").textContent = `⚡ ${CONCURRENCY}线程并行极速下载`;
+    $("fastDlName").textContent = filename;
+    $("fastDlBar").style.width = "0%";
+    $("fastDlSpeed").textContent = "启动中...";
+    $("fastDlMeta").textContent = `0.0 MB / ${(totalSize / 1048576).toFixed(1)} MB · 共 ${totalChunks} 分片`;
+
+    let writable = null;
+    try {
+      writable = await fileHandle.createWritable();
+      let nextIdx = 0;
+      let writeIdx = 0;
+      let downloadedBytes = 0;
+      const readyBuffers = new Map();
+      const t0 = performance.now();
+
+      const updateUi = () => {
+        const elapsed = Math.max(0.25, (performance.now() - t0) / 1000);
+        const speedMBs = downloadedBytes / 1048576 / elapsed;
+        const pct = Math.min(100, (downloadedBytes / totalSize) * 100);
+        const remSec = speedMBs > 0.01 ? Math.ceil((totalSize - downloadedBytes) / 1048576 / speedMBs) : 0;
+        $("fastDlBar").style.width = `${pct.toFixed(1)}%`;
+        $("fastDlSpeed").textContent = `${speedMBs.toFixed(2)} MB/s`;
+        $("fastDlMeta").textContent = `${(downloadedBytes / 1048576).toFixed(1)} MB / ${(totalSize / 1048576).toFixed(1)} MB (${pct.toFixed(1)}%) · 预计剩余 ${formatDuration(remSec)}`;
+      };
+
+      let flushing = false;
+      const flushOrdered = async () => {
+        if (flushing) return;
+        flushing = true;
+        try {
+          while (readyBuffers.has(writeIdx)) {
+            const buf = readyBuffers.get(writeIdx);
+            readyBuffers.delete(writeIdx);
+            await writable.write(buf);
+            writeIdx += 1;
+          }
+        } finally {
+          flushing = false;
+        }
+      };
+
+      const fetchChunkWithRetry = async (idx) => {
+        const start = idx * CHUNK_SIZE;
+        const end = Math.min(totalSize - 1, start + CHUNK_SIZE - 1);
+        let lastErr = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (ac.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          try {
+            const resp = await fetch(dlUrl, {
+              headers: { Range: `bytes=${start}-${end}` },
+              signal: ac.signal,
+            });
+            if (resp.status !== 206 && resp.status !== 200) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            const ab = await resp.arrayBuffer();
+            if (ab.byteLength !== (end - start + 1)) {
+              throw new Error(`分片长度不匹配 (${ab.byteLength})`);
+            }
+            return ab;
+          } catch (err) {
+            if (ac.signal.aborted) throw err;
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          }
+        }
+        throw lastErr || new Error("分片下载失败");
+      };
+
+      const worker = async () => {
+        while (!ac.signal.aborted) {
+          // Backpressure: pause fetching ahead if write queue holds >= 12 chunks (48 MB) so RAM stays flat!
+          while (readyBuffers.size >= CONCURRENCY + 4 && !ac.signal.aborted) {
+            await flushOrdered();
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const idx = nextIdx;
+          if (idx >= totalChunks) break;
+          nextIdx += 1;
+          const buf = await fetchChunkWithRetry(idx);
+          readyBuffers.set(idx, buf);
+          downloadedBytes += buf.byteLength;
+          updateUi();
+          await flushOrdered();
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, totalChunks) }, () => worker()));
+      await flushOrdered();
+      await writable.close();
+      writable = null;
+      showToast(`极速下载完成：${filename}`, "success");
+    } catch (err) {
+      if (writable) {
+        try { await writable.abort(); } catch (_) {}
+      }
+      if (err && err.name === "AbortError") {
+        showToast("已取消并行下载");
+      } else {
+        showToast(`并行下载中断：${err?.message || err}`, "error");
+      }
+    } finally {
+      state.fastDlAbort = null;
+      card.classList.add("hidden");
+    }
   }
 
   // ---------- Short-Video & Audience Portrait Analytics ----------
@@ -4457,6 +4780,47 @@
       renderHistoryRoomsTable();
     };
 
+    // Monitor Workbench Tabs & Live PK Quick Jump
+    document.querySelectorAll("#monitorWorkbenchBar .mwb-tab[data-mwb]").forEach((btn) => {
+      btn.onclick = () => setMonitorTab(btn.dataset.mwb);
+    });
+    if ($("pkQuickBanner")) {
+      $("pkQuickBanner").onclick = () => setMonitorTab("pk");
+    }
+    // Recordings fast download cancel & Direct Link Modal copy buttons
+    if ($("fastDlCancelBtn")) {
+      $("fastDlCancelBtn").onclick = () => {
+        if (state.fastDlAbort) state.fastDlAbort.abort();
+      };
+    }
+    if ($("closeDirectLinkModalBtn")) {
+      $("closeDirectLinkModalBtn").onclick = () => $("directLinkModal").classList.add("hidden");
+    }
+    if ($("copyDlUrlBtn")) {
+      $("copyDlUrlBtn").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText($("dlDirectUrlInput").value);
+          showToast("已复制 24 小时高速直链，可直接粘贴至 IDM / 迅雷 / Motrix", "success");
+        } catch (_) {
+          $("dlDirectUrlInput").select();
+          document.execCommand("copy");
+          showToast("已复制高速直链", "success");
+        }
+      };
+    }
+    if ($("copyDlAria2Btn")) {
+      $("copyDlAria2Btn").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText($("dlAria2Input").value);
+          showToast("已复制 Aria2 16 线程下载命令", "success");
+        } catch (_) {
+          $("dlAria2Input").select();
+          document.execCommand("copy");
+          showToast("已复制 Aria2 命令", "success");
+        }
+      };
+    }
+
     // Recordings view & video player
     $("refreshRecordingsBtn").onclick = loadRecordings;
     const closePlayer = () => {
@@ -4713,11 +5077,15 @@
       `时间：${p.label}<br/>在线：${Number(p.viewers || 0).toLocaleString("zh-CN")} 人<br/>总音浪：${Number(p.soundwave || 0).toLocaleString("zh-CN")}<br/>送礼人数：${p.gifter_count} 人`
     );
     window.addEventListener("resize", () => {
-      if (state.activeView === "monitor") drawLiveChart();
+      if (state.activeView === "monitor") {
+        applyMonitorTabUI();
+        if (state.monitorTab === "insights") drawLiveChart();
+      }
       if (state.activeView === "history") drawHistoryChart();
     });
   }
 
   wireEvents();
+  applyMonitorTabUI();
   bootstrapAuth();
 })();

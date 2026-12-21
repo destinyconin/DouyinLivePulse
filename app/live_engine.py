@@ -1269,7 +1269,27 @@ class RoomMonitorSession:
             lm = room_obj.get("link_mic")
             if not isinstance(lm, dict) or not lm:
                 return
-            # Harvest linked anchor names from SSR link_mic
+            # Harvest linked anchor names & team info from SSR link_mic
+            ssr_team_map: dict[str, int] = {}
+            ssr_res_map: dict[str, int] = {}
+            uinfos = lm.get("user_infos")
+            if isinstance(uinfos, dict):
+                for k, bui in uinfos.items():
+                    if not isinstance(bui, dict):
+                        continue
+                    u = bui.get("user") if isinstance(bui.get("user"), dict) else {}
+                    uid = str(u.get("user_id_str") or u.get("user_id") or u.get("id_str") or k or "")
+                    nick = str(u.get("nick_name") or u.get("nickname") or "").replace(ZWSP, "").strip()
+                    rid = str(bui.get("room_id") or "")
+                    tid = int(bui.get("multi_pk_team_id") or 0)
+                    pkr = int(bui.get("pk_result") or 0)
+                    if uid:
+                        if nick:
+                            self.pk.register_anchor(uid=uid, nickname=nick, room_id=rid)
+                        if tid > 0:
+                            ssr_team_map[uid] = tid
+                        if pkr > 0:
+                            ssr_res_map[uid] = pkr
             for list_key in ("linked_user_list", "anchor_list", "rival_anchor_list", "users"):
                 arr = lm.get(list_key)
                 if isinstance(arr, list):
@@ -1298,8 +1318,20 @@ class RoomMonitorSession:
                         uid = str(s.get("user_id_str") or s.get("user_id") or "")
                         sc = int(s.get("score") or 0)
                         tsc = int(s.get("multi_pk_team_score") or 0)
+                        if tsc <= 0:
+                            tsc = parse_cn_score(s.get("multi_pk_team_score_text") or "")
+                        trank = int(s.get("multi_pk_team_rank") or 0)
+                        brank = int(s.get("battle_rank") or 0)
                         if uid:
-                            parsed_scores.append({"uid": uid, "score": sc, "team_score": tsc})
+                            parsed_scores.append({
+                                "uid": uid,
+                                "score": sc,
+                                "team_score": tsc,
+                                "team_id": ssr_team_map.get(uid, 0),
+                                "team_rank": trank,
+                                "battle_rank": brank,
+                                "pk_result": ssr_res_map.get(uid, 0),
+                            })
                     if parsed_scores:
                         self.pk.ingest_scores(
                             scores=parsed_scores,
@@ -1321,7 +1353,7 @@ class RoomMonitorSession:
         """
         # Always stop active FFmpeg segment gracefully when stream goes offline
         if self.recorder.is_recording():
-            self.recorder.stop(timeout=4.0)
+            self.recorder.stop(timeout=18.0)
         self.pk.check_timeouts(force_close=True)
 
         timeout_min = int(self.task.get("offline_stop_minutes", 30) or 0)
@@ -1467,7 +1499,7 @@ class RoomMonitorSession:
                     self._set_status("error", f"异常：{friendly}（{poll_interval}s后重试）")
                     self._stop_event.wait(timeout=poll_interval)
         finally:
-            self.recorder.stop(timeout=4.0)
+            self.recorder.stop(timeout=18.0)
             with self._lock:
                 self._running = False
 
@@ -2531,15 +2563,23 @@ class RoomMonitorSession:
                 for us in us_list:
                     uid = str(getattr(us, "user_id_str", "") or getattr(us, "user_id", "") or "")
                     oid = str(getattr(us, "open_id_str", "") or getattr(us, "open_id", "") or "")
+                    rid = str(getattr(us, "room_id", "") or "")
                     sc = int(getattr(us, "score", 0) or 0)
                     tsc = int(getattr(us, "multi_pk_team_score", 0) or 0)
+                    if tsc <= 0:
+                        tsc = parse_cn_score(getattr(us, "multi_pk_team_score_text", ""))
+                    trank = int(getattr(us, "multi_pk_team_rank", 0) or 0)
+                    brank = int(getattr(us, "battle_rank", 0) or 0)
                     ccnt = int(getattr(us, "contribute_count", 0) or 0)
                     if uid or oid:
                         parsed_scores.append({
                             "uid": uid or oid,
                             "open_id": oid,
+                            "room_id": rid,
                             "score": sc,
                             "team_score": tsc,
+                            "team_rank": trank,
+                            "battle_rank": brank,
                             "contribute_count": ccnt,
                             "top_contributors": contrib_map.get(uid) or contrib_map.get(oid) or [],
                         })
@@ -2630,14 +2670,22 @@ class RoomMonitorSession:
             for sc_obj in (getattr(m, "battle_scores", None) or []):
                 uid = str(getattr(sc_obj, "user_id_str", "") or getattr(sc_obj, "user_id", "") or "")
                 oid = str(getattr(sc_obj, "open_id", "") or "")
+                rid = str(getattr(sc_obj, "room_id", "") or "")
                 sc = int(getattr(sc_obj, "score", 0) or 0)
                 tsc = int(getattr(sc_obj, "multi_pk_team_score", 0) or 0)
+                if tsc <= 0:
+                    tsc = parse_cn_score(getattr(sc_obj, "multi_pk_team_score_text", ""))
+                trank = int(getattr(sc_obj, "multi_pk_team_rank", 0) or 0)
+                brank = int(getattr(sc_obj, "battle_rank", 0) or 0)
                 if uid or oid:
                     final_scores.append({
                         "uid": uid or oid,
                         "open_id": oid,
+                        "room_id": rid,
                         "score": sc,
                         "team_score": tsc,
+                        "team_rank": trank,
+                        "battle_rank": brank,
                         "top_contributors": armies_map.get(uid) or armies_map.get(oid) or [],
                     })
 
@@ -2766,6 +2814,7 @@ class RoomMonitorSession:
                 for bar_attr, id_attr, mode_lbl in (
                     ("room_battle_pk_bar", "battle_id", "1v1 PK"),
                     ("teamfight_v2_pk_bar", "teamfight_id", "房内团战"),
+                    ("arena_battle_bar", "battle_id", "多人竞技"),
                 ):
                     bar = getattr(comp, bar_attr, None)
                     if bar is None:
@@ -2785,6 +2834,7 @@ class RoomMonitorSession:
                         u = getattr(ti, "user", None)
                         uid = str(getattr(ti, "owner_id", "") or getattr(u, "id_str", "") or getattr(u, "id", "") or "")
                         rid = str(getattr(ti, "room_id", "") or "")
+                        tid = int(getattr(ti, "team_id", 0) or 0)
                         nick = str(getattr(u, "nickname", "") or "").replace(ZWSP, "").strip()
                         sc_raw = str(getattr(ti, "score", "") or "")
                         sc = int(sc_raw) if sc_raw.isdigit() else parse_cn_score(getattr(ti, "score_str", ""))
@@ -2793,6 +2843,7 @@ class RoomMonitorSession:
                             scores.append({
                                 "uid": uid or rid,
                                 "room_id": rid,
+                                "team_id": tid,
                                 "nickname": nick,
                                 "score": sc,
                                 "pk_result": win_st if win_st in (1, 2, 3) else 0,
@@ -3021,3 +3072,12 @@ class MultiRoomManager:
             threads.append(th)
         for th in threads:
             th.join(timeout=6.0)
+        # Graceful shutdown: wait (bounded) for in-flight TS->MP4 remux so multi-GB recordings are never left half-written
+        deadline = time.time() + 200.0
+        for sess in sessions:
+            try:
+                if sess.recorder.is_finalizing():
+                    logger.info(f"[{sess.live_id}] 等待录制文件封装完成后再退出...")
+                    sess.recorder.wait_finalized(timeout=max(1.0, deadline - time.time()))
+            except Exception:
+                pass

@@ -151,11 +151,19 @@ class UserTenant:
 class LocalAppServer:
     """Multi-tenant aiohttp server coordinating isolated per-user monitors, DB, auth & UI."""
 
-    def __init__(self, config: Any = None, port: int = 0, window_title: str = APP_TITLE, db: Database | None = None) -> None:
+    def __init__(
+        self,
+        config: Any = None,
+        port: int = 0,
+        window_title: str = APP_TITLE,
+        db: Database | None = None,
+        desktop_mode: bool = False,
+    ) -> None:
         self.db = db or Database()
         self.bootstrap_info = self.db.ensure_default_admin()
         self.port = port or _find_free_port()
         self.window_title = window_title
+        self.desktop_mode = bool(desktop_mode)
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -189,6 +197,27 @@ class LocalAppServer:
                 tenant = UserTenant(self.db, uid)
                 self._tenants[uid] = tenant
             return tenant
+
+    def get_desktop_tenant(self) -> UserTenant | None:
+        """Return the local admin UserTenant when running in Windows/macOS Desktop (.exe) mode."""
+        admin = self.db.get_primary_admin_user()
+        if not admin:
+            return None
+        return self.get_tenant(admin["id"])
+
+    def notify_cookie_event(self, payload: dict[str, Any]) -> None:
+        """Broadcast a desktop WebView2 cookie capture status event to the local desktop tenant."""
+        tenant = self.get_desktop_tenant()
+        loop = self._loop
+        if tenant is None or loop is None or not loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                tenant.broadcast_json({"kind": "cookie_event", "data": payload}),
+                loop,
+            )
+        except Exception:
+            pass
 
     async def teardown_tenant(self, user_id: int) -> None:
         uid = int(user_id)
@@ -260,8 +289,10 @@ class LocalAppServer:
     async def _start_aiohttp(self) -> None:
         app = web.Application()
 
-        # Public pages & Auth
+        # Public pages, PWA manifest & Auth
         app.router.add_get("/", self._handle_index)
+        app.router.add_get("/manifest.json", self._handle_manifest)
+        app.router.add_get("/apple-touch-icon.png", self._handle_touch_icon)
         app.router.add_get("/api/auth/me", self._handle_auth_me)
         app.router.add_post("/api/auth/login", self._handle_auth_login)
         app.router.add_post("/api/auth/register", self._handle_auth_register)
@@ -317,6 +348,8 @@ class LocalAppServer:
         app.router.add_get("/api/recordings/{rec_id}/download", self._handle_download_recording)
         app.router.add_get("/api/recordings/{rec_id}/stream", self._handle_stream_recording)
         app.router.add_post("/api/recordings/{rec_id}/clip", self._handle_recording_clip)
+        app.router.add_get("/api/recordings/{rec_id}/direct_link", self._handle_recording_direct_link)
+        app.router.add_get("/api/recordings/{rec_id}/highlights", self._handle_recording_highlights)
         app.router.add_delete("/api/recordings/{rec_id}", self._handle_delete_recording)
 
         # Short-Video & Audience Portrait Analytics + Real-Time Douyin Hot Boards
@@ -525,9 +558,14 @@ class LocalAppServer:
             auth_h = request.headers.get("Authorization", "")
             if auth_h.startswith("Bearer "):
                 token = auth_h[7:].strip()
-        if not token:
-            return None
-        return self.db.get_session_user(token)
+        if token:
+            user = self.db.get_session_user(token)
+            if user:
+                return user
+        # Desktop .exe single-machine mode: auto-authenticate strictly loopback clients as local admin
+        if self.desktop_mode and request.remote in ("127.0.0.1", "::1", "localhost"):
+            return self.db.get_primary_admin_user()
+        return None
 
     def _require_user(self, request: web.Request) -> tuple[dict[str, Any], UserTenant]:
         user = self._get_current_user(request)
@@ -567,18 +605,41 @@ class LocalAppServer:
         resp.headers["Cache-Control"] = "no-cache, must-revalidate"
         return resp
 
+    async def _handle_manifest(self, request: web.Request) -> web.StreamResponse:
+        p = get_resource_path("frontend", "manifest.json")
+        if p.is_file():
+            resp = web.FileResponse(p)
+            resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
+            resp.headers["Cache-Control"] = "public, max-age=3600"
+            return resp
+        return web.json_response({"name": APP_TITLE, "short_name": "抖韵看板", "display": "standalone", "start_url": "/"})
+
+    async def _handle_touch_icon(self, request: web.Request) -> web.StreamResponse:
+        p = get_resource_path("assets", "icon.png")
+        if p.is_file():
+            resp = web.FileResponse(p)
+            resp.headers["Cache-Control"] = "public, max-age=86400"
+            return resp
+        raise web.HTTPNotFound()
+
     async def _handle_auth_me(self, request: web.Request) -> web.Response:
         user = self._get_current_user(request)
         if not user:
             return web.json_response({"ok": True, "authenticated": False, "user": None, "tiers": TIER_CONFIG})
+        self.get_tenant(user["id"])
         quota = self.db.get_user_recording_quota(user["id"])
-        return web.json_response({
+        resp = web.json_response({
             "ok": True,
             "authenticated": True,
+            "desktop_mode": self.desktop_mode,
             "user": user,
             "quota": quota,
             "tiers": TIER_CONFIG,
         })
+        if self.desktop_mode and not request.cookies.get(SESSION_COOKIE_NAME):
+            tok = self.db.create_session(user["id"])
+            self._set_session_cookie(resp, request, tok)
+        return resp
 
     async def _handle_auth_login(self, request: web.Request) -> web.Response:
         try:
@@ -1463,42 +1524,129 @@ class LocalAppServer:
             return "video/x-flv"
         return "application/octet-stream"
 
-    async def _handle_download_recording(self, request: web.Request) -> web.StreamResponse:
-        user, _ = self._require_user(request)
-        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
-        from urllib.parse import quote
-        fname = row["filename"]
-        disp = f"attachment; filename*=UTF-8''{quote(fname)}"
-        mime = self._mime_for_video(row.get("fmt", ""), fname)
-        # Zero-copy kernel sendfile via Nginx X-Accel-Redirect (0% Python CPU while downloading!)
-        if request.headers.get("X-Accel-Supported") == "1":
-            internal_uri = f"/_internal_recordings/user_{user['id']}/{quote(target.name)}"
-            return web.Response(
-                status=200,
-                headers={
-                    "X-Accel-Redirect": internal_uri,
-                    "Content-Type": mime,
-                    "Content-Disposition": disp,
-                },
-            )
-        return web.FileResponse(target, headers={"Content-Disposition": disp, "Content-Type": mime})
+    # ---------- Signed direct download links (IDM / Aria2 / 迅雷 / Motrix multi-connection) ----------
 
-    async def _handle_stream_recording(self, request: web.Request) -> web.StreamResponse:
+    DL_TOKEN_TTL_SEC = 24 * 3600
+
+    def _dl_secret(self) -> bytes:
+        sec = getattr(self, "_dl_secret_cache", None)
+        if sec:
+            return sec
+        import secrets as _secrets
+        p = Path(self.db.db_path).with_name(".download_secret")
+        try:
+            if p.is_file() and p.stat().st_size >= 32:
+                sec = p.read_bytes().strip()
+            else:
+                sec = _secrets.token_hex(32).encode("ascii")
+                p.write_bytes(sec)
+                try:
+                    os.chmod(p, 0o600)
+                except Exception:
+                    pass
+        except Exception:
+            sec = _secrets.token_hex(32).encode("ascii")
+        self._dl_secret_cache = sec
+        return sec
+
+    def _sign_download(self, user_id: int, rec_id: int, exp: int) -> str:
+        import hashlib
+        import hmac as _hmac
+        msg = f"{int(user_id)}:{int(rec_id)}:{int(exp)}".encode("ascii")
+        return _hmac.new(self._dl_secret(), msg, hashlib.sha256).hexdigest()[:40]
+
+    def make_download_token(self, user_id: int, rec_id: int, ttl: int | None = None) -> tuple[str, int]:
+        exp = int(time.time()) + int(ttl or self.DL_TOKEN_TTL_SEC)
+        return f"{int(user_id)}.{exp}.{self._sign_download(user_id, rec_id, exp)}", exp
+
+    def _verify_download_token(self, token: str, rec_id_str: str) -> int | None:
+        import hmac as _hmac
+        try:
+            uid_s, exp_s, sig = str(token or "").split(".", 2)
+            uid, exp, rid = int(uid_s), int(exp_s), int(rec_id_str)
+        except (ValueError, TypeError):
+            return None
+        if exp < time.time():
+            return None
+        if not _hmac.compare_digest(sig, self._sign_download(uid, rid, exp)):
+            return None
+        user = self.db.get_user_by_id(uid)
+        if not user or not user.get("is_active", True):
+            return None
+        return uid
+
+    def _recording_user_id(self, request: web.Request) -> int:
+        tok = request.query.get("dl") or ""
+        if tok:
+            uid = self._verify_download_token(tok, request.match_info["rec_id"])
+            if uid is None:
+                raise web.HTTPForbidden(text="下载链接已失效或签名无效，请在「我的录制」重新复制高速直链")
+            return uid
         user, _ = self._require_user(request)
-        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
+        return int(user["id"])
+
+    def _serve_recording(self, request: web.Request, uid: int, row: dict[str, Any], target: Path, disposition: str) -> web.StreamResponse:
         from urllib.parse import quote
         mime = self._mime_for_video(row.get("fmt", ""), target.name)
+        # Zero-copy kernel sendfile via Nginx X-Accel-Redirect (Nginx handles Range/206 + HEAD natively)
         if request.headers.get("X-Accel-Supported") == "1":
-            internal_uri = f"/_internal_recordings/user_{user['id']}/{quote(target.name)}"
+            internal_uri = f"/_internal_recordings/user_{uid}/{quote(target.name)}"
             return web.Response(
                 status=200,
                 headers={
                     "X-Accel-Redirect": internal_uri,
+                    "X-Accel-Buffering": "yes",
                     "Content-Type": mime,
-                    "Content-Disposition": "inline",
+                    "Content-Disposition": disposition,
                 },
             )
-        return web.FileResponse(target, headers={"Content-Type": mime})
+        return web.FileResponse(
+            target,
+            chunk_size=1024 * 1024,
+            headers={"Content-Disposition": disposition, "Content-Type": mime, "Accept-Ranges": "bytes"},
+        )
+
+    async def _handle_download_recording(self, request: web.Request) -> web.StreamResponse:
+        uid = self._recording_user_id(request)
+        row, target = self._resolve_user_recording_file(uid, request.match_info["rec_id"])
+        from urllib.parse import quote
+        fname = row["filename"]
+        ascii_fallback = _safe_filename_part(Path(fname).stem, "recording") + (Path(fname).suffix or ".mp4")
+        disp = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(fname)}"
+        return self._serve_recording(request, uid, row, target, disp)
+
+    async def _handle_stream_recording(self, request: web.Request) -> web.StreamResponse:
+        uid = self._recording_user_id(request)
+        row, target = self._resolve_user_recording_file(uid, request.match_info["rec_id"])
+        return self._serve_recording(request, uid, row, target, "inline")
+
+    async def _handle_recording_direct_link(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
+        tok, exp = self.make_download_token(user["id"], int(row["id"]))
+        proto = request.headers.get("X-Forwarded-Proto") or request.scheme
+        host = request.headers.get("X-Forwarded-Host") or request.host
+        url = f"{proto}://{host}/api/recordings/{int(row['id'])}/download?dl={tok}"
+        from urllib.parse import quote as _q
+        return web.json_response({
+            "ok": True,
+            "url": url,
+            "expires_at": exp,
+            "filename": row["filename"],
+            "size_bytes": target.stat().st_size,
+            "aria2c": f"aria2c -x 16 -s 16 -k 4M --file-allocation=none -o \"{row['filename']}\" \"{url}\"",
+            "curl": f"curl -L -C - -o \"{row['filename']}\" \"{url}\"",
+            "filename_q": _q(row["filename"]),
+        })
+
+    async def _handle_recording_highlights(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        try:
+            rec_id = int(request.match_info["rec_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
+        items = await asyncio.to_thread(self.db.get_recording_time_highlights, user["id"], rec_id)
+        return web.json_response({"ok": True, "highlights": items})
 
     async def _handle_delete_recording(self, request: web.Request) -> web.Response:
         user, _ = self._require_user(request)

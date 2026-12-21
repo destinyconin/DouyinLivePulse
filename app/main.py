@@ -88,9 +88,16 @@ class DesktopApi:
         cookie_str = "; ".join(f"{k}={v}" for k, v in merged.items() if v != "")
         return merged, cookie_str
 
+    def _tenant(self):
+        t = self._server.get_desktop_tenant()
+        if t is None:
+            raise RuntimeError("本地账号未就绪")
+        return t
+
     def _save_captured_cookie(self, merged: dict[str, str], cookie_str: str, is_logged_in: bool) -> dict:
-        cfg = self._server.config.update({"cookie": cookie_str})
-        self._server.manager.reload_cookie(cookie_str)
+        tenant = self._tenant()
+        cfg = tenant.config.update({"cookie": cookie_str})
+        tenant.manager.reload_cookie(cookie_str)
         payload = {
             "status": "captured",
             "is_logged_in": is_logged_in,
@@ -200,7 +207,7 @@ class DesktopApi:
             if not target:
                 return {"ok": False, "cancelled": True}
             path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
-            cfg = self._server.config.update({"recorder": {"save_dir": path_str}})
+            cfg = self._tenant().config.update({"recorder": {"save_dir": path_str}})
             return {"ok": True, "path": path_str, "config": cfg}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -219,7 +226,7 @@ class DesktopApi:
             if not target:
                 return {"ok": False, "cancelled": True}
             path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
-            cfg = self._server.config.update({"recorder": {"ffmpeg_path": path_str}})
+            cfg = self._tenant().config.update({"recorder": {"ffmpeg_path": path_str}})
             return {"ok": True, "path": path_str, "config": cfg}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -231,8 +238,9 @@ class DesktopApi:
         import time
         import webview
 
-        rid = str(live_id or "").strip() or self._server.manager.get_first_room_id()
-        sess = self._server.manager.get_room(rid) if rid else None
+        mgr = self._tenant().manager
+        rid = str(live_id or "").strip() or mgr.get_first_room_id()
+        sess = mgr.get_room(rid) if rid else None
         if not sess:
             return {"ok": False, "error": "当前未选中直播间"}
 
@@ -273,8 +281,9 @@ class DesktopApi:
         import time
         import webview
 
-        rid = str(live_id or "").strip() or self._server.manager.get_first_room_id()
-        sess = self._server.manager.get_room(rid) if rid else None
+        mgr = self._tenant().manager
+        rid = str(live_id or "").strip() or mgr.get_first_room_id()
+        sess = mgr.get_room(rid) if rid else None
         if not sess:
             return {"ok": False, "error": "当前未选中直播间"}
 
@@ -324,7 +333,12 @@ def main(argv: list[str] | None = None) -> int:
     _set_windows_app_id()
 
     config = ConfigManager()
-    server = LocalAppServer(config=config, port=args.port, window_title=APP_TITLE)
+    server = LocalAppServer(
+        config=config,
+        port=args.port,
+        window_title=APP_TITLE,
+        desktop_mode=not args.server_only,
+    )
     url = server.start()
 
     if args.server_only:

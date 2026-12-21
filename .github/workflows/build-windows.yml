@@ -1,0 +1,109 @@
+name: Build Windows Desktop Installer (.exe)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Attach built .exe installer to GitHub Release (on tag or latest)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Installer (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Extract App Version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = Get-Content "app/__init__.py" -Raw
+          if ($raw -match 'APP_VERSION\s*=\s*"([^"]+)"') {
+            $v = $Matches[1]
+          } else {
+            $v = "4.6.0"
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "Detected APP_VERSION=$v"
+
+      - name: Install Python desktop dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          # Exclude playwright from desktop .exe bundle (desktop uses native WebView2 login)
+          (Get-Content requirements.txt) | Where-Object { $_ -notmatch '^\s*playwright' } | Set-Content requirements-desktop.txt
+          pip install -r requirements-desktop.txt tzdata pyinstaller
+
+      - name: Smoke-test Python imports
+        shell: pwsh
+        run: |
+          python -c "import app.main, app.web_server, app.database, app.pk_tracker, app.ecom_tracker, app.tiktok_engine, app.product_boards, webview; print('IMPORTS_OK')"
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $found = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows Executable & Inno Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build\build_all.ps1
+          Get-ChildItem release\ | Format-Table Name, Length
+
+      - name: Verify Setup .exe exists
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "release\DouyinLivePulse_Setup_v*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Setup .exe was not generated!" }
+          echo "Installer ready: $($exe.FullName) ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
+
+      - name: Upload Windows Installer & Portable Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouyinLivePulse-Windows-x64-v${{ steps.ver.outputs.version }}
+          path: |
+            release/DouyinLivePulse_Setup_v*.exe
+            release/DouyinLivePulse_Portable_v*.zip
+          retention-days: 90
+
+      - name: Publish Windows .exe Installer to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "抖韵直播看板 DouyinLivePulse ${{ github.ref_name }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## 抖韵直播看板 (Douyin Live Pulse) ${{ github.ref_name }}
+
+            ### Windows 桌面端安装包下载
+            - **`DouyinLivePulse_Setup_v${{ steps.ver.outputs.version }}.exe`**：标准 Windows 安装包（含桌面快捷方式、内置 Edge WebView2 桌面窗口、免密本机自动进入工作台与内置登录自动抓 Cookie）。
+            - **`DouyinLivePulse_Portable_v${{ steps.ver.outputs.version }}_win64.zip`**：绿色免安装便携版，解压双击 `DouyinLivePulse.exe` 即可运行。
+
+            > 提示：如需录制直播视频，请确保系统已安装 `ffmpeg` 或在应用内「录制偏好」指定 `ffmpeg.exe` 路径。
+          files: |
+            release/DouyinLivePulse_Setup_v*.exe
+            release/DouyinLivePulse_Portable_v*.zip

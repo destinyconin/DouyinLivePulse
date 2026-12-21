@@ -1,0 +1,24 @@
+{
+  "name": "抖韵直播看板 · Douyin Live Pulse",
+  "short_name": "抖韵看板",
+  "description": "多房间抖音与 TikTok 直播实时监控、精准音浪与 PK/小黄车复盘、24h 后台无损录制",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FAF9F5",
+  "theme_color": "#FAF9F5",
+  "icons": [
+    {
+      "src": "/assets/icon.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

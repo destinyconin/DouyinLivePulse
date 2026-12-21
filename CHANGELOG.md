@@ -1,5 +1,29 @@
 # Changelog
 
+## [v4.6.0] - 2026-12-21
+
+### 修复与数据校准
+- **彻底修复多人团战 PK（1v3 / 3v1 / 2v2 / 3v3）计分与胜负判定错误**：
+  - 修复抖音多人团战下 `multi_pk_team_id = 0` 时 `PKTracker._recompute_match` 退化为 `N人混战`、仅比对个人分或误将我方队友列入对手导致胜负错判的问题（例如 `1v3 团战` 对方三人总分高于我方却误记为胜）；
+  - 新增 `resolve_multi_pk_teams` 队伍聚类算法（优先 `team_id`，其次 `multi_pk_team_rank`，再次 `multi_pk_team_score` 汇总与平局子集和拆分），并完整解析 `LinkMicMethod` / `LinkMicBattleFinish` / SSR / `LinkmicUIMessage` 中的 `multi_pk_team_rank`、`battle_rank`、`arena_battle_bar` 与 `team_id`；
+  - `LinkMicBattleFinish` 与 `Database.upsert_pk_battle` 结算采信权威终分（支持偷塔/扣分卡），新增数据库幂等迁移 `_repair_historical_team_pk_battles` 自动修复历史错判记录。
+- **全站商品榜单采集 444/429 风控自动熔断冷却（[app/product_boards.py](app/product_boards.py)）**：
+  - 降低并发至 4 线程并补充房间级 `Referer` 与请求抖动，命中 3 次 HTTP 444/403/429 立即熔断并自动进入 30~60 分钟冷却（保留历史有效商品缓存），避免每 10 分钟高频重试重置风控封禁。
+- **高光打点偏移关联、大文件封装竞态与 TikTok 辅助校准**：
+  - 修复 `LiveAnalyticsEngine.record_timeline_event` 未读取 `get_recording_offset` 导致 `rec_id`/`rec_offset_sec` 恒为空的问题；
+  - 修复 `FFmpegRecorder` 大文件重封装超时与停机未等待封装完成导致的截断风险，修复异常重启后 `Database._init_schema` 误删 `.recording.ts` 录制记录的问题（改为秒级保留 `.ts` 并在后台无损封装回 MP4）；
+  - 修复 `TikTokLiveMonitorSession._aux_task` 未传入 TikTok Cookie 与未同步粉丝数的问题。
+
+### 新增功能与体验重构
+- **手机端 PWA 防左右晃动 & 监控工作台全面重构**：
+  - 新增 `frontend/manifest.json`、`/manifest.json` 与 `/apple-touch-icon.png` 路由、viewport 防缩放锁、安全区适配与全层级 `overflow-x: hidden; overscroll-behavior-x: none`，解决添加到手机桌面后打开左右晃动问题；
+  - 「实时监控」升级为吸顶标签化工作台（`📋 综合看板` / `🏆 当场贡献榜` / `💬 互动流` / `⚔ PK 战况` / `🛒 小黄车` / `📊 趋势洞察`），桌面端默认同屏左流右榜，手机端顶部横向滑动切房 + 一键切换当场贡献榜，告别漫长下拉。
+- **云端录像下载全链路提速 & 高光跳转切片**：
+  - 服务器开启 Linux 内核 TCP BBR + `fq` 与 64MB 缓冲，优化 Nginx 异步线程零拷贝直出（`aio threads` / `directio` / `output_buffers 4 2m` / 3600s 超时）；
+  - 新增 24 小时免 Cookie 签名直链（`GET /api/recordings/{rec_id}/direct_link`）支持 IDM / Aria2 / 迅雷 16 线程下载；前端内置 8 线程并行 HTTP Range 直写硬盘极速下载器与播放器高光节点（`GET /api/recordings/{rec_id}/highlights`）一键跳转切片。
+- **Windows 桌面端 `.exe` 安装包与 GitHub Actions 自动发布**：
+  - 修复 `app/main.py` 桌面模式 `DesktopApi` 多租户适配与本机自动鉴权，更新 `build/douyin_live.spec`、`build/installer.iss`、`build/build_all.ps1`，新增 `.github/workflows/build-windows.yml` 自动构建并发布 `.exe` 安装包至 GitHub Releases。
+
 ## [v4.1.0] - 2026-12-15
 
 ### 新增功能

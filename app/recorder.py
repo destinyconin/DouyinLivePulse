@@ -309,7 +309,10 @@ class FFmpegRecorder:
         cmd.append(str(tmp_out))
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=300, creationflags=creation_flags)
+            # Scale timeout with file size: faststart rewrites the whole file (2 passes) — 8 GB 3h recordings need >300s on slow disks
+            size_gb = ts_path.stat().st_size / (1024 ** 3)
+            remux_timeout = int(max(300, 300 + size_gb * 90))
+            proc = subprocess.run(cmd, capture_output=True, timeout=remux_timeout, creationflags=creation_flags)
             if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 os.replace(str(tmp_out), str(mp4_path))
                 ts_path.unlink(missing_ok=True)
@@ -318,7 +321,7 @@ class FFmpegRecorder:
                 tmp_out.unlink(missing_ok=True)
             # Retry without -bsf:a in case audio stream is not ADTS AAC
             cmd2 = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
-            proc2 = subprocess.run(cmd2, capture_output=True, timeout=300, creationflags=creation_flags)
+            proc2 = subprocess.run(cmd2, capture_output=True, timeout=remux_timeout, creationflags=creation_flags)
             if proc2.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 os.replace(str(tmp_out), str(mp4_path))
                 ts_path.unlink(missing_ok=True)
@@ -454,6 +457,19 @@ class FFmpegRecorder:
             if self._proc is proc:
                 self._proc = None
         return {"ok": True, "status": self.status()}
+
+    def is_finalizing(self) -> bool:
+        """True while the watcher thread is still remuxing/saving the last segment."""
+        t = getattr(self, "_monitor_thread", None)
+        return bool(t is not None and t.is_alive())
+
+    def wait_finalized(self, timeout: float = 240.0) -> bool:
+        """Block until TS->MP4 remux + DB finish callback complete (used on graceful shutdown)."""
+        t = getattr(self, "_monitor_thread", None)
+        if t is None or t is threading.current_thread():
+            return True
+        t.join(timeout=max(0.0, float(timeout)))
+        return not t.is_alive()
 
     def status(self) -> dict[str, Any]:
         with self._lock:

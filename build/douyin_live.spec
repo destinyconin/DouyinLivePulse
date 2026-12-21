@@ -21,11 +21,24 @@ hiddenimports = [
     "app",
     "app.main",
     "app.config",
+    "app.tenant_config",
+    "app.database",
     "app.paths",
     "app.live_engine",
+    "app.tiktok_engine",
+    "app.pk_tracker",
+    "app.ecom_tracker",
+    "app.analytics_engine",
+    "app.short_video",
+    "app.product_boards",
+    "app.product_analyzer",
+    "app.qr_login",
     "app.recorder",
     "app.stats_aggregator",
     "app.web_server",
+    "sqlite3",
+    "zoneinfo",
+    "tzdata",
     "websocket",
     "google.protobuf",
     "google.protobuf.json_format",
@@ -41,10 +54,26 @@ hiddenimports = [
     "frozenlist",
     "aiosignal",
     "propcache",
+    "PIL",
+    "PIL.Image",
+    "pillow_heif",
+    "qrcode",
+    "TikTokLive",
 ]
 
-# Collect native runtime packages required by WebView2 (pywebview) and Chrome TLS (curl_cffi)
-for pkg in ("webview", "pythonnet", "clr_loader", "curl_cffi", "certifi", "cffi"):
+# Collect native/data runtime packages required by WebView2 (pywebview), Chrome TLS (curl_cffi),
+# timezone DB (tzdata), HEIC decoding (pillow_heif), and TikTokLive
+for pkg in (
+    "webview",
+    "pythonnet",
+    "clr_loader",
+    "curl_cffi",
+    "certifi",
+    "cffi",
+    "tzdata",
+    "pillow_heif",
+    "TikTokLive",
+):
     try:
         d, b, h = collect_all(pkg)
         datas += d

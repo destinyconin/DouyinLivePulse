@@ -1075,13 +1075,16 @@ class TikTokRoomSession:
                         if now_t - last_rest >= 25.0:
                             last_rest = now_t
                             try:
-                                ri = await asyncio.to_thread(fetch_tiktok_room_info, self.unique_id, 10)
+                                cur_tt_ck = self._get_tiktok_cookie()
+                                ri = await asyncio.to_thread(fetch_tiktok_room_info, self.unique_id, 10, cur_tt_ck)
                                 if int(ri.get("room_status") or 0) == 4:
                                     ended_evt.set()
                                     await client.disconnect()
                                     return
                                 if ri.get("stream_urls", {}).get("default"):
                                     self._stream_urls = ri["stream_urls"]
+                                if ri.get("follower_count", 0) > 0:
+                                    self.analytics.ingest_anchor_intro(int(ri["follower_count"]), display_id=self.unique_id)
                                 if ri.get("current_viewers", 0) > 0 or ri.get("total_viewers", 0) > 0:
                                     self.stats.record_viewer_stats(
                                         current=ri.get("current_viewers") or None,

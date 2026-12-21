@@ -319,6 +319,15 @@ class LiveAnalyticsEngine:
         persist: bool = True,
     ) -> dict[str, Any]:
         now = time.time()
+        rec_id_v: int | None = None
+        rec_off_v = -1
+        if self._get_recording_offset is not None:
+            try:
+                rid_raw, off_raw = self._get_recording_offset()
+                if rid_raw is not None and int(off_raw) >= 0:
+                    rec_id_v, rec_off_v = int(rid_raw), int(off_raw)
+            except Exception:
+                pass
         ev = {
             "ts": round(now, 2),
             "time_str": datetime.fromtimestamp(now, BJ_TZ).strftime("%H:%M:%S"),
@@ -326,8 +335,8 @@ class LiveAnalyticsEngine:
             "label": label[:48],
             "detail": detail[:140],
             "viewers": int(viewers or self._last_viewer_val or 0),
-            "rec_id": None,
-            "rec_offset_sec": -1,
+            "rec_id": rec_id_v,
+            "rec_offset_sec": rec_off_v,
         }
         with self._lock:
             self.timeline_events.append(ev)

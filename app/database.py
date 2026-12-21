@@ -377,8 +377,25 @@ class Database:
             # Mark any leftover 'recording' rows from an unclean previous crash as completed/failed cleanly
             rows = conn.execute("SELECT id, file_path, started_at FROM recordings WHERE status='recording'").fetchall()
             now = time.time()
+            bg_remux_jobs: list[tuple[int, Path, Path]] = []
             for r in rows:
                 p = Path(r["file_path"])
+                ts_temp = p.with_suffix(".recording.ts")
+                if not p.is_file() and ts_temp.is_file() and ts_temp.stat().st_size > 0:
+                    # Interrupted MP4 capture (crash / restart mid-remux): keep the playable TS immediately,
+                    # then losslessly remux it to MP4 in a background thread (never blocks server startup).
+                    fallback_ts = p.with_suffix(".ts")
+                    try:
+                        ts_temp.replace(fallback_ts)
+                        conn.execute(
+                            "UPDATE recordings SET file_path=?, filename=?, fmt='ts' WHERE id=?",
+                            (str(fallback_ts), fallback_ts.name, r["id"]),
+                        )
+                        if p.suffix.lower() == ".mp4":
+                            bg_remux_jobs.append((int(r["id"]), fallback_ts, p))
+                        p = fallback_ts
+                    except Exception:
+                        pass
                 if p.is_file() and p.stat().st_size > 0:
                     sz = p.stat().st_size
                     dur = max(1, int(p.stat().st_mtime - float(r["started_at"] or now)))
@@ -403,6 +420,8 @@ class Database:
                     "UPDATE pk_battles SET status='finished', result=?, ended_at=?, duration_sec=CASE WHEN duration_sec>0 THEN duration_sec ELSE ? END WHERE id=?",
                     (res, end_ts, dur_s, pr["id"]),
                 )
+            # Idempotently repair historical multi-anchor team PK battles that had multi_pk_team_id=0
+            self._repair_historical_team_pk_battles(conn)
             # Close any stale open monitor_sessions left over from an unclean shutdown (ended_at=0)
             stale_ms = conn.execute(
                 "SELECT id, started_at, uptime_sec FROM monitor_sessions WHERE ended_at=0 AND started_at < ?",
@@ -417,6 +436,26 @@ class Database:
                 end_ts = max(float(ms["started_at"] or now), end_ts)
                 conn.execute("UPDATE monitor_sessions SET ended_at=? WHERE id=?", (end_ts, ms["id"]))
             conn.commit()
+        for job in bg_remux_jobs:
+            threading.Thread(target=self._bg_remux_recovered, args=job, name=f"RecoverRemux-{job[0]}", daemon=True).start()
+
+    def _bg_remux_recovered(self, rec_id: int, ts_path: Path, mp4_path: Path) -> None:
+        """Losslessly remux a crash-recovered .ts recording back into faststart MP4, then repoint the DB row."""
+        try:
+            from app.paths import detect_ffmpeg_binary
+            from app.recorder import FFmpegRecorder
+            ff = detect_ffmpeg_binary("")
+            if not ff or not ts_path.is_file():
+                return
+            if FFmpegRecorder._remux_ts_to_mp4(ff, ts_path, mp4_path) and mp4_path.is_file():
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE recordings SET file_path=?, filename=?, fmt='mp4', size_bytes=? WHERE id=?",
+                        (str(mp4_path), mp4_path.name, mp4_path.stat().st_size, int(rec_id)),
+                    )
+                    conn.commit()
+        except Exception:
+            pass
 
     def get_user_recordings_dir(self, user_id: int) -> Path:
         d = (self.recordings_root / f"user_{int(user_id)}").resolve()
@@ -568,6 +607,16 @@ class Database:
     def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM users WHERE id=? LIMIT 1", (int(user_id),)).fetchone()
+            return self._row_to_user_public(row) if row else None
+
+    def get_primary_admin_user(self) -> dict[str, Any] | None:
+        """Return the primary active admin user (used by local single-machine Desktop .exe mode)."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE role='admin' AND is_active=1 ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM users WHERE is_active=1 ORDER BY id ASC LIMIT 1").fetchone()
             return self._row_to_user_public(row) if row else None
 
     def delete_session(self, token: str) -> None:
@@ -1378,6 +1427,69 @@ class Database:
             for r in rows
         ]
 
+    def get_recording_time_highlights(self, user_id: int, rec_id: int) -> list[dict[str, Any]]:
+        """
+        Build jump-to highlight chips for a recording by aligning timeline events & PK battles of the same
+        room that happened within [recording.started_at, recording.ended_at] (works for historical recordings too).
+        """
+        uid = int(user_id)
+        rid = int(rec_id)
+        with self._lock, self._connect() as conn:
+            rec = conn.execute(
+                "SELECT live_id, started_at, ended_at, duration_sec, status FROM recordings WHERE id=? AND user_id=? LIMIT 1",
+                (rid, uid),
+            ).fetchone()
+            if not rec:
+                return []
+            st = float(rec["started_at"] or 0.0)
+            en = float(rec["ended_at"] or 0.0)
+            if en <= st:
+                en = st + max(int(rec["duration_sec"] or 0), 0) if rec["status"] != "recording" else time.time()
+            lid = str(rec["live_id"] or "")
+            ev_rows = conn.execute(
+                """
+                SELECT ts, kind, label, detail, viewers FROM room_timeline_events
+                WHERE user_id=? AND live_id=? AND ts >= ? AND ts <= ?
+                ORDER BY ts ASC LIMIT 200
+                """,
+                (uid, lid, st, en),
+            ).fetchall()
+            pk_rows = conn.execute(
+                """
+                SELECT started_at, ended_at, mode_label, opponent_name, self_score, opponent_score, result
+                FROM pk_battles
+                WHERE user_id=? AND live_id=? AND started_at >= ? AND started_at <= ?
+                ORDER BY started_at ASC LIMIT 120
+                """,
+                (uid, lid, st - 5, en),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in ev_rows:
+            ts = float(r["ts"])
+            out.append({
+                "offset_sec": max(0, int(ts - st)),
+                "time_str": datetime.fromtimestamp(ts, BJ_TZ).strftime("%H:%M:%S"),
+                "kind": r["kind"],
+                "label": r["label"],
+                "detail": r["detail"],
+                "viewers": int(r["viewers"] or 0),
+            })
+        res_cn = {"win": "胜", "lose": "负", "draw": "平"}
+        for r in pk_rows:
+            ts = float(r["started_at"])
+            pk_dur = max(0, int(float(r["ended_at"] or ts) - ts))
+            out.append({
+                "offset_sec": max(0, int(ts - st)),
+                "time_str": datetime.fromtimestamp(ts, BJ_TZ).strftime("%H:%M:%S"),
+                "kind": "pk",
+                "label": f"⚔ {r['mode_label'] or 'PK'} {res_cn.get(r['result'] or '', '')}".strip(),
+                "detail": f"vs {r['opponent_name'] or '对手'} · {int(r['self_score'] or 0):,} : {int(r['opponent_score'] or 0):,}",
+                "viewers": 0,
+                "duration_sec": min(600, pk_dur) if pk_dur > 0 else 300,
+            })
+        out.sort(key=lambda x: x["offset_sec"])
+        return out
+
     # ---------- Short-Video Analytics Reports ----------
 
     def save_short_video_report(
@@ -1830,8 +1942,16 @@ class Database:
                         THEN excluded.opponent_name
                         ELSE pk_battles.opponent_name
                     END,
-                    self_score = MAX(pk_battles.self_score, excluded.self_score),
-                    opponent_score = MAX(pk_battles.opponent_score, excluded.opponent_score),
+                    self_score = CASE
+                        WHEN excluded.status = 'finished' AND (excluded.self_score > 0 OR excluded.opponent_score > 0)
+                        THEN excluded.self_score
+                        ELSE MAX(pk_battles.self_score, excluded.self_score)
+                    END,
+                    opponent_score = CASE
+                        WHEN excluded.status = 'finished' AND (excluded.self_score > 0 OR excluded.opponent_score > 0)
+                        THEN excluded.opponent_score
+                        ELSE MAX(pk_battles.opponent_score, excluded.opponent_score)
+                    END,
                     status = excluded.status,
                     result = excluded.result,
                     duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE pk_battles.duration_sec END,
@@ -1866,6 +1986,96 @@ class Database:
             ).fetchone()
             conn.commit()
             return int(row["id"]) if row else 0
+
+    def _repair_historical_team_pk_battles(self, conn: sqlite3.Connection) -> int:
+        """
+        Idempotently repair historical multi-anchor team PK battles (1v3 / 3v1 / 2v2 / 3v3)
+        that were previously classified as 'N人混战' when Douyin sent multi_pk_team_id = 0.
+        """
+        try:
+            from app.pk_tracker import resolve_multi_pk_teams
+        except Exception:
+            return 0
+        rows = conn.execute(
+            "SELECT id, anchor_id, mode_label, opponent_id, opponent_name, self_score, opponent_score, status, result, participants_json FROM pk_battles WHERE participants_json != '[]'"
+        ).fetchall()
+        repaired = 0
+        for r in rows:
+            try:
+                parts = json.loads(r["participants_json"] or "[]")
+            except Exception:
+                continue
+            if not isinstance(parts, list) or len(parts) <= 2:
+                continue
+            self_p = next((p for p in parts if isinstance(p, dict) and p.get("is_self")), None)
+            if self_p is None and r["anchor_id"]:
+                self_p = next((p for p in parts if isinstance(p, dict) and str(p.get("uid") or "") == str(r["anchor_id"])), None)
+                if self_p is not None:
+                    self_p["is_self"] = True
+            dict_parts = [p for p in parts if isinstance(p, dict)]
+            team_res = resolve_multi_pk_teams(dict_parts, self_p)
+            if team_res is None:
+                continue
+            my_team = team_res["my_team"]
+            opp_team = team_res["opp_team"]
+            my_ids = {id(x) for x in my_team}
+            side_changed = False
+            for p in dict_parts:
+                want_side = "self" if id(p) in my_ids else "opp"
+                if p.get("team_side") != want_side:
+                    p["team_side"] = want_side
+                    side_changed = True
+            new_mode = str(team_res["mode_label"])
+            new_ss = int(team_res["self_score"])
+            new_os = int(team_res["opponent_score"])
+            opp_names = [
+                str(p.get("nickname") or "") or (f"主播#{str(p.get('uid') or '')[-4:]}" if p.get("uid") else "主播")
+                for p in opp_team
+            ]
+            new_opp_name = " / ".join(opp_names) if opp_names else str(r["opponent_name"] or "未知对手")
+            new_opp_id = ",".join(str(p.get("uid") or "") for p in opp_team if p.get("uid")) or str(r["opponent_id"] or "")
+            if r["status"] in ("finished", "punish"):
+                pkr = int((self_p or {}).get("pk_result") or 0)
+                if pkr in (1, 2, 3):
+                    new_res = {1: "win", 2: "lose", 3: "draw"}[pkr]
+                elif new_ss > new_os:
+                    new_res = "win"
+                elif new_ss < new_os:
+                    new_res = "lose"
+                else:
+                    new_res = "draw"
+            else:
+                new_res = str(r["result"] or "live")
+
+            dict_parts.sort(key=lambda x: (0 if x.get("is_self") else (1 if x.get("team_side") == "self" else 2), -int(x.get("score") or 0)))
+            if (
+                side_changed
+                or r["mode_label"] != new_mode
+                or int(r["self_score"] or 0) != new_ss
+                or int(r["opponent_score"] or 0) != new_os
+                or r["opponent_name"] != new_opp_name
+                or r["opponent_id"] != new_opp_id
+                or r["result"] != new_res
+            ):
+                conn.execute(
+                    """
+                    UPDATE pk_battles
+                    SET mode_label=?, opponent_id=?, opponent_name=?, self_score=?, opponent_score=?, result=?, participants_json=?
+                    WHERE id=?
+                    """,
+                    (
+                        new_mode,
+                        new_opp_id,
+                        new_opp_name,
+                        new_ss,
+                        new_os,
+                        new_res,
+                        json.dumps(dict_parts, ensure_ascii=False),
+                        int(r["id"]),
+                    ),
+                )
+                repaired += 1
+        return repaired
 
     def get_room_pk_battles(
         self,
@@ -1915,6 +2125,13 @@ class Database:
             dur = int(r["duration_sec"] or 0)
             if dur <= 0 and en_ts > st_ts > 0:
                 dur = int(en_ts - st_ts)
+            anchor_lbl = r["anchor_name"] or f"直播间 {lid}"
+            teammates = [
+                str(p.get("nickname") or "")
+                for p in parts
+                if isinstance(p, dict) and p.get("team_side") == "self" and not p.get("is_self") and p.get("nickname")
+            ]
+            self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
             out.append({
                 "id": int(r["id"]),
                 "match_no": total - idx,
@@ -1923,7 +2140,9 @@ class Database:
                 "mode_label": r["mode_label"] or "1v1 PK",
                 "theme": r["theme"] or "",
                 "anchor_id": r["anchor_id"] or "",
-                "anchor_name": r["anchor_name"] or f"直播间 {lid}",
+                "anchor_name": anchor_lbl,
+                "self_team_label": self_team_label,
+                "teammates": teammates,
                 "opponent_id": r["opponent_id"] or "",
                 "opponent_name": r["opponent_name"] or "未知对手",
                 "self_score": ss,

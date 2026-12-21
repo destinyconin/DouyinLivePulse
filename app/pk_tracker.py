@@ -17,6 +17,7 @@ Every PK match is tracked separately by battle_id and persisted to SQLite (pk_ba
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from datetime import datetime
@@ -34,6 +35,126 @@ def _clean_name(name: Any) -> str:
 def _valid_name(name: str) -> bool:
     s = _clean_name(name)
     return bool(s) and s not in ("系统", "匿名用户", "未知对手", "等待识别对手") and not s.startswith("主播#")
+
+
+def resolve_multi_pk_teams(
+    parts: list[dict[str, Any]],
+    self_p: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    Partition >2 PK participants into self team vs rival team(s).
+    Handles Douyin 1v3 / 3v1 / 2v2 / 3v3 team battles even when BattleUserInfo.multi_pk_team_id == 0
+    by leveraging multi_pk_team_rank and multi_pk_team_score (team_score).
+    Returns None when the match is a true individual Free-For-All (N人混战).
+    """
+    if len(parts) <= 2 or self_p is None:
+        return None
+
+    my_team: list[dict[str, Any]] = []
+    opp_all: list[dict[str, Any]] = []
+
+    # 1. Explicit team_id > 0
+    team_ids = {int(p.get("team_id") or 0) for p in parts if int(p.get("team_id") or 0) > 0}
+    self_tid = int(self_p.get("team_id") or 0)
+    if len(team_ids) >= 2 and self_tid > 0:
+        my_team = [p for p in parts if int(p.get("team_id") or 0) == self_tid]
+        opp_all = [p for p in parts if int(p.get("team_id") or 0) != self_tid]
+
+    # 2. Explicit multi_pk_team_rank > 0 (when two teams have distinct ranks 1 vs 2)
+    if not (my_team and opp_all):
+        team_ranks = {int(p.get("team_rank") or 0) for p in parts if int(p.get("team_rank") or 0) > 0}
+        self_tr = int(self_p.get("team_rank") or 0)
+        if len(team_ranks) >= 2 and self_tr > 0:
+            my_team = [p for p in parts if int(p.get("team_rank") or 0) == self_tr]
+            opp_all = [p for p in parts if int(p.get("team_rank") or 0) != self_tr]
+
+    # 3. multi_pk_team_score (team_score) grouping (Douyin often leaves multi_pk_team_id = 0 in 1v3/2v2/3v3)
+    if not (my_team and opp_all):
+        has_agg_team_score = any(int(p.get("team_score") or 0) > int(p.get("score") or 0) for p in parts)
+        nonzero_tsc = {int(p.get("team_score") or 0) for p in parts if int(p.get("team_score") or 0) > 0}
+        distinct_tsc = {int(p.get("team_score") or 0) for p in parts}
+        is_team = has_agg_team_score or (bool(nonzero_tsc) and len(distinct_tsc) <= 2)
+        if not is_team:
+            return None
+
+        self_sc = int(self_p.get("score") or 0)
+        self_tsc = int(self_p.get("team_score") or 0)
+        same_tsc = [p for p in parts if int(p.get("team_score") or 0) == self_tsc]
+        if 0 < len(same_tsc) < len(parts):
+            my_team = same_tsc
+            my_ids = {id(x) for x in my_team}
+            opp_all = [p for p in parts if id(p) not in my_ids]
+        elif len(same_tsc) == len(parts) and self_tsc > 0:
+            # Exact tie where both teams share the same non-zero team_score: solve via subset-sum of individual scores
+            others = [p for p in parts if p is not self_p]
+            best_sub: tuple[dict[str, Any], ...] | None = None
+            best_balance = 999
+            for r_len in range(0, len(others)):
+                for comb in itertools.combinations(others, r_len):
+                    if self_sc + sum(int(x.get("score") or 0) for x in comb) == self_tsc:
+                        comb_ids = {id(x) for x in comb}
+                        rem_sum = sum(int(x.get("score") or 0) for x in others if id(x) not in comb_ids)
+                        if rem_sum == self_tsc:
+                            bal = abs((1 + r_len) - (len(others) - r_len))
+                            if bal < best_balance:
+                                best_balance = bal
+                                best_sub = comb
+            if best_sub is not None:
+                my_team = [self_p] + list(best_sub)
+                my_ids = {id(x) for x in my_team}
+                opp_all = [p for p in parts if id(p) not in my_ids]
+
+    if not (my_team and opp_all):
+        return None
+
+    self_team_score = max(
+        max((int(p.get("team_score") or 0) for p in my_team), default=0),
+        sum(int(p.get("score") or 0) for p in my_team),
+    )
+
+    # Check if opp_all is a single rival team (standard 2-team battle) or multiple rival teams (3+ team battle)
+    opp_tids = {int(p.get("team_id") or 0) for p in opp_all if int(p.get("team_id") or 0) > 0}
+    opp_tscs = {int(p.get("team_score") or 0) for p in opp_all if int(p.get("team_score") or 0) > 0}
+    rival_groups: list[list[dict[str, Any]]] = []
+    if len(opp_tids) >= 2:
+        by_tid: dict[int, list[dict[str, Any]]] = {}
+        for p in opp_all:
+            by_tid.setdefault(int(p.get("team_id") or 0), []).append(p)
+        rival_groups = list(by_tid.values())
+    elif len(opp_tscs) >= 2:
+        by_tsc: dict[int, list[dict[str, Any]]] = {}
+        for p in opp_all:
+            by_tsc.setdefault(int(p.get("team_score") or 0), []).append(p)
+        rival_groups = list(by_tsc.values())
+    else:
+        rival_groups = [opp_all]
+
+    if len(rival_groups) == 1:
+        opp_team_score = max(
+            max((int(p.get("team_score") or 0) for p in opp_all), default=0),
+            sum(int(p.get("score") or 0) for p in opp_all),
+        )
+        mode_label = f"{len(my_team)}v{len(opp_all)} 团战"
+    else:
+        group_scores = [
+            max(
+                max((int(p.get("team_score") or 0) for p in grp), default=0),
+                sum(int(p.get("score") or 0) for p in grp),
+            )
+            for grp in rival_groups
+        ]
+        opp_team_score = max(group_scores, default=0)
+        mode_label = f"{1 + len(rival_groups)}队团战"
+
+    my_sorted = sorted(my_team, key=lambda x: (0 if x is self_p else 1, -int(x.get("score") or 0)))
+    opp_sorted = sorted(opp_all, key=lambda x: -int(x.get("score") or 0))
+    return {
+        "mode_label": mode_label,
+        "my_team": my_sorted,
+        "opp_team": opp_sorted,
+        "self_score": self_team_score,
+        "opponent_score": opp_team_score,
+    }
 
 
 class PKTracker:
@@ -107,6 +228,9 @@ class PKTracker:
                                     "display_id": str(p.get("display_id") or ""),
                                     "room_id": str(p.get("room_id") or ""),
                                     "team_id": int(p.get("team_id") or 0),
+                                    "team_rank": int(p.get("team_rank") or 0),
+                                    "battle_rank": int(p.get("battle_rank") or 0),
+                                    "team_side": str(p.get("team_side") or ""),
                                     "score": int(p.get("score") or 0),
                                     "team_score": int(p.get("team_score") or 0),
                                     "pk_result": int(p.get("pk_result") or 0),
@@ -249,7 +373,11 @@ class PKTracker:
                     if changed:
                         if rec.get("status") == "finished":
                             # For already-finished matches, ONLY refresh opponent_name & participants without altering scores/results!
-                            opp_parts = [p for p in rec["participants_map"].values() if not p.get("is_self")]
+                            opp_parts = [
+                                p for p in rec["participants_map"].values()
+                                if (p.get("team_side") == "opp") or (not p.get("team_side") and not p.get("is_self"))
+                            ]
+                            opp_parts.sort(key=lambda x: -int(x.get("score") or 0))
                             if opp_parts:
                                 rec["opponent_name"] = " / ".join(
                                     p["nickname"] or f"主播#{p['uid'][-4:]}" for p in opp_parts
@@ -366,6 +494,9 @@ class PKTracker:
             "display_id": info.get("display_id", ""),
             "room_id": room_id or info.get("room_id", ""),
             "team_id": 0,
+            "team_rank": 0,
+            "battle_rank": 0,
+            "team_side": "",
             "score": 0,
             "team_score": 0,
             "pk_result": 0,
@@ -512,26 +643,22 @@ class PKTracker:
 
         others = [p for p in parts if not p["is_self"]]
         if len(parts) > 2:
-            team_ids = {p["team_id"] for p in parts if p.get("team_id", 0) > 0}
-            if len(team_ids) >= 2 and self_p and self_p.get("team_id", 0) > 0:
-                self_tid = self_p["team_id"]
-                my_team = [p for p in parts if p.get("team_id") == self_tid]
-                opp_team = [p for p in parts if p.get("team_id") != self_tid]
-                rec["mode_label"] = f"{len(my_team)}v{len(opp_team)} 团战"
-                self_team_score = max(
-                    max((int(p.get("team_score") or 0) for p in my_team), default=0),
-                    sum(int(p.get("score") or 0) for p in my_team),
-                )
-                opp_team_score = max(
-                    max((int(p.get("team_score") or 0) for p in opp_team), default=0),
-                    sum(int(p.get("score") or 0) for p in opp_team),
-                )
-                rec["self_score"] = self_team_score
-                rec["opponent_score"] = opp_team_score
+            team_res = resolve_multi_pk_teams(parts, self_p)
+            if team_res is not None:
+                my_team = team_res["my_team"]
+                opp_team = team_res["opp_team"]
+                my_ids = {id(x) for x in my_team}
+                for p in parts:
+                    p["team_side"] = "self" if id(p) in my_ids else "opp"
+                rec["mode_label"] = team_res["mode_label"]
+                rec["self_score"] = int(team_res["self_score"])
+                rec["opponent_score"] = int(team_res["opponent_score"])
                 opp_names = [p["nickname"] or f"主播#{p['uid'][-4:]}" for p in opp_team]
                 rec["opponent_name"] = " / ".join(opp_names) if opp_names else "等待识别对手"
                 rec["opponent_id"] = ",".join(p["uid"] for p in opp_team if p.get("uid"))
             else:
+                for p in parts:
+                    p["team_side"] = "self" if p["is_self"] else "opp"
                 rec["mode_label"] = f"{len(parts)}人混战"
                 rec["self_score"] = int(self_p["score"]) if self_p else 0
                 opp_sorted = sorted(others, key=lambda x: -int(x.get("score") or 0))
@@ -541,6 +668,8 @@ class PKTracker:
                 rec["opponent_id"] = ",".join(p["uid"] for p in opp_sorted if p.get("uid"))
         else:
             # Standard 1v1 PK
+            for p in parts:
+                p["team_side"] = "self" if p["is_self"] else "opp"
             if rec["mode_label"] not in ("房内团战",):
                 rec["mode_label"] = "1v1 PK"
             if self_p is not None:
@@ -561,6 +690,7 @@ class PKTracker:
         if rec["status"] in ("punish", "finished"):
             ss = int(rec["self_score"] or 0)
             os_ = int(rec["opponent_score"] or 0)
+            is_team_mode = "团战" in str(rec.get("mode_label") or "")
             if self_p and int(self_p.get("pk_result") or 0) in (1, 2, 3):
                 # Douyin pk_result enum: 1=win, 2=lose, 3=draw
                 pr = int(self_p["pk_result"])
@@ -569,6 +699,8 @@ class PKTracker:
                 rec["result"] = "win"
             elif ss < os_:
                 rec["result"] = "lose"
+            elif is_team_mode and self_p and int(self_p.get("team_rank") or 0) in (1, 2) and len({int(p.get("team_rank") or 0) for p in parts if int(p.get("team_rank") or 0) > 0}) >= 2:
+                rec["result"] = "win" if int(self_p["team_rank"]) == 1 else "lose"
             else:
                 rec["result"] = "draw"
         else:
@@ -759,6 +891,10 @@ class PKTracker:
                     entry["nickname"] = nick
                 if s.get("team_id"):
                     entry["team_id"] = int(s["team_id"])
+                if s.get("team_rank"):
+                    entry["team_rank"] = int(s["team_rank"])
+                if s.get("battle_rank"):
+                    entry["battle_rank"] = int(s["battle_rank"])
                 if s.get("pk_result"):
                     entry["pk_result"] = int(s["pk_result"])
                 if s.get("contribute_count"):
@@ -911,6 +1047,10 @@ class PKTracker:
                     entry["team_id"] = int(p["team_id"])
                 if p.get("pk_result"):
                     entry["pk_result"] = int(p["pk_result"])
+            has_authoritative_finish_scores = any(
+                int(x.get("score") or 0) > 0 or int(x.get("team_score") or 0) > 0
+                for x in (scores or [])
+            )
             for s in (scores or []):
                 raw_uid = str(s.get("uid") or "").strip()
                 oid = str(s.get("open_id") or "").strip()
@@ -918,12 +1058,31 @@ class PKTracker:
                 if not (raw_uid or oid or rid):
                     continue
                 entry = self._canonical_participant(rec, raw_uid, oid, rid)
+                s_nick = _clean_name(s.get("nickname") or "")
+                if _valid_name(s_nick):
+                    entry["nickname"] = s_nick
+                    if self._register_anchor_locked(uid=raw_uid, nickname=s_nick, open_id=oid, room_id=rid):
+                        self._pending_updated = True
+                if s.get("team_id"):
+                    entry["team_id"] = int(s["team_id"])
+                if s.get("team_rank"):
+                    entry["team_rank"] = int(s["team_rank"])
+                if s.get("battle_rank"):
+                    entry["battle_rank"] = int(s["battle_rank"])
+                if s.get("pk_result"):
+                    entry["pk_result"] = int(s["pk_result"])
                 sc_val = max(0, int(s.get("score") or 0))
                 tsc_val = max(0, int(s.get("team_score") or 0))
-                if sc_val > 0 or entry["score"] == 0:
-                    entry["score"] = max(entry["score"], sc_val)
-                if tsc_val > 0:
-                    entry["team_score"] = max(entry["team_score"], tsc_val)
+                if has_authoritative_finish_scores:
+                    # Trust final authoritative LinkMicBattleFinish scores directly (respects PK steal/deduction props)
+                    entry["score"] = sc_val
+                    if tsc_val > 0 or entry["team_score"] == 0:
+                        entry["team_score"] = tsc_val
+                else:
+                    if sc_val > 0 or entry["score"] == 0:
+                        entry["score"] = max(entry["score"], sc_val)
+                    if tsc_val > 0:
+                        entry["team_score"] = max(entry["team_score"], tsc_val)
                 if s.get("top_contributors"):
                     entry["top_contributors"] = list(s["top_contributors"])[:3]
             self._finalize_match_internal(rec, announce=True)
@@ -991,24 +1150,38 @@ class PKTracker:
         parts_list = []
         self_mvp = None
         opp_mvp = None
+        self_team_names: list[str] = []
         for p in (rec.get("participants_map") or {}).values():
             top_c = list(p.get("top_contributors") or [])
-            if p.get("is_self") and top_c and self_mvp is None:
+            is_self_side = (p.get("team_side") == "self") or (not p.get("team_side") and bool(p.get("is_self", False)))
+            if is_self_side and top_c and (self_mvp is None or top_c[0].get("score", 0) > self_mvp.get("score", 0)):
                 self_mvp = top_c[0]
-            elif not p.get("is_self") and top_c and (opp_mvp is None or top_c[0].get("score", 0) > opp_mvp.get("score", 0)):
+            elif not is_self_side and top_c and (opp_mvp is None or top_c[0].get("score", 0) > opp_mvp.get("score", 0)):
                 opp_mvp = top_c[0]
+            p_nick = p.get("nickname") or (f"主播#{str(p.get('uid', ''))[-4:]}" if p.get("uid") else "主播")
+            if is_self_side:
+                self_team_names.append(p_nick)
             parts_list.append({
                 "uid": p.get("uid", ""),
-                "nickname": p.get("nickname") or (f"主播#{str(p.get('uid', ''))[-4:]}" if p.get("uid") else "主播"),
+                "open_id": p.get("open_id", ""),
+                "room_id": p.get("room_id", ""),
+                "nickname": p_nick,
                 "display_id": p.get("display_id", ""),
                 "team_id": int(p.get("team_id") or 0),
+                "team_rank": int(p.get("team_rank") or 0),
+                "battle_rank": int(p.get("battle_rank") or 0),
+                "team_side": p.get("team_side") or ("self" if p.get("is_self") else "opp"),
+                "pk_result": int(p.get("pk_result") or 0),
                 "score": int(p.get("score") or 0),
                 "team_score": int(p.get("team_score") or 0),
                 "is_self": bool(p.get("is_self", False)),
                 "top_contributors": top_c,
             })
-        parts_list.sort(key=lambda x: (0 if x["is_self"] else 1, -x["score"]))
-        opp_display_id = next((p["display_id"] for p in parts_list if not p["is_self"] and p.get("display_id")), "")
+        parts_list.sort(key=lambda x: (0 if x["is_self"] else (1 if x["team_side"] == "self" else 2), -x["score"]))
+        opp_display_id = next((p["display_id"] for p in parts_list if p["team_side"] != "self" and p.get("display_id")), "")
+        anchor_lbl = rec.get("anchor_name") or self._self_anchor_name
+        teammates = [p["nickname"] for p in parts_list if p["team_side"] == "self" and not p["is_self"]]
+        self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
 
         return {
             "id": int(rec.get("id") or 0),
@@ -1018,7 +1191,9 @@ class PKTracker:
             "mode_label": rec.get("mode_label") or "1v1 PK",
             "theme": rec.get("theme") or "",
             "anchor_id": rec.get("anchor_id") or self._self_anchor_id,
-            "anchor_name": rec.get("anchor_name") or self._self_anchor_name,
+            "anchor_name": anchor_lbl,
+            "self_team_label": self_team_label,
+            "teammates": teammates,
             "opponent_id": rec.get("opponent_id") or "",
             "opponent_name": rec.get("opponent_name") or "等待识别对手",
             "opponent_display_id": opp_display_id,

@@ -70,6 +70,9 @@ _LAST_SCAN_META: dict[str, Any] = {
     "hit_rooms": 0,
     "saved": 0,
     "need_login": False,
+    "waf_blocked": False,
+    "waf_cooldown_until": 0.0,
+    "waf_streak": 0,
 }
 _THREAD_LOCAL = threading.local()
 
@@ -593,24 +596,26 @@ def _extract_promo_tags(pr: dict[str, Any]) -> list[str]:
 def _scan_room_promotions(
     room: dict[str, Any],
     cookie: str,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, bool]:
     """
     Fetch the currently explaining product card (/live/promotions/pop/v3/) for one live room.
     - aid=6383 returns `promotions` (list) with exact `hot_atmosphere.sale_num` and web `detail_url`,
       but sets `min_price=-1`.
     - When `min_price <= 0`, pairs with aid=1128 to retrieve exact `min_price` & `regular_price` in fen.
-    Returns (products, need_login).
+    Returns (products, need_login, waf_blocked).
     """
     rid = str(room.get("room_id") or "").strip()
     aid = str(room.get("anchor_id") or "").strip()
     suid = str(room.get("sec_uid") or "").strip()
+    wrid = str(room.get("web_rid") or "").strip()
     if not _has_login_cookie(cookie):
-        return [], True
+        return [], True, False
     if not rid or not aid:
-        return [], False
+        return [], False, False
 
     auth = _get_thread_auth(cookie)
-    hdrs = {"referer": "https://live.douyin.com/", "accept": "application/json, text/plain, */*"}
+    referer = f"https://live.douyin.com/{wrid}" if wrid else "https://live.douyin.com/"
+    hdrs = {"referer": referer, "accept": "application/json, text/plain, */*"}
     pop_url = "https://live.douyin.com/live/promotions/pop/v3/"
 
     try:
@@ -629,13 +634,15 @@ def _scan_room_promotions(
             verify=False,
             timeout=7,
         )
+        if r6.status_code in (403, 429, 444):
+            return [], False, True
         if r6.status_code != 200 or not r6.text or not r6.text.strip().startswith("{"):
-            return [], False
+            return [], False, False
         j6 = r6.json()
         if not isinstance(j6, dict):
-            return [], False
+            return [], False, False
         if _is_login_required_payload(j6):
-            return [], True
+            return [], True, False
         raw_promos = j6.get("promotions") or (j6.get("data") or {}).get("promotions") or []
         if not raw_promos:
             single = j6.get("promotion") or (j6.get("data") or {}).get("promotion")
@@ -643,10 +650,10 @@ def _scan_room_promotions(
                 raw_promos = [single]
         promos = [p for p in raw_promos if isinstance(p, dict)]
         if not promos:
-            return [], False
+            return [], False, False
     except Exception as exc:
         logger.debug(f"pop/v3 aid=6383 err rid={rid}: {exc}")
-        return [], False
+        return [], False, False
 
     # Check if any card is missing exact fen price (aid=6383 commonly sends min_price=-1)
     need_price_lookup = any(
@@ -746,7 +753,7 @@ def _scan_room_promotions(
             "is_explaining": True,
             "updated_at": now_str,
         })
-    return out, False
+    return out, False, False
 
 
 def refresh_site_wide_product_boards(
@@ -773,6 +780,17 @@ def refresh_site_wide_product_boards(
 
     with _SITE_SCAN_LOCK:
         now = time.time()
+        waf_until = float(_LAST_SCAN_META.get("waf_cooldown_until") or 0.0)
+        if not force and now < waf_until:
+            return {
+                "ok": True,
+                "skipped": True,
+                "waf_cooldown": True,
+                "need_login": False,
+                "scanned_rooms": int(_LAST_SCAN_META.get("scanned_rooms") or 0),
+                "hit_rooms": int(_LAST_SCAN_META.get("hit_rooms") or 0),
+                "saved": int(_LAST_SCAN_META.get("saved") or 0),
+            }
         meta = db.get_site_ecom_meta() if (db is not None and hasattr(db, "get_site_ecom_meta")) else {}
         last_ts = max(float(_LAST_SCAN_META.get("ts") or 0.0), float(meta.get("last_scan_ts") or 0.0))
         if not force and meta.get("count_24h", 0) > 0 and (now - last_ts) < float(min_interval_sec):
@@ -798,26 +816,36 @@ def refresh_site_wide_product_boards(
             }
 
         login_failed = threading.Event()
+        waf_tripped = threading.Event()
+        waf_hits = 0
+        waf_lock = threading.Lock()
         scanned = 0
         hit_rooms = 0
         dedup: dict[str, dict[str, Any]] = {}
 
-        def _worker(rm: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
-            if login_failed.is_set():
-                return [], False
-            prods, req_login = _scan_room_promotions(rm, cookie)
+        def _worker(rm: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, bool]:
+            nonlocal waf_hits
+            if login_failed.is_set() or waf_tripped.is_set():
+                return [], False, False
+            time.sleep(0.15)
+            prods, req_login, is_waf = _scan_room_promotions(rm, cookie)
             if req_login:
                 login_failed.set()
-            return prods, req_login
+            if is_waf:
+                with waf_lock:
+                    waf_hits += 1
+                    if waf_hits >= 3:
+                        waf_tripped.set()
+            return prods, req_login, is_waf
 
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             futs = [pool.submit(_worker, rm) for rm in targets]
             for fut in as_completed(futs):
                 try:
-                    prods, req_login = fut.result()
+                    prods, req_login, is_waf = fut.result()
                 except Exception:
                     continue
-                if req_login:
+                if req_login or is_waf:
                     continue
                 scanned += 1
                 if prods:
@@ -852,29 +880,51 @@ def refresh_site_wide_product_boards(
 
         items = list(dedup.values())
         need_login = login_failed.is_set() and not items
+        waf_blocked = waf_tripped.is_set() and not items
         saved = 0
         if db is not None and items and hasattr(db, "upsert_site_ecom_products"):
             saved = db.upsert_site_ecom_products(items, scan_ts=time.time(), mark_others_not_explaining=True)
             _cache_delete("live_ecom_rooms")
 
-        _LAST_SCAN_META.update({
-            "ts": time.time() if (items or not need_login) else float(_LAST_SCAN_META.get("ts") or 0.0),
-            "scanned_rooms": scanned,
-            "hit_rooms": hit_rooms,
-            "saved": saved,
-            "need_login": need_login,
-        })
-        if need_login:
-            logger.warning("全站商品榜单采集跳过：当前抖音 Cookie 登录态已失效")
-        else:
-            logger.info(
-                f"全站商品榜单采集完成: 扫描官方带货榜 {scanned}/{len(targets)} 间，"
-                f"命中在讲商品 {hit_rooms} 间，去重入库 {saved} 品"
+        if waf_blocked:
+            streak = min(4, int(_LAST_SCAN_META.get("waf_streak") or 0) + 1)
+            cooldown_sec = min(3600, 1800 * streak)
+            _LAST_SCAN_META.update({
+                "ts": time.time(),
+                "scanned_rooms": scanned,
+                "hit_rooms": hit_rooms,
+                "saved": saved,
+                "need_login": False,
+                "waf_blocked": True,
+                "waf_streak": streak,
+                "waf_cooldown_until": time.time() + cooldown_sec,
+            })
+            logger.warning(
+                f"全站商品榜单采集触发风控限流 (HTTP 444/429，累计 {waf_hits} 次)，已立即熔断并冷却 {cooldown_sec // 60} 分钟（保留现有缓存商品库）"
             )
+        else:
+            _LAST_SCAN_META.update({
+                "ts": time.time() if (items or not need_login) else float(_LAST_SCAN_META.get("ts") or 0.0),
+                "scanned_rooms": scanned,
+                "hit_rooms": hit_rooms,
+                "saved": saved,
+                "need_login": need_login,
+                "waf_blocked": False,
+                "waf_streak": 0 if items else int(_LAST_SCAN_META.get("waf_streak") or 0),
+                "waf_cooldown_until": 0.0,
+            })
+            if need_login:
+                logger.warning("全站商品榜单采集跳过：当前抖音 Cookie 登录态已失效")
+            else:
+                logger.info(
+                    f"全站商品榜单采集完成: 扫描官方带货榜 {scanned}/{len(targets)} 间，"
+                    f"命中在讲商品 {hit_rooms} 间，去重入库 {saved} 品"
+                )
         return {
-            "ok": not need_login,
+            "ok": not need_login and not waf_blocked,
             "skipped": False,
             "need_login": need_login,
+            "waf_blocked": waf_blocked,
             "scanned_rooms": scanned,
             "hit_rooms": hit_rooms,
             "saved": saved,
@@ -915,7 +965,7 @@ def fetch_live_ecom_rooms_board(
             for fut in as_completed(fmap):
                 rm = fmap[fut]
                 try:
-                    prods, req_login = fut.result()
+                    prods, req_login, _waf = fut.result()
                     if req_login:
                         need_login = True
                     if prods:

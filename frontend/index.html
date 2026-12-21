@@ -2,10 +2,18 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="抖韵看板" />
+  <meta name="theme-color" id="metaThemeColor" content="#FAF9F5" />
+  <meta name="format-detection" content="telephone=no" />
   <title>抖韵直播看板 · Douyin Live Pulse</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.5.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.6.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -300,38 +308,110 @@
             </div>
           </div>
 
-          <!-- P0 Derived Business Metrics Strip (Douchacha-grade Live KPIs) -->
-          <div class="derived-kpi-strip" id="derivedKpiStrip">
-            <div class="dk-item" title="基于 Little 定律积分法估算的平均观看停留时长"><span>平均停留(估)</span><strong id="dkStay">-</strong></div>
-            <div class="dk-item" title="活跃互动人次（评论/点赞/关注/分享/送礼）÷ 场观"><span>互动率</span><strong id="dkInteract">0%</strong></div>
-            <div class="dk-item" title="基于 RoomIntro + SocialMessage 计算的本场精准净涨粉及转粉率"><span>精准涨粉 / 转粉率</span><strong id="dkFollow">+0 · 0%</strong></div>
-            <div class="dk-item" title="估算千次观看成交额 = 估算GMV ÷ 场观 × 1000"><span>GPM (千次成交)</span><strong class="text-accent" id="dkGpm">¥0.0</strong></div>
-            <div class="dk-item" title="单次观看 UV 价值 = 估算GMV ÷ 场观"><span>UV 价值</span><strong id="dkUv">¥0.00</strong></div>
-            <div class="dk-item" title="WRDS 实时监控的本场发放福袋次数与拉流状态"><span>福袋监控</span><strong id="dkLottery">0 场</strong></div>
+          <!-- Compact Live PK Alert Strip (visible on non-PK tabs whenever a PK is active) -->
+          <div class="pk-quick-banner hidden" id="pkQuickBanner" role="button" tabindex="0" title="点击立即切入 PK 战况面板">
+            <span class="badge badge-danger">● PK 进行中</span>
+            <span class="pk-qb-text" id="pkQuickBannerText">-</span>
+            <span class="pk-qb-cta">查看战况 →</span>
           </div>
 
-          <!-- Real-Time Dual-Track Trend Chart (Collapsible) -->
-          <div class="cl-card chart-card" id="liveTrendCard">
-            <div class="section-head" style="margin-bottom:8px">
-              <div class="head-inline">
-                <h3>实时热度趋势</h3>
-                <span class="sub-text">2s 采样在线与弹幕速率 · 每分钟沉淀入库</span>
+          <!-- Sticky Integrated Monitor Workbench Tabs (Zero Endless Scrolling to Contributor Board!) -->
+          <div class="mwb-tabs-bar" id="monitorWorkbenchBar" role="tablist" aria-label="监控工作台模块切换">
+            <button class="mwb-tab mwb-tab-desktop-only active" data-mwb="overview" role="tab">
+              <span>📋 综合看板</span>
+            </button>
+            <button class="mwb-tab" data-mwb="rank" role="tab">
+              <span>🏆 当场贡献榜</span>
+              <em class="mwb-badge" id="mwbRankCnt">0</em>
+            </button>
+            <button class="mwb-tab" data-mwb="feed" role="tab">
+              <span>💬 互动流</span>
+              <em class="mwb-badge" id="mwbFeedCnt">0</em>
+            </button>
+            <button class="mwb-tab" data-mwb="pk" role="tab">
+              <span>⚔ PK 战况</span>
+              <em class="mwb-badge" id="mwbPkCnt">0</em>
+            </button>
+            <button class="mwb-tab" data-mwb="ecom" role="tab">
+              <span>🛒 小黄车</span>
+              <em class="mwb-badge" id="mwbEcomCnt">0</em>
+            </button>
+            <button class="mwb-tab" data-mwb="insights" role="tab">
+              <span>📊 趋势洞察</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Primary Core Split: Live Feed + Contributor Ranklist (Right Below Sticky Tabs!) -->
+        <div class="monitor-bottom-grid" id="mwbCoreSplit">
+          <section class="cl-card stream-card" id="mwbFeedPanel">
+            <div class="stream-toolbar">
+              <div class="filter-tabs" id="filterTabs">
+                <button class="tab-pill active" data-tab="all">综合流</button>
+                <button class="tab-pill" data-tab="gift">礼物 · 焦点 <span class="tab-cnt" id="tabGiftFocusCnt">0</span></button>
+                <button class="tab-pill" data-tab="chat">弹幕</button>
+                <button class="tab-pill" data-tab="pk">PK</button>
+                <button class="tab-pill" data-tab="ecom">小黄车</button>
+                <button class="tab-pill" data-tab="member">进场</button>
+                <button class="tab-pill" data-tab="like">点赞</button>
               </div>
-              <div class="head-actions">
-                <div class="chart-legend">
-                  <span><i class="lg-dot dot-terracotta"></i>在线人数</span>
-                  <span><i class="lg-dot dot-teal"></i>弹幕速率 (条/分)</span>
+              <div class="toolbar-right">
+                <input id="searchInput" class="input-sm" type="text" placeholder="筛选关键词 / 昵称..." autocomplete="off" />
+                <button class="btn btn-ghost btn-xs" id="pauseBtn">暂停滚动</button>
+                <button class="btn btn-ghost btn-xs" id="exportBtn">导出 CSV</button>
+                <button class="btn btn-ghost btn-xs" id="clearBtn">清空</button>
+              </div>
+            </div>
+
+            <div class="stream-panes single-pane" id="streamPanes">
+              <div class="stream-pane main-pane">
+                <!-- Merged High-Value Focus Bar (shown inside 礼物 · 焦点 tab) -->
+                <div class="gift-focus-bar hidden" id="giftFocusBar">
+                  <div class="gift-focus-left">
+                    <span class="gift-focus-title">高价值焦点 · 礼物 &amp; 粉丝团</span>
+                    <div class="gift-subtabs" id="giftSubtabs">
+                      <button class="sub-pill active" data-gift-sub="all">全部焦点</button>
+                      <button class="sub-pill" data-gift-sub="gift">仅礼物</button>
+                      <button class="sub-pill" data-gift-sub="fansclub">仅粉丝团</button>
+                    </div>
+                  </div>
+                  <span class="mono-text" id="giftFocusMeta">礼物 0 件 · 粉丝团 0 条</span>
                 </div>
-                <button class="btn btn-ghost btn-xxs" id="toggleTrendBtn">收起 ▴</button>
+                <div class="feed-list" id="mainFeed">
+                  <div class="empty-state" id="emptyState">
+                    <h4>多房间监控与后台录制已就绪</h4>
+                    <p>在顶部输入抖音直播间号并点击「添加监控」；开启定时任务后，即使关闭网页服务端也会按北京时间自动开停监控与无损录制。</p>
+                  </div>
+                </div>
+                <button class="new-msg-pill hidden" id="jumpBottomBtn">有 0 条新消息 ↓</button>
               </div>
             </div>
-            <div class="chart-well" id="chartWell">
-              <canvas id="trendCanvas"></canvas>
-              <div class="chart-tooltip hidden" id="chartTooltip"></div>
-            </div>
-          </div>
+          </section>
 
-          <!-- Real-Time PK Battle Dashboard (Smart Auto-Expand on Live PK + Collapsible History) -->
+          <div class="monitor-right-col" id="mwbRankPanel">
+            <!-- Expanded Contributor Ranklist Panel -->
+            <section class="cl-card side-panel rank-panel">
+              <div class="section-head">
+                <div class="head-inline">
+                  <h3>🏆 当场贡献榜</h3>
+                  <span class="badge badge-warm" id="rankCountBadge">送礼 0人</span>
+                </div>
+                <div class="head-actions">
+                  <button class="btn btn-ghost btn-xs" id="refreshRankBtn">刷新</button>
+                  <button class="btn btn-secondary btn-xs" id="openRankModalBtn">全部明细</button>
+                </div>
+              </div>
+              <div class="inline-notice hidden" id="rankHiddenTip">当前隐藏开播前贡献分 · 仅展示本场实时送礼，点此配置登录 Cookie 解锁</div>
+              <div class="gifter-list gifter-list-expanded" id="gifterList">
+                <div class="empty-mini">当场直播暂未产生送礼贡献</div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Secondary Tabbed Modules (PK / E-Commerce / Trend & Deep Insights) -->
+        <section class="mwb-modules-stack" id="mwbModulesStack">
+          <!-- Real-Time PK Battle Dashboard -->
           <div class="cl-card pk-card" id="pkDashboardCard">
             <div class="section-head" style="margin-bottom:8px">
               <div class="head-inline">
@@ -389,9 +469,9 @@
               <span id="pkIdleText">当前暂无进行中的 PK · 开打 PK 时自动识别对手真实抖音昵称、实时比分与开始时间，并每场独立归档。</span>
             </div>
 
-            <!-- Per-Match PK History Table (Collapsible when Idle) -->
+            <!-- Per-Match PK History Table -->
             <div class="pk-history-wrap hidden" id="pkHistoryWrap">
-              <div class="table-scroll" style="max-height:240px">
+              <div class="table-scroll" style="max-height:420px">
                 <table class="cl-table pk-table">
                   <thead>
                     <tr>
@@ -482,7 +562,7 @@
                 </div>
                 <input id="ecomSearchInput" class="input-sm" type="text" placeholder="搜索商品名称 / 卖点..." style="width:190px !important" />
               </div>
-              <div class="table-scroll" id="ecomProductsTableWrap" style="max-height:300px">
+              <div class="table-scroll" id="ecomProductsTableWrap" style="max-height:360px">
                 <table class="cl-table ecom-table">
                   <thead>
                     <tr>
@@ -501,7 +581,7 @@
                   </tbody>
                 </table>
               </div>
-              <div class="table-scroll hidden" id="ecomSegmentsWrap" style="max-height:300px">
+              <div class="table-scroll hidden" id="ecomSegmentsWrap" style="max-height:360px">
                 <table class="cl-table">
                   <thead>
                     <tr>
@@ -522,118 +602,152 @@
             </div>
           </div>
 
-          <!-- P0+P1+P2 Deep Live Intelligence Workbench (Collapsible Tabbed Card) -->
-          <div class="cl-card insight-card" id="deepInsightsCard">
-            <div class="section-head" style="margin-bottom:8px">
-              <div class="head-inline">
-                <h3>深度洞察 · 运营工作台</h3>
-                <span class="pill-muted" id="insightSamplePill">已观测 0 人</span>
-                <span class="badge badge-danger hidden" id="insightNegAlertPill">负评预警 0</span>
-                <span class="badge badge-warm hidden" id="insightGroupLivePill">🎭 团播实时榜</span>
-              </div>
-              <div class="head-actions">
-                <div class="gift-subtabs" id="insightTabs">
-                  <button class="sub-pill active" data-itab="portrait">👥 观众画像 &amp; 大V</button>
-                  <button class="sub-pill" data-itab="barrage">💬 弹幕热词 &amp; 语义</button>
-                  <button class="sub-pill" data-itab="lottery">🎁 福袋拉流</button>
-                  <button class="sub-pill" data-itab="timeline">⚡ 节奏节点 &amp; 团播</button>
+          <!-- Trend + Derived KPIs + Deep Insights Bundle -->
+          <div class="mwb-insights-bundle" id="mwbInsightsPanel">
+            <!-- P0 Derived Business Metrics Strip (Douchacha-grade Live KPIs) -->
+            <div class="derived-kpi-strip" id="derivedKpiStrip">
+              <div class="dk-item" title="基于 Little 定律积分法估算的平均观看停留时长"><span>平均停留(估)</span><strong id="dkStay">-</strong></div>
+              <div class="dk-item" title="活跃互动人次（评论/点赞/关注/分享/送礼）÷ 场观"><span>互动率</span><strong id="dkInteract">0%</strong></div>
+              <div class="dk-item" title="基于 RoomIntro + SocialMessage 计算的本场精准净涨粉及转粉率"><span>精准涨粉 / 转粉率</span><strong id="dkFollow">+0 · 0%</strong></div>
+              <div class="dk-item" title="估算千次观看成交额 = 估算GMV ÷ 场观 × 1000"><span>GPM (千次成交)</span><strong class="text-accent" id="dkGpm">¥0.0</strong></div>
+              <div class="dk-item" title="单次观看 UV 价值 = 估算GMV ÷ 场观"><span>UV 价值</span><strong id="dkUv">¥0.00</strong></div>
+              <div class="dk-item" title="WRDS 实时监控的本场发放福袋次数与拉流状态"><span>福袋监控</span><strong id="dkLottery">0 场</strong></div>
+            </div>
+
+            <!-- Real-Time Dual-Track Trend Chart -->
+            <div class="cl-card chart-card" id="liveTrendCard">
+              <div class="section-head" style="margin-bottom:8px">
+                <div class="head-inline">
+                  <h3>实时热度趋势</h3>
+                  <span class="sub-text">2s 采样在线与弹幕速率 · 每分钟沉淀入库</span>
                 </div>
-                <button class="btn btn-ghost btn-xs" id="exportAnalyticsBtn">导出复盘 CSV</button>
-                <button class="btn btn-ghost btn-xs" id="toggleInsightsBtn">展开 ▾</button>
+                <div class="head-actions">
+                  <div class="chart-legend">
+                    <span><i class="lg-dot dot-terracotta"></i>在线人数</span>
+                    <span><i class="lg-dot dot-teal"></i>弹幕速率 (条/分)</span>
+                  </div>
+                  <button class="btn btn-ghost btn-xxs" id="toggleTrendBtn">收起 ▴</button>
+                </div>
+              </div>
+              <div class="chart-well" id="chartWell">
+                <canvas id="trendCanvas"></canvas>
+                <div class="chart-tooltip hidden" id="chartTooltip"></div>
               </div>
             </div>
 
-            <div class="insight-body hidden" id="deepInsightsBody">
-              <!-- Tab 1: Audience Portrait & KOL Radar -->
-              <div class="insight-pane" id="insPanePortrait">
-                <div class="portrait-grid">
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>性别比例</strong><span class="sub-text" id="ptGenderMeta">实时 WS</span></div>
-                    <div class="split-bar" id="ptGenderBar"><div class="sb-f" style="width:50%"></div><div class="sb-m" style="width:50%"></div></div>
-                    <div class="pbox-legend" id="ptGenderLegend"><span>女 0%</span><span>男 0%</span></div>
-
-                    <div class="pbox-head" style="margin-top:12px"><strong>老粉 vs 新客占比</strong><span class="sub-text" id="ptFanMeta">实时 WS</span></div>
-                    <div class="split-bar" id="ptFanBar"><div class="sb-old" style="width:50%"></div><div class="sb-new" style="width:50%"></div></div>
-                    <div class="pbox-legend" id="ptFanLegend"><span>老粉 0%</span><span>新客 0%</span></div>
-
-                    <div class="pbox-head" style="margin-top:12px"><strong>客户端来源 &amp; 系统信号</strong></div>
-                    <div class="hbar-list" id="ptAppsList"></div>
-                    <div class="sub-text" id="ptAppleNote" style="margin-top:6px;font-size:11.5px"></div>
+            <!-- P0+P1+P2 Deep Live Intelligence Workbench -->
+            <div class="cl-card insight-card" id="deepInsightsCard">
+              <div class="section-head" style="margin-bottom:8px">
+                <div class="head-inline">
+                  <h3>深度洞察 · 运营工作台</h3>
+                  <span class="pill-muted" id="insightSamplePill">已观测 0 人</span>
+                  <span class="badge badge-danger hidden" id="insightNegAlertPill">负评预警 0</span>
+                  <span class="badge badge-warm hidden" id="insightGroupLivePill">🎭 团播实时榜</span>
+                </div>
+                <div class="head-actions">
+                  <div class="gift-subtabs" id="insightTabs">
+                    <button class="sub-pill active" data-itab="portrait">👥 观众画像 &amp; 大V</button>
+                    <button class="sub-pill" data-itab="barrage">💬 弹幕热词 &amp; 语义</button>
+                    <button class="sub-pill" data-itab="lottery">🎁 福袋拉流</button>
+                    <button class="sub-pill" data-itab="timeline">⚡ 节奏节点 &amp; 团播</button>
                   </div>
-
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>财富消费等级 (PayGrade)</strong><span class="sub-text">实时 WS</span></div>
-                    <div class="hbar-list" id="ptPayGradeList"></div>
-                    <div class="pbox-head" style="margin-top:12px"><strong>真实年龄分布</strong><span class="sub-text" id="ptAgeMeta">抽样 0 人</span></div>
-                    <div class="hbar-list" id="ptAgeList"></div>
-                  </div>
-
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>真实地域分布 Top 12</strong><span class="sub-text" id="ptRegionMeta">主页抽样</span></div>
-                    <div class="hbar-list" id="ptRegionList"></div>
-                    <div class="pbox-head" style="margin-top:12px"><strong>大V / 达人进房雷达 (≥1万粉)</strong></div>
-                    <div class="kol-list" id="ptKolList"><div class="empty-mini">等待万粉以上达人进入或互动...</div></div>
-                  </div>
+                  <button class="btn btn-ghost btn-xs" id="exportAnalyticsBtn">导出复盘 CSV</button>
+                  <button class="btn btn-ghost btn-xs" id="toggleInsightsBtn">展开 ▾</button>
                 </div>
               </div>
 
-              <!-- Tab 2: Barrage NLP & Hot Words -->
-              <div class="insight-pane hidden" id="insPaneBarrage">
-                <div class="barrage-nlp-grid">
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>高频弹幕热词 &amp; 官方聚合</strong><span class="badge badge-success" id="nlpBuyIntentPill">下单意愿 0</span></div>
-                    <div class="word-cloud" id="nlpWordCloud"><div class="empty-mini">等待弹幕数据...</div></div>
-                    <div class="pbox-head" style="margin-top:12px"><strong>官方精选好评 / 高赞热评</strong></div>
-                    <div class="mini-feed-list" id="nlpFeaturedList"><div class="empty-mini">暂无精选/高赞热评</div></div>
-                  </div>
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>购前提问聚类</strong><span class="sub-text" id="nlpPresaleTotal">共 0 条</span></div>
-                    <div class="hbar-list" id="nlpPresaleBars"></div>
-                    <div class="mini-feed-list" id="nlpPresaleSamples" style="margin-top:8px"></div>
-                    <div class="pbox-head" style="margin-top:12px"><strong class="text-danger">负评 / 直播事故预警</strong><span class="sub-text" id="nlpNegTotal">0 条</span></div>
-                    <div class="mini-feed-list" id="nlpNegList"><div class="empty-mini">当前舆情平稳，无异常告警</div></div>
+              <div class="insight-body hidden" id="deepInsightsBody">
+                <!-- Tab 1: Audience Portrait & KOL Radar -->
+                <div class="insight-pane" id="insPanePortrait">
+                  <div class="portrait-grid">
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>性别比例</strong><span class="sub-text" id="ptGenderMeta">实时 WS</span></div>
+                      <div class="split-bar" id="ptGenderBar"><div class="sb-f" style="width:50%"></div><div class="sb-m" style="width:50%"></div></div>
+                      <div class="pbox-legend" id="ptGenderLegend"><span>女 0%</span><span>男 0%</span></div>
+
+                      <div class="pbox-head" style="margin-top:12px"><strong>老粉 vs 新客占比</strong><span class="sub-text" id="ptFanMeta">实时 WS</span></div>
+                      <div class="split-bar" id="ptFanBar"><div class="sb-old" style="width:50%"></div><div class="sb-new" style="width:50%"></div></div>
+                      <div class="pbox-legend" id="ptFanLegend"><span>老粉 0%</span><span>新客 0%</span></div>
+
+                      <div class="pbox-head" style="margin-top:12px"><strong>客户端来源 &amp; 系统信号</strong></div>
+                      <div class="hbar-list" id="ptAppsList"></div>
+                      <div class="sub-text" id="ptAppleNote" style="margin-top:6px;font-size:11.5px"></div>
+                    </div>
+
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>财富消费等级 (PayGrade)</strong><span class="sub-text">实时 WS</span></div>
+                      <div class="hbar-list" id="ptPayGradeList"></div>
+                      <div class="pbox-head" style="margin-top:12px"><strong>真实年龄分布</strong><span class="sub-text" id="ptAgeMeta">抽样 0 人</span></div>
+                      <div class="hbar-list" id="ptAgeList"></div>
+                    </div>
+
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>真实地域分布 Top 12</strong><span class="sub-text" id="ptRegionMeta">主页抽样</span></div>
+                      <div class="hbar-list" id="ptRegionList"></div>
+                      <div class="pbox-head" style="margin-top:12px"><strong>大V / 达人进房雷达 (≥1万粉)</strong></div>
+                      <div class="kol-list" id="ptKolList"><div class="empty-mini">等待万粉以上达人进入或互动...</div></div>
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <!-- Tab 3: WRDS Lucky Bag Telemetry -->
-              <div class="insight-pane hidden" id="insPaneLottery">
-                <div class="lottery-active-box hidden" id="lotteryActiveBox"></div>
-                <div class="table-scroll" style="max-height:260px">
-                  <table class="cl-table">
-                    <thead>
-                      <tr>
-                        <th>发包时间</th>
-                        <th>福袋内容</th>
-                        <th style="text-align:right">参与人数</th>
-                        <th style="text-align:right">中奖名额</th>
-                        <th style="text-align:right">发包在线</th>
-                        <th style="text-align:right">期间峰值</th>
-                        <th style="text-align:right">拉流增幅</th>
-                        <th>状态</th>
-                      </tr>
-                    </thead>
-                    <tbody id="lotteryHistoryBody">
-                      <tr><td colspan="8" class="empty-mini">暂未监测到本场福袋发放（WRDS 实时监听中）</td></tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <!-- Tab 4: Operational Rhythm Timeline & Group Live Scoreboard -->
-              <div class="insight-pane hidden" id="insPaneTimeline">
-                <div class="barrage-nlp-grid">
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>运营节奏事件时间轴</strong><span class="sub-text">切品 / 福袋 / PK / 冲榜 / 飙升</span></div>
-                    <div class="mini-feed-list" id="insTimelineList" style="max-height:260px"><div class="empty-mini">等待关键运营事件触发...</div></div>
+                <!-- Tab 2: Barrage NLP & Hot Words -->
+                <div class="insight-pane hidden" id="insPaneBarrage">
+                  <div class="barrage-nlp-grid">
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>高频弹幕热词 &amp; 官方聚合</strong><span class="badge badge-success" id="nlpBuyIntentPill">下单意愿 0</span></div>
+                      <div class="word-cloud" id="nlpWordCloud"><div class="empty-mini">等待弹幕数据...</div></div>
+                      <div class="pbox-head" style="margin-top:12px"><strong>官方精选好评 / 高赞热评</strong></div>
+                      <div class="mini-feed-list" id="nlpFeaturedList"><div class="empty-mini">暂无精选/高赞热评</div></div>
+                    </div>
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>购前提问聚类</strong><span class="sub-text" id="nlpPresaleTotal">共 0 条</span></div>
+                      <div class="hbar-list" id="nlpPresaleBars"></div>
+                      <div class="mini-feed-list" id="nlpPresaleSamples" style="margin-top:8px"></div>
+                      <div class="pbox-head" style="margin-top:12px"><strong class="text-danger">负评 / 直播事故预警</strong><span class="sub-text" id="nlpNegTotal">0 条</span></div>
+                      <div class="mini-feed-list" id="nlpNegList"><div class="empty-mini">当前舆情平稳，无异常告警</div></div>
+                    </div>
                   </div>
-                  <div class="portrait-box">
-                    <div class="pbox-head"><strong>🎭 团播成员实时音浪榜</strong><span class="sub-text" id="groupLiveMeta">团播间自动激活</span></div>
-                    <div class="table-scroll" style="max-height:260px">
-                      <table class="cl-table">
-                        <thead><tr><th>名次</th><th>团员</th><th style="text-align:right">实时音浪</th></tr></thead>
-                        <tbody id="groupLiveBody"><tr><td colspan="3" class="empty-mini">当前房间非团播模式或暂未收到团员分值推送</td></tr></tbody>
-                      </table>
+                </div>
+
+                <!-- Tab 3: WRDS Lucky Bag Telemetry -->
+                <div class="insight-pane hidden" id="insPaneLottery">
+                  <div class="lottery-active-box hidden" id="lotteryActiveBox"></div>
+                  <div class="table-scroll" style="max-height:260px">
+                    <table class="cl-table">
+                      <thead>
+                        <tr>
+                          <th>发包时间</th>
+                          <th>福袋内容</th>
+                          <th style="text-align:right">参与人数</th>
+                          <th style="text-align:right">中奖名额</th>
+                          <th style="text-align:right">发包在线</th>
+                          <th style="text-align:right">期间峰值</th>
+                          <th style="text-align:right">拉流增幅</th>
+                          <th>状态</th>
+                        </tr>
+                      </thead>
+                      <tbody id="lotteryHistoryBody">
+                        <tr><td colspan="8" class="empty-mini">暂未监测到本场福袋发放（WRDS 实时监听中）</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <!-- Tab 4: Operational Rhythm Timeline & Group Live Scoreboard -->
+                <div class="insight-pane hidden" id="insPaneTimeline">
+                  <div class="barrage-nlp-grid">
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>运营节奏事件时间轴</strong><span class="sub-text">切品 / 福袋 / PK / 冲榜 / 飙升</span></div>
+                      <div class="mini-feed-list" id="insTimelineList" style="max-height:260px"><div class="empty-mini">等待关键运营事件触发...</div></div>
+                    </div>
+                    <div class="portrait-box">
+                      <div class="pbox-head"><strong>🎭 团播成员实时音浪榜</strong><span class="sub-text" id="groupLiveMeta">团播间自动激活</span></div>
+                      <div class="table-scroll" style="max-height:260px">
+                        <table class="cl-table">
+                          <thead><tr><th>名次</th><th>团员</th><th style="text-align:right">实时音浪</th></tr></thead>
+                          <tbody id="groupLiveBody"><tr><td colspan="3" class="empty-mini">当前房间非团播模式或暂未收到团员分值推送</td></tr></tbody>
+                        </table>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -641,73 +755,6 @@
             </div>
           </div>
         </section>
-
-        <!-- Lower Split: Live Feed + Right Tools (Ranklist & Switches) -->
-        <div class="monitor-bottom-grid">
-          <section class="cl-card stream-card">
-            <div class="stream-toolbar">
-              <div class="filter-tabs" id="filterTabs">
-                <button class="tab-pill active" data-tab="all">综合流</button>
-                <button class="tab-pill" data-tab="gift">礼物 · 焦点 <span class="tab-cnt" id="tabGiftFocusCnt">0</span></button>
-                <button class="tab-pill" data-tab="chat">弹幕</button>
-                <button class="tab-pill" data-tab="pk">PK</button>
-                <button class="tab-pill" data-tab="ecom">小黄车</button>
-                <button class="tab-pill" data-tab="member">进场</button>
-                <button class="tab-pill" data-tab="like">点赞</button>
-              </div>
-              <div class="toolbar-right">
-                <input id="searchInput" class="input-sm" type="text" placeholder="筛选关键词 / 昵称..." autocomplete="off" />
-                <button class="btn btn-ghost btn-xs" id="pauseBtn">暂停滚动</button>
-                <button class="btn btn-ghost btn-xs" id="exportBtn">导出 CSV</button>
-                <button class="btn btn-ghost btn-xs" id="clearBtn">清空</button>
-              </div>
-            </div>
-
-            <div class="stream-panes single-pane" id="streamPanes">
-              <div class="stream-pane main-pane">
-                <!-- Merged High-Value Focus Bar (shown inside 礼物 · 焦点 tab) -->
-                <div class="gift-focus-bar hidden" id="giftFocusBar">
-                  <div class="gift-focus-left">
-                    <span class="gift-focus-title">高价值焦点 · 礼物 &amp; 粉丝团</span>
-                    <div class="gift-subtabs" id="giftSubtabs">
-                      <button class="sub-pill active" data-gift-sub="all">全部焦点</button>
-                      <button class="sub-pill" data-gift-sub="gift">仅礼物</button>
-                      <button class="sub-pill" data-gift-sub="fansclub">仅粉丝团</button>
-                    </div>
-                  </div>
-                  <span class="mono-text" id="giftFocusMeta">礼物 0 件 · 粉丝团 0 条</span>
-                </div>
-                <div class="feed-list" id="mainFeed">
-                  <div class="empty-state" id="emptyState">
-                    <h4>多房间监控与后台录制已就绪</h4>
-                    <p>在顶部输入抖音直播间号并点击「添加监控」；开启定时任务后，即使关闭网页服务端也会按北京时间自动开停监控与无损录制。</p>
-                  </div>
-                </div>
-                <button class="new-msg-pill hidden" id="jumpBottomBtn">有 0 条新消息 ↓</button>
-              </div>
-            </div>
-          </section>
-
-          <div class="monitor-right-col">
-            <!-- Expanded Contributor Ranklist Panel -->
-            <section class="cl-card side-panel rank-panel">
-              <div class="section-head">
-                <div class="head-inline">
-                  <h3>当场贡献榜</h3>
-                  <span class="badge badge-warm" id="rankCountBadge">送礼 0人</span>
-                </div>
-                <div class="head-actions">
-                  <button class="btn btn-ghost btn-xs" id="refreshRankBtn">刷新</button>
-                  <button class="btn btn-secondary btn-xs" id="openRankModalBtn">全部明细</button>
-                </div>
-              </div>
-              <div class="inline-notice hidden" id="rankHiddenTip">当前隐藏开播前贡献分 · 仅展示本场实时送礼，点此配置登录 Cookie 解锁</div>
-              <div class="gifter-list gifter-list-expanded" id="gifterList">
-                <div class="empty-mini">当场直播暂未产生送礼贡献</div>
-              </div>
-            </section>
-          </div>
-        </div>
       </div>
 
       <!-- VIEW 2: Multi-Room Overview -->
@@ -1457,10 +1504,27 @@
               <span class="sub-text" id="recStorageText">· 占用 0.00 MB</span>
             </div>
             <p class="sub-text" id="recQuotaDesc">普通会员最多可保存 1 个录制视频，再次录制需先删除旧视频释放配额。</p>
+            <p class="sub-text" style="margin-top:4px">⚡ 已启用 <strong>TCP BBR + 零拷贝直出</strong>：PC 端 Edge/Chrome 点击「极速下载」自动 8 线程并行直写硬盘；超大文件也可点「高速直链」粘贴至 IDM / Aria2 / 迅雷 16 线程满速拉取，或在预览页仅截取高光片段。</p>
           </div>
           <div class="quota-bar-wrap">
             <div class="quota-bar-bg"><div class="quota-bar-fill" id="recQuotaBar" style="width:0%"></div></div>
           </div>
+        </div>
+
+        <!-- Built-in Multi-Thread Parallel Range Download Progress Card -->
+        <div class="cl-card fast-dl-card hidden" id="fastDlCard">
+          <div class="section-head" style="margin-bottom:6px">
+            <div class="head-inline">
+              <span class="badge badge-warm" id="fastDlBadge">⚡ 8线程并行极速下载</span>
+              <strong id="fastDlName" class="mono-text">-</strong>
+            </div>
+            <div class="head-actions">
+              <span class="mono-text text-accent" id="fastDlSpeed">0.00 MB/s</span>
+              <button class="btn btn-outline-danger btn-xs" id="fastDlCancelBtn">取消</button>
+            </div>
+          </div>
+          <div class="quota-bar-bg" style="height:8px"><div class="quota-bar-fill" id="fastDlBar" style="width:0%"></div></div>
+          <div class="sub-text mono-text" id="fastDlMeta" style="margin-top:5px">准备并行连接中...</div>
         </div>
 
         <div class="cl-card table-card">
@@ -1837,7 +1901,12 @@
         <button class="icon-btn" id="closePlayerModalBtn">✕</button>
       </div>
       <div class="modal-body">
-        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:62vh;border-radius:10px;background:#000"></video>
+        <video id="videoPlayerEl" controls playsinline preload="auto" style="width:100%;max-height:60vh;border-radius:10px;background:#000"></video>
+        <!-- Recording Highlight Jump Chips (PK / Lucky Bag / Spike / Product Explain) -->
+        <div class="player-highlights-wrap hidden" id="playerHighlightsWrap">
+          <div class="sub-text" style="margin-bottom:5px">✨ 本场录制高光打点（点击即跳至对应画面并自动填入切片时间）：</div>
+          <div class="highlight-chips" id="playerHighlightChips"></div>
+        </div>
         <!-- Lossless FFmpeg Manual Clip Bar -->
         <div class="clip-toolbar" style="margin-top:10px">
           <span class="sub-text">✂️ FFmpeg 无损切片：</span>
@@ -1846,6 +1915,35 @@
           <button class="btn btn-secondary btn-xs" id="clipUseCurrentBtn">设为当前播放点</button>
           <button class="btn btn-primary btn-xs" id="clipExportBtn">无损导出切片 MP4</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Direct High-Speed Download Link Modal (IDM / Aria2 / 迅雷 / Motrix) -->
+  <div class="modal-backdrop hidden" id="directLinkModal">
+    <div class="modal-box" style="max-width:560px">
+      <div class="modal-head">
+        <div>
+          <h3>🔗 多线程高速下载直链（24小时有效）</h3>
+          <p class="sub-text" id="dlModalFileMeta">免 Cookie 签名直链 · 支持断点续传与 16~32 线程并发拉取</p>
+        </div>
+        <button class="icon-btn" id="closeDirectLinkModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="field">
+          <span>直链地址（粘贴到 IDM / 迅雷 / Motrix / 手机多线程下载器）</span>
+          <div class="dl-copy-row">
+            <input id="dlDirectUrlInput" type="text" readonly class="mono-text" />
+            <button class="btn btn-primary btn-sm" id="copyDlUrlBtn">复制直链</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>Aria2 16线程满速命令（终端一键拉取）</span>
+          <div class="dl-copy-row">
+            <input id="dlAria2Input" type="text" readonly class="mono-text" />
+            <button class="btn btn-secondary btn-sm" id="copyDlAria2Btn">复制命令</button>
+          </div>
+        </label>
       </div>
     </div>
   </div>
@@ -1911,6 +2009,6 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=4.5.1"></script>
+  <script src="/static/app.js?v=4.6.0"></script>
 </body>
 </html>
