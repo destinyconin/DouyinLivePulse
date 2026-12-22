@@ -258,6 +258,10 @@ class PKTracker:
                         "ended_at_ts": float(r.get("ended_at_ts") or 0.0),
                         "last_update_ts": float(r.get("ended_at_ts") or r.get("started_at_ts") or time.time()),
                         "participants_map": parts_map,
+                        "contributors_map": {},
+                        "_db_contributor_count": int(r.get("contributor_count") or 0),
+                        "_db_top_self": list(r.get("top_self_contributors") or []),
+                        "_db_top_opp": list(r.get("top_opp_contributors") or []),
                         "_announced_start": True,
                         "_announced_finish": r.get("status") == "finished",
                     }
@@ -706,6 +710,258 @@ class PKTracker:
         else:
             rec["result"] = "live"
 
+    def _merge_contributors_into_entry(
+        self,
+        rec: dict[str, Any],
+        entry: dict[str, Any],
+        contribs: list[dict[str, Any]],
+        source: str = "pk_army",
+    ) -> None:
+        """Merge official PK army/contributor rows into rec['contributors_map'] without truncating to Top 3."""
+        if not contribs:
+            return
+        cmap = rec.setdefault("contributors_map", {})
+        auid = str(entry.get("uid") or "")
+        bucket = cmap.setdefault(auid, {})
+        for c in contribs:
+            if not isinstance(c, dict):
+                continue
+            cuid = str(c.get("user_id") or c.get("uid") or "").strip()
+            oid = str(c.get("open_id") or "").strip()
+            nick = _clean_name(c.get("nickname") or "")
+            sc = max(0, int(c.get("score") or 0))
+            if not (cuid or oid or nick) or sc <= 0:
+                continue
+            ckey = cuid or oid or f"name:{nick}"
+            if (cuid or oid) and nick and f"name:{nick}" in bucket and ckey not in bucket:
+                bucket[ckey] = bucket.pop(f"name:{nick}")
+                bucket[ckey]["contributor_key"] = ckey
+            cur = bucket.get(ckey)
+            if cur is None:
+                cur = {
+                    "contributor_key": ckey,
+                    "contributor_uid": cuid or oid,
+                    "contributor_name": nick or f"观众#{ckey[-4:]}",
+                    "display_id": str(c.get("display_id") or ""),
+                    "pay_level": max(0, int(c.get("pay_level") or 0)),
+                    "score": sc,
+                    "gift_diamonds": max(0, int(c.get("gift_diamonds") or 0)),
+                    "gift_count": max(0, int(c.get("gift_count") or 0)),
+                    "gifts": dict(c.get("gifts") or {}) if isinstance(c.get("gifts"), dict) else {},
+                    "source": source,
+                }
+                bucket[ckey] = cur
+            else:
+                if nick and (not cur["contributor_name"] or cur["contributor_name"].startswith("观众#")):
+                    cur["contributor_name"] = nick
+                if cuid and not cur["contributor_uid"]:
+                    cur["contributor_uid"] = cuid
+                if c.get("display_id") and not cur["display_id"]:
+                    cur["display_id"] = str(c["display_id"])
+                cur["pay_level"] = max(cur["pay_level"], int(c.get("pay_level") or 0))
+                cur["score"] = max(cur["score"], sc)
+                if cur["source"] != source:
+                    cur["source"] = "merged"
+        ranked = sorted(bucket.values(), key=lambda x: (-max(x["score"], x["gift_diamonds"]), -x["gift_diamonds"]))
+        entry["top_contributors"] = [
+            {
+                "user_id": x["contributor_uid"],
+                "nickname": x["contributor_name"],
+                "pay_level": x["pay_level"],
+                "score": max(x["score"], x["gift_diamonds"]),
+                "gift_diamonds": x["gift_diamonds"],
+                "gift_count": x["gift_count"],
+            }
+            for x in ranked[:15]
+        ]
+
+    def _collect_flat_contributors(self, rec: dict[str, Any]) -> list[dict[str, Any]]:
+        cmap = rec.get("contributors_map") or {}
+        if not cmap:
+            return []
+        pmap = rec.get("participants_map") or {}
+        out: list[dict[str, Any]] = []
+        for auid, bucket in cmap.items():
+            p = pmap.get(auid) or {}
+            aname = p.get("nickname") or (rec.get("anchor_name") if auid == rec.get("anchor_id") else "")
+            tside = p.get("team_side") or ("self" if (p.get("is_self") or auid == rec.get("anchor_id") or auid == self._self_anchor_id) else "opp")
+            for c in bucket.values():
+                out.append({
+                    "anchor_uid": auid,
+                    "anchor_name": aname,
+                    "team_side": tside,
+                    "contributor_key": c["contributor_key"],
+                    "contributor_uid": c["contributor_uid"],
+                    "contributor_name": c["contributor_name"],
+                    "display_id": c.get("display_id", ""),
+                    "pay_level": c.get("pay_level", 0),
+                    "score": max(int(c.get("score") or 0), int(c.get("gift_diamonds") or 0)),
+                    "gift_diamonds": int(c.get("gift_diamonds") or 0),
+                    "gift_count": int(c.get("gift_count") or 0),
+                    "gifts": dict(c.get("gifts") or {}),
+                    "source": c.get("source", "ws_gift"),
+                })
+        return out
+
+    def ingest_room_gift(
+        self,
+        user_id: str,
+        nickname: str,
+        gift_name: str,
+        delta_units: int,
+        delta_diamonds: int,
+        pay_level: int = 0,
+        display_id: str = "",
+        to_user_id: str = "",
+    ) -> None:
+        """
+        Record exact per-viewer gift contributions for the active PK battle in this monitored room.
+        Captures 100% of contributors (not just Top 3) along with exact gift breakdowns!
+        """
+        if delta_diamonds <= 0:
+            return
+        now = time.time()
+        with self._lock:
+            bid = self._active_battle_id
+            if not bid:
+                return
+            rec = self._matches.get(bid)
+            if not rec:
+                return
+            st = rec.get("status")
+            if st == "finished":
+                return
+            if st == "punish" and (now - float(rec.get("ended_at_ts") or now)) > 2.5:
+                return
+
+            pmap = rec["participants_map"]
+            target_entry = None
+            to_uid_s = str(to_user_id or "").strip()
+            if to_uid_s and to_uid_s in pmap:
+                target_entry = pmap[to_uid_s]
+            else:
+                target_entry = next((p for p in pmap.values() if p.get("is_self")), None)
+            if target_entry is None:
+                auid = self._self_anchor_id or rec.get("anchor_id") or self._self_room_id or "self"
+                target_entry = self._canonical_participant(rec, auid)
+                target_entry["is_self"] = True
+                target_entry["team_side"] = "self"
+                if _valid_name(self._self_anchor_name) and not _valid_name(target_entry.get("nickname", "")):
+                    target_entry["nickname"] = self._self_anchor_name
+
+            auid = str(target_entry.get("uid") or self._self_anchor_id or "self")
+            cmap = rec.setdefault("contributors_map", {})
+            bucket = cmap.setdefault(auid, {})
+
+            cuid = str(user_id or "").strip()
+            nick = _clean_name(nickname) or (f"观众#{cuid[-4:]}" if cuid else "匿名观众")
+            ckey = cuid or f"name:{nick}"
+            if cuid and f"name:{nick}" in bucket and ckey not in bucket:
+                bucket[ckey] = bucket.pop(f"name:{nick}")
+                bucket[ckey]["contributor_key"] = ckey
+
+            cur = bucket.get(ckey)
+            if cur is None:
+                cur = {
+                    "contributor_key": ckey,
+                    "contributor_uid": cuid,
+                    "contributor_name": nick,
+                    "display_id": str(display_id or ""),
+                    "pay_level": max(0, int(pay_level or 0)),
+                    "score": 0,
+                    "gift_diamonds": 0,
+                    "gift_count": 0,
+                    "gifts": {},
+                    "source": "ws_gift",
+                }
+                bucket[ckey] = cur
+            else:
+                if nick and (not cur["contributor_name"] or cur["contributor_name"].startswith("观众#")):
+                    cur["contributor_name"] = nick
+                if display_id and not cur["display_id"]:
+                    cur["display_id"] = str(display_id)
+                cur["pay_level"] = max(cur["pay_level"], int(pay_level or 0))
+                if cur["source"] == "pk_army":
+                    cur["source"] = "merged"
+
+            cur["gift_diamonds"] += int(delta_diamonds)
+            cur["gift_count"] += max(1, int(delta_units or 1))
+            cur["score"] = max(cur["score"], cur["gift_diamonds"])
+            gname = str(gift_name or "礼物").strip()[:32]
+            if gname:
+                cur["gifts"][gname] = int(cur["gifts"].get(gname, 0)) + max(1, int(delta_units or 1))
+
+            ranked = sorted(bucket.values(), key=lambda x: (-max(x["score"], x["gift_diamonds"]), -x["gift_diamonds"]))
+            target_entry["top_contributors"] = [
+                {
+                    "user_id": x["contributor_uid"],
+                    "nickname": x["contributor_name"],
+                    "pay_level": x["pay_level"],
+                    "score": max(x["score"], x["gift_diamonds"]),
+                    "gift_diamonds": x["gift_diamonds"],
+                    "gift_count": x["gift_count"],
+                }
+                for x in ranked[:15]
+            ]
+            rec["_dirty_db"] = True
+            self._persist_match(rec, force=False)
+
+    def get_live_battle_detail(self, battle_id: str) -> dict[str, Any] | None:
+        """Return live in-memory contributor detail for an active/recent battle."""
+        with self._lock:
+            rec = self._matches.get(str(battle_id or "").strip())
+            if not rec or not rec.get("contributors_map"):
+                return None
+            pub = self._serialize_match(rec, match_no=1, now=time.time())
+            flat = self._collect_flat_contributors(rec)
+        ss = int(pub.get("self_score") or 0)
+        os_ = int(pub.get("opponent_score") or 0)
+        self_list: list[dict[str, Any]] = []
+        opp_list: list[dict[str, Any]] = []
+        for c in flat:
+            side = "opp" if c["team_side"] == "opp" else "self"
+            sc = max(int(c["score"]), int(c["gift_diamonds"]))
+            denom = ss if side == "self" else os_
+            gifts_d = c.get("gifts") or {}
+            gifts_txt = " · ".join(
+                f"{k}×{v}" for k, v in sorted(gifts_d.items(), key=lambda x: -int(x[1]))[:5]
+            )
+            item = {
+                "anchor_uid": c["anchor_uid"],
+                "anchor_name": c["anchor_name"],
+                "team_side": side,
+                "contributor_uid": c["contributor_uid"],
+                "nickname": c["contributor_name"],
+                "display_id": c["display_id"],
+                "pay_level": c["pay_level"],
+                "score": sc,
+                "gift_diamonds": c["gift_diamonds"],
+                "gift_count": c["gift_count"],
+                "gifts": gifts_d,
+                "gifts_text": gifts_txt,
+                "share_pct": round((sc / denom) * 100.0, 1) if denom > 0 else 0.0,
+                "est_rmb": round(sc / 10.0, 1),
+                "source": c["source"],
+            }
+            if side == "self":
+                self_list.append(item)
+            else:
+                opp_list.append(item)
+        self_list.sort(key=lambda x: (-x["score"], -x["gift_diamonds"]))
+        opp_list.sort(key=lambda x: (-x["score"], -x["gift_diamonds"]))
+        for i, it in enumerate(self_list, 1):
+            it["rank"] = i
+        for i, it in enumerate(opp_list, 1):
+            it["rank"] = i
+        return {
+            "battle": pub,
+            "self_contributors": self_list,
+            "opp_contributors": opp_list,
+            "total_contributors": len(self_list) + len(opp_list),
+            "self_recorded_sum": sum(x["score"] for x in self_list),
+            "opp_recorded_sum": sum(x["score"] for x in opp_list),
+        }
+
     def _persist_match(self, rec: dict[str, Any], force: bool = False) -> None:
         if not self._db or self._user_id is None:
             return
@@ -722,6 +978,9 @@ class PKTracker:
             row_id = self._db.upsert_pk_battle(self._user_id, self.live_id, pub)
             if row_id and not rec.get("id"):
                 rec["id"] = int(row_id)
+            flat_contribs = self._collect_flat_contributors(rec)
+            if flat_contribs and hasattr(self._db, "upsert_pk_contributors"):
+                self._db.upsert_pk_contributors(self._user_id, self.live_id, bid, flat_contribs)
         except Exception:
             pass
 
@@ -911,7 +1170,7 @@ class PKTracker:
                     if sc_val > entry["score"]:
                         entry["score"] = sc_val
                 if s.get("top_contributors"):
-                    entry["top_contributors"] = list(s["top_contributors"])[:3]
+                    self._merge_contributors_into_entry(rec, entry, list(s["top_contributors"]), source="pk_army")
 
             self._recompute_match(rec)
             if finished:
@@ -949,18 +1208,21 @@ class PKTracker:
                 continue
             top_list = [
                 {
+                    "user_id": str(c.get("user_id") or c.get("uid") or ""),
+                    "open_id": str(c.get("open_id") or ""),
                     "nickname": _clean_name(c.get("nickname") or ""),
+                    "pay_level": int(c.get("pay_level") or 0),
                     "score": max(0, int(c.get("score") or 0)),
                 }
                 for c in (contribs or [])
-                if _clean_name(c.get("nickname") or "")
+                if _clean_name(c.get("nickname") or "") or str(c.get("user_id") or "")
             ]
             top_list.sort(key=lambda x: -x["score"])
             armies_sum = sum(x["score"] for x in top_list)
             score_items.append({
                 "uid": str(aid),
                 "score": armies_sum,
-                "top_contributors": top_list[:3],
+                "top_contributors": top_list[:30],
             })
         return self.ingest_scores(
             scores=score_items,
@@ -1011,6 +1273,7 @@ class PKTracker:
         theme: str = "",
         participants: list[dict[str, Any]] | None = None,
         scores: list[dict[str, Any]] | None = None,
+        armies_by_anchor: dict[str, list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             for p in (participants or []):
@@ -1084,7 +1347,12 @@ class PKTracker:
                     if tsc_val > 0:
                         entry["team_score"] = max(entry["team_score"], tsc_val)
                 if s.get("top_contributors"):
-                    entry["top_contributors"] = list(s["top_contributors"])[:3]
+                    self._merge_contributors_into_entry(rec, entry, list(s["top_contributors"]), source="pk_army")
+            for aid_k, clist in (armies_by_anchor or {}).items():
+                if not aid_k or not clist:
+                    continue
+                a_entry = self._canonical_participant(rec, str(aid_k))
+                self._merge_contributors_into_entry(rec, a_entry, list(clist), source="pk_army")
             self._finalize_match_internal(rec, announce=True)
             snap = self.snapshot()
         self._flush_callbacks()
@@ -1183,8 +1451,22 @@ class PKTracker:
         teammates = [p["nickname"] for p in parts_list if p["team_side"] == "self" and not p["is_self"]]
         self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
 
+        cmap = rec.get("contributors_map") or {}
+        if cmap:
+            flat_c = self._collect_flat_contributors(rec)
+            self_cs = sorted([x for x in flat_c if x["team_side"] == "self"], key=lambda x: -x["score"])
+            opp_cs = sorted([x for x in flat_c if x["team_side"] == "opp"], key=lambda x: -x["score"])
+            c_count = len(flat_c)
+            top_self_c = [{"nickname": x["contributor_name"], "score": x["score"], "pay_level": x["pay_level"]} for x in self_cs[:3]]
+            top_opp_c = [{"nickname": x["contributor_name"], "score": x["score"], "pay_level": x["pay_level"]} for x in opp_cs[:3]]
+        else:
+            c_count = int(rec.get("_db_contributor_count") or 0)
+            top_self_c = list(rec.get("_db_top_self") or [])
+            top_opp_c = list(rec.get("_db_top_opp") or [])
+
         return {
             "id": int(rec.get("id") or 0),
+            "live_id": self.live_id,
             "match_no": match_no,
             "battle_id": rec["battle_id"],
             "channel_id": rec.get("channel_id", ""),
@@ -1193,6 +1475,9 @@ class PKTracker:
             "anchor_id": rec.get("anchor_id") or self._self_anchor_id,
             "anchor_name": anchor_lbl,
             "self_team_label": self_team_label,
+            "contributor_count": c_count,
+            "top_self_contributors": top_self_c,
+            "top_opp_contributors": top_opp_c,
             "teammates": teammates,
             "opponent_id": rec.get("opponent_id") or "",
             "opponent_name": rec.get("opponent_name") or "等待识别对手",

@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.6.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.7.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -103,6 +103,10 @@
         <button class="cl-nav-item" data-view="history">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
           <span>近一周数据</span>
+        </button>
+        <button class="cl-nav-item" data-view="pkquery">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.5 17.5L3 6V3h3l11.5 11.5"/><path d="M13 19l6-6"/><path d="M16 16l4 4"/><path d="M19 21l2-2"/><path d="M14.5 6.5L18 3h3v3l-3.5 3.5"/><path d="M5 14l4 4"/><path d="M7 17l-3 3"/></svg>
+          <span>PK 数据查询</span>
         </button>
         <button class="cl-nav-item" data-view="shortvideo">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
@@ -420,6 +424,7 @@
                 <span class="pill-muted" id="pkSummaryPill">共 0 场 · 0胜 0负 0平</span>
               </div>
               <div class="head-actions">
+                <button class="btn btn-primary btn-xs" id="openPkQueryJumpBtn" title="按主播、对手或上分观众查询历史 PK 与上分榜">🔍 数据查询</button>
                 <button class="btn btn-secondary btn-xs" id="togglePkHistoryBtn">展开记录 ▾</button>
                 <button class="btn btn-ghost btn-xs" id="resolvePkNamesBtn" title="自动联网补全历史 PK 中显示为 主播#xxxx 的真实抖音昵称">补全昵称</button>
                 <button class="btn btn-ghost btn-xs" id="exportPkBtn">导出 CSV</button>
@@ -434,6 +439,7 @@
                 <span class="sub-text" id="pkArenaStart">开始时间：--:--:--</span>
                 <span class="mono-text pk-arena-timer" id="pkArenaTimer">00:00</span>
                 <span class="pk-diff-pill" id="pkArenaDiff">势均力敌</span>
+                <button class="btn btn-secondary btn-xxs" id="pkLiveDetailBtn" style="margin-left:auto">🏆 本场实时上分明细</button>
               </div>
               <div class="pk-scoreboard">
                 <div class="pk-side pk-side-self">
@@ -767,6 +773,160 @@
           <button class="btn btn-secondary btn-sm" id="backToMonitorBtn">返回实时监控</button>
         </div>
         <div class="overview-grid" id="overviewGrid"></div>
+      </div>
+
+      <!-- VIEW 2.5: Multi-Dimensional PK Data Query Center (PK 数据记录与查询) -->
+      <div class="view-pane hidden" id="viewPkQuery">
+        <div class="page-head">
+          <div>
+            <h2>⚔ PK 数据记录与上分查询</h2>
+            <p class="sub-text">全量记录每场 PK 双方比分、阵营与每位观众的上分及礼物明细；支持按主播、对手或「贡献观众昵称」反查这把 PK 谁上了多少分及跨场次大佬排行。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn btn-secondary btn-sm" id="pkQueryExportBtn">导出当前 CSV</button>
+            <button class="btn btn-primary btn-sm" id="pkQueryRefreshBtn">刷新查询</button>
+          </div>
+        </div>
+
+        <!-- Multi-Dimensional Filter Bar -->
+        <div class="cl-card pkq-filter-card">
+          <div class="pkq-filters-grid">
+            <label class="field">
+              <span>监控房间</span>
+              <select id="pkqRoomSelect" class="input-sm">
+                <option value="all">全部房间</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>时间范围</span>
+              <select id="pkqDaysSelect" class="input-sm">
+                <option value="1">近 24 小时</option>
+                <option value="7">近 7 天</option>
+                <option value="30" selected>近 30 天</option>
+                <option value="0">全部历史</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>胜负筛选</span>
+              <select id="pkqResultSelect" class="input-sm">
+                <option value="">全部结果</option>
+                <option value="win">仅看胜场</option>
+                <option value="lose">仅看负场</option>
+                <option value="draw">仅看平局</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>最低分门槛</span>
+              <select id="pkqMinScoreSelect" class="input-sm">
+                <option value="0">不限分值</option>
+                <option value="10000">≥ 1 万分</option>
+                <option value="100000">≥ 10 万分</option>
+                <option value="1000000">≥ 100 万分</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>搜索对手 / 主播</span>
+              <input id="pkqOpponentInput" type="text" class="input-sm" placeholder="输入对手昵称..." autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>搜索上分观众（查某人上了多少分）</span>
+              <div class="pkq-search-inline">
+                <input id="pkqContributorInput" type="text" class="input-sm" placeholder="输入观众昵称或 UID..." autocomplete="off" />
+                <button class="btn btn-primary btn-sm" id="pkqSearchBtn">查询</button>
+                <button class="btn btn-ghost btn-sm" id="pkqResetBtn">重置</button>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- 6-KPI Query Summary -->
+        <div class="kpi-grid pkq-kpi-grid">
+          <div class="cl-card kpi-card">
+            <div class="kpi-top"><span class="kpi-label">命中 PK 场次</span><span class="kpi-dot dot-blue"></span></div>
+            <div class="kpi-value" id="pkqKpiBattles">0</div>
+            <div class="kpi-foot"><span>胜率</span><strong id="pkqKpiWinRate">0%</strong></div>
+          </div>
+          <div class="cl-card kpi-card">
+            <div class="kpi-top"><span class="kpi-label">战绩统计</span><span class="kpi-dot dot-indigo"></span></div>
+            <div class="kpi-value" id="pkqKpiRecord">0胜 0负</div>
+            <div class="kpi-foot"><span>平局</span><strong id="pkqKpiDraws">0 场</strong></div>
+          </div>
+          <div class="cl-card kpi-card kpi-accent">
+            <div class="kpi-top"><span class="kpi-label">我方累计 PK 值</span><span class="kpi-dot dot-terracotta"></span></div>
+            <div class="kpi-value" id="pkqKpiSelfSum">0</div>
+            <div class="kpi-foot"><span>对方累计</span><strong id="pkqKpiOppSum">0</strong></div>
+          </div>
+          <div class="cl-card kpi-card">
+            <div class="kpi-top"><span class="kpi-label">单场最高 PK 值</span><span class="kpi-dot dot-rose"></span></div>
+            <div class="kpi-value" id="pkqKpiMaxScore">0</div>
+            <div class="kpi-foot"><span>折合流水约</span><strong id="pkqKpiMaxRmb">¥0</strong></div>
+          </div>
+          <div class="cl-card kpi-card">
+            <div class="kpi-top"><span class="kpi-label">记录上分观众</span><span class="kpi-dot dot-teal"></span></div>
+            <div class="kpi-value" id="pkqKpiContribCnt">0</div>
+            <div class="kpi-foot"><span>涵盖双方去重</span><strong>人</strong></div>
+          </div>
+          <div class="cl-card kpi-card">
+            <div class="kpi-top"><span class="kpi-label">本期上分 MVP</span><span class="kpi-dot dot-violet"></span></div>
+            <div class="kpi-value" id="pkqKpiMvpName" style="font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">-</div>
+            <div class="kpi-foot"><span>累计上分</span><strong id="pkqKpiMvpScore">0</strong></div>
+          </div>
+        </div>
+
+        <!-- Dual Tabs: Battles List vs Aggregated Contributors Leaderboard -->
+        <div class="cl-card table-card">
+          <div class="section-head" style="margin-bottom:10px">
+            <div class="gift-subtabs" id="pkqModeTabs">
+              <button class="sub-pill active" data-pkqtab="battles">⚔ PK 场次记录（点击查单场上分明细）</button>
+              <button class="sub-pill" data-pkqtab="contributors">👑 PK 上分大佬榜（跨场次汇总）</button>
+            </div>
+            <span class="sub-text" id="pkqResultHint">提示：每场新开打的 PK 会实时记录我方全量送礼观众与官方 PK 军团明细</span>
+          </div>
+
+          <div class="table-scroll" id="pkqBattlesPane" style="max-height:62vh">
+            <table class="cl-table pk-table">
+              <thead>
+                <tr>
+                  <th>场次 / 模式</th>
+                  <th>开始时间</th>
+                  <th>对阵阵容 &amp; 本场 Top 上分观众</th>
+                  <th style="text-align:right">我方 PK 值</th>
+                  <th style="text-align:right">对手 PK 值</th>
+                  <th style="text-align:right">分差</th>
+                  <th>结果</th>
+                  <th style="text-align:right">时长</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pkqBattlesBody">
+                <tr><td colspan="9" class="empty-mini">加载 PK 记录中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-scroll hidden" id="pkqContributorsPane" style="max-height:62vh">
+            <table class="cl-table">
+              <thead>
+                <tr>
+                  <th style="width:52px">排名</th>
+                  <th>阵营</th>
+                  <th>贡献观众</th>
+                  <th style="text-align:right">累计 PK 上分</th>
+                  <th style="text-align:right">估算金额</th>
+                  <th style="text-align:right">参战场次</th>
+                  <th style="text-align:right">单场最高</th>
+                  <th style="text-align:right">参战胜率</th>
+                  <th>主要礼物</th>
+                  <th>最近出场</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pkqContributorsBody">
+                <tr><td colspan="11" class="empty-mini">暂无 PK 上分观众记录（新监测到的 PK 场次将自动沉淀）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <!-- VIEW 3: 7-Day Monitoring History Analytics & Historical Rooms -->
@@ -2006,9 +2166,78 @@
     </div>
   </div>
 
+  <!-- Single-Match PK Contributor Detail Modal ("这把 PK 谁上了多少分") -->
+  <div class="modal-backdrop hidden" id="pkDetailModal">
+    <div class="modal-box modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="pkDetailTitle">⚔ 本场 PK 上分明细</h3>
+          <p class="sub-text" id="pkDetailSub">-</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn btn-secondary btn-xs" id="pkDetailExportBtn">导出本场 CSV</button>
+          <button class="icon-btn" id="closePkDetailModalBtn">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="pk-detail-hero" id="pkDetailHero">
+          <div class="pk-detail-sides">
+            <div class="pk-dside self">
+              <span class="badge badge-warm" id="pkDetailModeBadge">1v1 PK</span>
+              <strong class="pk-dside-name" id="pkDetailSelfName">-</strong>
+              <div class="pk-dside-score text-accent mono-text" id="pkDetailSelfScore">0</div>
+            </div>
+            <div class="pk-dvs">
+              <span id="pkDetailResBadge" class="badge badge-neutral">-</span>
+              <div class="sub-text mono-text" id="pkDetailDiff">分差 0</div>
+            </div>
+            <div class="pk-dside opp">
+              <span class="sub-text" id="pkDetailDurText">00:00</span>
+              <strong class="pk-dside-name" id="pkDetailOppName">-</strong>
+              <div class="pk-dside-score mono-text" id="pkDetailOppScore">0</div>
+            </div>
+          </div>
+          <div class="pk-bloodbar" style="margin-top:8px">
+            <div class="pk-bar-self" id="pkDetailBarSelf" style="width:50%"></div>
+            <div class="pk-bar-opp" id="pkDetailBarOpp" style="width:50%"></div>
+          </div>
+          <div class="pk-multi-chips hidden" id="pkDetailPartChips" style="margin-top:8px"></div>
+        </div>
+
+        <div class="drawer-toolbar" style="margin:12px 0 8px">
+          <div class="gift-subtabs" id="pkDetailSideTabs">
+            <button class="sub-pill active" data-pkdside="self" id="pkDetailTabSelf">我方上分榜 (0)</button>
+            <button class="sub-pill" data-pkdside="opp" id="pkDetailTabOpp">对方上分榜 (0)</button>
+            <button class="sub-pill" data-pkdside="all" id="pkDetailTabAll">全部明细 (0)</button>
+          </div>
+          <input id="pkDetailSearchInput" class="input-sm" type="text" placeholder="搜索本场贡献观众昵称..." style="width:200px !important" />
+        </div>
+
+        <div class="table-scroll" style="max-height:46vh">
+          <table class="cl-table">
+            <thead>
+              <tr>
+                <th style="width:50px">名次</th>
+                <th>阵营 / 主播</th>
+                <th>贡献观众</th>
+                <th style="text-align:right">本场 PK 上分</th>
+                <th style="text-align:right">占本方比</th>
+                <th style="text-align:right">估算金额</th>
+                <th>礼物明细 / 来源</th>
+              </tr>
+            </thead>
+            <tbody id="pkDetailBody">
+              <tr><td colspan="7" class="empty-mini">正在加载上分明细...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=4.6.1"></script>
+  <script src="/static/app.js?v=4.7.0"></script>
 </body>
 </html>

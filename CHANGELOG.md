@@ -1,5 +1,17 @@
 # Changelog
 
+## [v4.7.0] - 2026-12-22
+
+### 新增功能
+- **PK 全量上分明细记录与多维数据查询中心（[app/pk_tracker.py](app/pk_tracker.py)、[app/database.py](app/database.py)、[app/web_server.py](app/web_server.py)）**：
+  - 新增 `pk_contributors` 明细数据表（带场次/观众多索引及删除级联清理）；
+  - 协议层补充 `WebcastLinkMicArmiesMethod`、`WebcastLinkMicBattleFinishMethod` 等消息别名映射，并打通我方房间实时 `GiftMessage` 全量送礼记录（含每位观众逐礼物明细）与官方 PK 军团双源融合入库；
+  - 新增单场 PK 上分明细接口（`GET /api/pk_battles/{pk_id}/detail`、`GET /api/rooms/{live_id}/pk_battle/{battle_id}/detail`、`GET /api/pk_battles/{pk_id}/export.csv`）与多维 PK 查询接口（`GET /api/pk/query`、`GET /api/pk/export.csv`）；
+  - 前端新增侧边栏 **「⚔ PK 数据查询」** 工作台（支持按房间、时间范围、胜负、最低分门槛、对手昵称或**上分观众昵称**反查每场贡献及跨场次 PK 上分大佬榜）和全入口 **「⚔ 本场 PK 上分明细」弹窗**（实时 PK 进行中即可查看谁上了多少分及送了什么礼物）。
+
+### 修复
+- 修复移动端顶部两张卡片在 Flexbox 下因 `overflow-x: hidden` 导致高度塌陷为细条的问题，并将移动端工作台切换栏升级为 5 等分网格；修复 Nginx `/api/recordings/` 末尾斜杠导致录制页 404 的问题。
+
 ## [v4.6.0] - 2026-12-21
 
 ### 修复与数据校准

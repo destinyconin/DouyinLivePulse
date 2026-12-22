@@ -317,9 +317,14 @@ class LocalAppServer:
         app.router.add_post("/api/rooms/{live_id}/record/stop", self._handle_record_stop)
         app.router.add_get("/api/rooms/{live_id}/ranklist", self._handle_room_ranklist)
         app.router.add_get("/api/rooms/{live_id}/pk_history", self._handle_room_pk_history)
+        app.router.add_get("/api/rooms/{live_id}/pk_battle/{battle_id}/detail", self._handle_room_pk_battle_detail)
         app.router.add_post("/api/rooms/{live_id}/pk_clear", self._handle_room_pk_clear)
         app.router.add_post("/api/rooms/{live_id}/pk_resolve_names", self._handle_room_pk_resolve_names)
+        app.router.add_get("/api/pk_battles/{pk_id}/detail", self._handle_pk_battle_detail)
+        app.router.add_get("/api/pk_battles/{pk_id}/export.csv", self._handle_pk_battle_detail_csv)
         app.router.add_delete("/api/pk_battles/{pk_id}", self._handle_pk_battle_delete)
+        app.router.add_get("/api/pk/query", self._handle_pk_query)
+        app.router.add_get("/api/pk/export.csv", self._handle_pk_query_export_csv)
         app.router.add_get("/api/rooms/{live_id}/export_pk.csv", self._handle_export_pk_csv)
         app.router.add_get("/api/rooms/{live_id}/ecom", self._handle_room_ecom)
         app.router.add_post("/api/rooms/{live_id}/ecom/{promotion_id}/price", self._handle_room_ecom_set_price)
@@ -1020,6 +1025,158 @@ class LocalAppServer:
             deleted = await asyncio.to_thread(self.db.clear_room_pk_battles, user["id"], lid)
             pk_snap = {"active": None, "is_pk_active": False, "matches": [], "total_matches": 0, "wins": 0, "losses": 0, "draws": 0}
         return web.json_response({"ok": True, "deleted": deleted, "pk": pk_snap})
+
+    async def _handle_pk_battle_detail(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            pk_id = int(request.match_info["pk_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的 PK 记录 ID"}, status=400)
+        detail = await asyncio.to_thread(self.db.get_pk_battle_detail, user["id"], pk_id)
+        if not detail:
+            return web.json_response({"ok": False, "error": "未找到该场 PK 记录"}, status=404)
+        # Prefer fresher live in-memory contributors if this battle is currently active
+        b = detail["battle"]
+        sess = tenant.manager.get_room(b["live_id"])
+        if sess is not None and b.get("status") in ("active", "punish"):
+            live_d = sess.pk.get_live_battle_detail(b["battle_id"])
+            if live_d and live_d["total_contributors"] >= detail["total_contributors"]:
+                live_d["battle"]["id"] = b["id"]
+                detail = live_d
+        return web.json_response({"ok": True, **detail})
+
+    async def _handle_room_pk_battle_detail(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        lid = str(request.match_info["live_id"] or "").strip()
+        bid = str(request.match_info["battle_id"] or "").strip()
+        sess = tenant.manager.get_room(lid)
+        live_d = sess.pk.get_live_battle_detail(bid) if sess is not None else None
+        db_d = await asyncio.to_thread(self.db.get_pk_battle_detail_by_battle_id, user["id"], lid, bid)
+        if live_d and (not db_d or live_d["total_contributors"] >= db_d["total_contributors"]):
+            if db_d and not live_d["battle"].get("id"):
+                live_d["battle"]["id"] = db_d["battle"]["id"]
+            return web.json_response({"ok": True, **live_d})
+        if db_d:
+            return web.json_response({"ok": True, **db_d})
+        return web.json_response({"ok": False, "error": "未找到该场 PK 详情"}, status=404)
+
+    async def _handle_pk_battle_detail_csv(self, request: web.Request) -> web.Response:
+        user, tenant = self._require_user(request)
+        try:
+            pk_id = int(request.match_info["pk_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的 PK 记录 ID"}, status=400)
+        detail = await asyncio.to_thread(self.db.get_pk_battle_detail, user["id"], pk_id)
+        if not detail:
+            return web.json_response({"ok": False, "error": "未找到该场 PK 记录"}, status=404)
+        b = detail["battle"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["阵营", "名次", "所属主播", "贡献观众", "观众UID", "财富等级", "本场PK上分", "占本方比(%)", "估算金额(元)", "礼物明细", "数据来源"])
+        src_cn = {"ws_gift": "实时送礼全量", "pk_army": "官方PK军团", "merged": "双源融合"}
+        for side_lbl, arr in (("我方", detail["self_contributors"]), ("对方", detail["opp_contributors"])):
+            for c in arr:
+                w.writerow([
+                    side_lbl, c.get("rank", ""), c.get("anchor_name", ""),
+                    c.get("nickname", ""), c.get("contributor_uid", ""), c.get("pay_level", 0),
+                    c.get("score", 0), c.get("share_pct", 0.0), c.get("est_rmb", 0.0),
+                    c.get("gifts_text", ""), src_cn.get(c.get("source", ""), c.get("source", "")),
+                ])
+        fname = f"pk_detail_{_safe_filename_part(b.get('anchor_name') or b.get('live_id'))}_{pk_id}.csv"
+        return web.Response(
+            body=("\ufeff" + buf.getvalue()).encode("utf-8"),
+            content_type="text/csv",
+            charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    async def _handle_pk_query(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        room = str(request.query.get("room") or "").strip()
+        try:
+            days = int(request.query.get("days") or 30)
+        except ValueError:
+            days = 30
+        result = str(request.query.get("result") or "").strip()
+        opponent = str(request.query.get("opponent") or "").strip()
+        contributor = str(request.query.get("contributor") or "").strip()
+        try:
+            min_score = max(0, int(request.query.get("min_score") or 0))
+        except ValueError:
+            min_score = 0
+        try:
+            limit = max(1, min(500, int(request.query.get("limit") or 200)))
+        except ValueError:
+            limit = 200
+        data = await asyncio.to_thread(
+            self.db.query_pk_battles,
+            user["id"],
+            room,
+            days,
+            result,
+            opponent,
+            contributor,
+            min_score,
+            limit,
+        )
+        rooms = await asyncio.to_thread(self.db.get_user_all_history_rooms, user["id"], 30)
+        pk_rooms = [
+            {"live_id": r["live_id"], "anchor_name": r["anchor_name"], "pk_count": r.get("pk_count", 0)}
+            for r in rooms
+            if int(r.get("pk_count") or 0) > 0
+        ]
+        return web.json_response({"ok": True, **data, "rooms": pk_rooms})
+
+    async def _handle_pk_query_export_csv(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        room = str(request.query.get("room") or "").strip()
+        try:
+            days = int(request.query.get("days") or 30)
+        except ValueError:
+            days = 30
+        result = str(request.query.get("result") or "").strip()
+        opponent = str(request.query.get("opponent") or "").strip()
+        contributor = str(request.query.get("contributor") or "").strip()
+        mode = str(request.query.get("mode") or "battles").strip()
+        try:
+            min_score = max(0, int(request.query.get("min_score") or 0))
+        except ValueError:
+            min_score = 0
+        data = await asyncio.to_thread(
+            self.db.query_pk_battles,
+            user["id"], room, days, result, opponent, contributor, min_score, 500,
+        )
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        if mode == "contributors":
+            w.writerow(["名次", "阵营", "贡献观众", "财富等级", "累计PK上分", "估算金额(元)", "参与PK场次", "场均上分", "单场最高", "参战胜率(%)", "主要礼物", "最近出场"])
+            for idx, c in enumerate(data.get("top_contributors") or [], 1):
+                w.writerow([
+                    idx, "我方" if c["team_side"] == "self" else "对方",
+                    c["nickname"], c["pay_level"], c["total_score"], c["est_rmb"],
+                    c["battle_count"], c["avg_score"], c["max_single_score"],
+                    c["win_rate"], c["gifts_text"], c["last_battle_at"],
+                ])
+            fname = "pk_contributors_rank.csv"
+        else:
+            w.writerow(["开始时间", "结束时间", "模式", "我方阵容", "对手阵容", "我方PK值", "对手PK值", "分差", "结果", "我方Top3上分", "对手Top3上分"])
+            res_cn = {"win": "胜", "lose": "负", "draw": "平", "live": "进行中"}
+            for b in data.get("battles") or []:
+                ts_str = " / ".join(f"{x['nickname']}:{x['score']}" for x in (b.get("top_self_contributors") or []))
+                to_str = " / ".join(f"{x['nickname']}:{x['score']}" for x in (b.get("top_opp_contributors") or []))
+                w.writerow([
+                    b["started_at"], b["ended_at"], b["mode_label"],
+                    b["self_team_label"], b["opponent_name"],
+                    b["self_score"], b["opponent_score"], b["diff"],
+                    res_cn.get(b["result"], b["result"]), ts_str, to_str,
+                ])
+            fname = "pk_battles_query.csv"
+        return web.Response(
+            body=("\ufeff" + buf.getvalue()).encode("utf-8"),
+            content_type="text/csv",
+            charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
 
     async def _handle_pk_battle_delete(self, request: web.Request) -> web.Response:
         user, tenant = self._require_user(request)

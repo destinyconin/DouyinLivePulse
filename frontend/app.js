@@ -99,6 +99,11 @@
     historyDrawerOpen: false,
     historySubtab: "daily",
     pkHistoryOpen: false,
+    pkqTab: "battles",
+    pkqData: null,
+    pkDetailData: null,
+    pkDetailSide: "self",
+    pkDetailSearch: "",
     ecomListOpen: false,
     ecomFilter: "all",
     ecomSearch: "",
@@ -271,13 +276,15 @@
     document.querySelectorAll(".cl-nav-item[data-view], .mbn-item[data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
-    ["monitor", "overview", "history", "shortvideo", "hotboards", "productboards", "product", "recordings", "admin"].forEach((v) => {
+    ["monitor", "overview", "pkquery", "history", "shortvideo", "hotboards", "productboards", "product", "recordings", "admin"].forEach((v) => {
       const paneId = v === "shortvideo"
         ? "viewShortVideo"
         : v === "hotboards"
         ? "viewHotBoards"
         : v === "productboards"
         ? "viewProductBoards"
+        : v === "pkquery"
+        ? "viewPkQuery"
         : ("view" + v.charAt(0).toUpperCase() + v.slice(1));
       const pane = $(paneId);
       if (pane) pane.classList.toggle("hidden", v !== view);
@@ -285,6 +292,7 @@
     closeMobileSidebar();
 
     if (view === "overview") renderOverviewGrid();
+    else if (view === "pkquery") loadPkQuery();
     else if (view === "history") loadHistoryRooms();
     else if (view === "shortvideo") { renderSvQuickAnchors(); loadSvReports(); }
     else if (view === "hotboards") loadHotBoard(false);
@@ -1395,10 +1403,26 @@
         }
         const selfDisp = m.self_team_label || m.anchor_name || "我方";
         const endSub = m.ended_at ? `<div class="sub-text mono-text">止 ${escapeHtml(m.ended_at.slice(11))}</div>` : "";
+        const topSelf = Array.isArray(m.top_self_contributors) ? m.top_self_contributors : [];
+        let contribPreview = "";
+        if (Number(m.matched_contributor_score || 0) > 0) {
+          const mSideLbl = m.matched_contributor_side === "opp" ? "对方" : "我方";
+          const mGifts = m.matched_contributor_gifts ? ` · ${escapeHtml(m.matched_contributor_gifts)}` : "";
+          contribPreview += `<span class="pk-cchip match-hi">🎯 ${escapeHtml(m.matched_contributor_name || "")}(${mSideLbl}) <strong>+${Number(m.matched_contributor_score).toLocaleString("zh-CN")}</strong>${mGifts}</span>`;
+        }
+        if (topSelf.length) {
+          contribPreview += topSelf
+            .map((c, idx) => `<span class="pk-cchip">${idx === 0 ? "👑" : `#${idx + 1}`} ${escapeHtml(c.nickname)}<strong>${formatCompact(c.score)}</strong></span>`)
+            .join("");
+        }
+        const contribHtml = contribPreview ? `<div class="pk-contrib-chips">${contribPreview}</div>` : "";
+        const cCount = Number(m.contributor_count || 0);
+        const detLbl = cCount > 0 ? `上分明细(${cCount})` : "上分明细";
+        const detBtn = `<button class="btn btn-secondary btn-xxs" data-pk-detail-id="${Number(m.id || 0)}" data-pk-detail-lid="${escapeHtml(m.live_id || state.activeRoomId || "")}" data-pk-detail-bid="${escapeHtml(m.battle_id || "")}">${detLbl}</button>`;
         const delBtn =
           !isLive && Number(m.id || 0) > 0
             ? `<button class="btn btn-outline-danger btn-xxs" data-del-pk="${m.id}">删除</button>`
-            : `<span class="sub-text">-</span>`;
+            : "";
         return `
         <tr class="${isLive ? "pk-row-live" : ""}">
           <td>
@@ -1411,13 +1435,14 @@
             <span class="sub-text"> vs </span>
             <strong class="text-accent" title="${escapeHtml(oppTip)}">${escapeHtml(m.opponent_name || "未知对手")}</strong>
             ${multiDetail}
+            ${contribHtml}
           </td>
           <td class="mono-text text-accent" style="text-align:right;font-weight:700">${ss.toLocaleString("zh-CN")}</td>
           <td class="mono-text" style="text-align:right;font-weight:600">${os.toLocaleString("zh-CN")}</td>
           <td class="mono-text ${diffCls}" style="text-align:right">${diffTxt}</td>
           <td>${badge}</td>
           <td class="mono-text" style="text-align:right">${formatMinSec(m.status === "active" ? m.elapsed_sec : m.duration_sec)}</td>
-          <td style="text-align:right">${delBtn}</td>
+          <td style="text-align:right;white-space:nowrap">${detBtn} ${delBtn}</td>
         </tr>`;
       })
       .join("");
@@ -1425,6 +1450,15 @@
 
   function wirePkDeleteButtons(containerEl, onDeleted) {
     if (!containerEl) return;
+    containerEl.querySelectorAll("[data-pk-detail-id]").forEach((btn) => {
+      btn.onclick = () => {
+        openPkBattleDetail({
+          pkId: Number(btn.dataset.pkDetailId || 0),
+          liveId: btn.dataset.pkDetailLid || "",
+          battleId: btn.dataset.pkDetailBid || "",
+        });
+      };
+    });
     containerEl.querySelectorAll("[data-del-pk]").forEach((btn) => {
       btn.onclick = async () => {
         if (!confirm("确定永久删除这条 PK 对阵记录吗？")) return;
@@ -1437,6 +1471,230 @@
         }
       };
     });
+  }
+
+  async function openPkBattleDetail({ pkId = 0, liveId = "", battleId = "" } = {}) {
+    try {
+      let url = "";
+      if (pkId > 0) {
+        url = `/api/pk_battles/${encodeURIComponent(pkId)}/detail`;
+      } else if (liveId && battleId) {
+        url = `/api/rooms/${encodeURIComponent(liveId)}/pk_battle/${encodeURIComponent(battleId)}/detail`;
+      } else {
+        showToast("无法定位该场 PK 记录", "error");
+        return;
+      }
+      const data = await apiGet(url);
+      state.pkDetailData = data;
+      state.pkDetailSearch = "";
+      if ($("pkDetailSearchInput")) $("pkDetailSearchInput").value = "";
+      const selfLen = (data.self_contributors || []).length;
+      const oppLen = (data.opp_contributors || []).length;
+      state.pkDetailSide = selfLen > 0 ? "self" : (oppLen > 0 ? "opp" : "all");
+      renderPkDetailModal();
+      $("pkDetailModal").classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderPkDetailModal() {
+    const d = state.pkDetailData;
+    if (!d || !d.battle) return;
+    const b = d.battle;
+    const selfList = d.self_contributors || [];
+    const oppList = d.opp_contributors || [];
+    const ss = Number(b.self_score || 0);
+    const os = Number(b.opponent_score || 0);
+    const diff = ss - os;
+
+    $("pkDetailTitle").textContent = `⚔ 本场 PK 上分明细 · ${b.self_team_label || b.anchor_name}`;
+    $("pkDetailSub").textContent = `${b.started_at || "-"} ${b.ended_at ? `~ ${b.ended_at.slice(11)}` : ""} · 已记录上分观众 ${d.total_contributors || 0} 人`;
+    $("pkDetailModeBadge").textContent = b.mode_label || "1v1 PK";
+    $("pkDetailSelfName").textContent = b.self_team_label || b.anchor_name || "我方";
+    $("pkDetailSelfScore").textContent = ss.toLocaleString("zh-CN");
+    $("pkDetailOppName").textContent = b.opponent_name || "对手";
+    $("pkDetailOppScore").textContent = os.toLocaleString("zh-CN");
+    $("pkDetailDiff").textContent = `分差 ${diff > 0 ? "+" : ""}${diff.toLocaleString("zh-CN")}`;
+    $("pkDetailDurText").textContent = `时长 ${formatMinSec(b.duration_sec || 0)}`;
+
+    const resBadge = $("pkDetailResBadge");
+    if (b.status === "active") { resBadge.textContent = "● 进行中"; resBadge.className = "badge badge-danger"; }
+    else if (b.status === "punish") { resBadge.textContent = "惩罚阶段"; resBadge.className = "badge badge-warm"; }
+    else if (b.result === "win") { resBadge.textContent = "我方胜"; resBadge.className = "badge badge-success"; }
+    else if (b.result === "lose") { resBadge.textContent = "我方负"; resBadge.className = "badge badge-danger"; }
+    else { resBadge.textContent = "平局"; resBadge.className = "badge badge-neutral"; }
+
+    const tot = ss + os;
+    const spct = tot > 0 ? Math.max(4, Math.min(96, (ss / tot) * 100)) : 50;
+    $("pkDetailBarSelf").style.width = `${spct.toFixed(1)}%`;
+    $("pkDetailBarOpp").style.width = `${(100 - spct).toFixed(1)}%`;
+
+    const chips = $("pkDetailPartChips");
+    const parts = b.participants || [];
+    if (parts.length > 2) {
+      const isTeam = String(b.mode_label || "").includes("团战");
+      chips.innerHTML = parts
+        .map((p) => {
+          const isSelfSide = p.team_side === "self" || (!p.team_side && p.is_self);
+          const tag = isTeam ? (isSelfSide ? "[我方] " : "[对方] ") : "";
+          return `<span class="pk-pchip ${isSelfSide ? "self pk-chip-self" : "pk-chip-opp"}">${tag}${escapeHtml(p.nickname)}<strong>${Number(p.score || 0).toLocaleString("zh-CN")}</strong></span>`;
+        })
+        .join("");
+      chips.classList.remove("hidden");
+    } else {
+      chips.classList.add("hidden");
+    }
+
+    $("pkDetailExportBtn").classList.toggle("hidden", !Number(b.id || 0));
+    $("pkDetailTabSelf").textContent = `我方上分榜 (${selfList.length})`;
+    $("pkDetailTabOpp").textContent = `对方上分榜 (${oppList.length})`;
+    $("pkDetailTabAll").textContent = `全部明细 (${selfList.length + oppList.length})`;
+    document.querySelectorAll("#pkDetailSideTabs .sub-pill").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.pkdside === state.pkDetailSide);
+    });
+
+    let rows = [];
+    if (state.pkDetailSide === "self") rows = selfList;
+    else if (state.pkDetailSide === "opp") rows = oppList;
+    else rows = [...selfList, ...oppList].sort((a, c) => (c.score || 0) - (a.score || 0));
+
+    const kw = (state.pkDetailSearch || "").trim().toLowerCase();
+    if (kw) {
+      rows = rows.filter((r) =>
+        `${r.nickname || ""} ${r.anchor_name || ""} ${r.gifts_text || ""} ${r.contributor_uid || ""}`.toLowerCase().includes(kw)
+      );
+    }
+
+    const tbody = $("pkDetailBody");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-mini">${
+        d.total_contributors > 0
+          ? "没有匹配该关键词的上分观众"
+          : "该场为 v4.7 升级前或暂无上分明细记录的历史 PK；升级后新监控的每场 PK 将自动全量记录我方上分观众（含礼物明细）与官方 PK 军团"
+      }</td></tr>`;
+      return;
+    }
+
+    const srcLabels = { ws_gift: "实时全量送礼", pk_army: "官方PK军团", merged: "双源融合" };
+    tbody.innerHTML = rows
+      .map((c, idx) => {
+        const rk = idx + 1;
+        const sideTag = c.team_side === "opp"
+          ? `<span class="badge badge-neutral">对方</span>`
+          : `<span class="badge badge-warm">我方</span>`;
+        const lvTag = Number(c.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${c.pay_level}</span>` : "";
+        const srcTag = `<span class="pb-tag">${escapeHtml(srcLabels[c.source] || c.source || "")}</span>`;
+        const giftTxt = c.gifts_text ? `<div class="sub-text">${escapeHtml(c.gifts_text)}</div>` : "";
+        return `
+        <tr>
+          <td><span class="hb-rank-num ${rk <= 3 ? "r" + rk : ""}">${rk}</span></td>
+          <td>${sideTag} <span class="sub-text">${escapeHtml(c.anchor_name || "")}</span></td>
+          <td>${lvTag} <strong>${escapeHtml(c.nickname)}</strong></td>
+          <td class="mono-text text-accent" style="text-align:right;font-weight:700">${Number(c.score || 0).toLocaleString("zh-CN")}</td>
+          <td class="mono-text" style="text-align:right">${Number(c.share_pct || 0).toFixed(1)}%</td>
+          <td class="mono-text" style="text-align:right">¥${Number(c.est_rmb || 0).toLocaleString("zh-CN")}</td>
+          <td>${srcTag}${giftTxt}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function buildPkQueryParams() {
+    const p = new URLSearchParams();
+    p.set("room", $("pkqRoomSelect")?.value || "all");
+    p.set("days", $("pkqDaysSelect")?.value ?? "30");
+    if ($("pkqResultSelect")?.value) p.set("result", $("pkqResultSelect").value);
+    if ($("pkqOpponentInput")?.value.trim()) p.set("opponent", $("pkqOpponentInput").value.trim());
+    if ($("pkqContributorInput")?.value.trim()) p.set("contributor", $("pkqContributorInput").value.trim());
+    if ($("pkqMinScoreSelect")?.value && $("pkqMinScoreSelect").value !== "0") p.set("min_score", $("pkqMinScoreSelect").value);
+    return p;
+  }
+
+  async function loadPkQuery() {
+    try {
+      const qs = buildPkQueryParams().toString();
+      const data = await apiGet(`/api/pk/query?${qs}`);
+      state.pkqData = data;
+      // Populate room selector without losing current selection
+      const sel = $("pkqRoomSelect");
+      if (sel && Array.isArray(data.rooms)) {
+        const curVal = sel.value || "all";
+        sel.innerHTML = `<option value="all">全部监控房间</option>` + data.rooms
+          .map((r) => `<option value="${escapeHtml(r.live_id)}">${escapeHtml(r.anchor_name)} (${r.pk_count}场)</option>`)
+          .join("");
+        if ([...sel.options].some((o) => o.value === curVal)) sel.value = curVal;
+      }
+      renderPkQuery();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderPkQuery() {
+    const d = state.pkqData;
+    if (!d) return;
+    const s = d.summary || {};
+    $("pkqKpiBattles").textContent = Number(s.total_battles || 0).toLocaleString("zh-CN");
+    $("pkqKpiWinRate").textContent = `${Number(s.win_rate || 0).toFixed(1)}%`;
+    $("pkqKpiRecord").textContent = `${s.wins || 0}胜 ${s.losses || 0}负`;
+    $("pkqKpiDraws").textContent = `${s.draws || 0} 场`;
+    $("pkqKpiSelfSum").textContent = formatCompact(s.total_self_score || 0);
+    $("pkqKpiOppSum").textContent = formatCompact(s.total_opp_score || 0);
+    $("pkqKpiMaxScore").textContent = formatCompact(s.max_self_score || 0);
+    $("pkqKpiMaxRmb").textContent = `¥${formatCompact(Math.round((s.max_self_score || 0) / 10))}`;
+    $("pkqKpiContribCnt").textContent = Number(s.unique_contributors || 0).toLocaleString("zh-CN");
+    $("pkqKpiMvpName").textContent = s.mvp_name || "-";
+    $("pkqKpiMvpName").title = s.mvp_name || "";
+    $("pkqKpiMvpScore").textContent = Number(s.mvp_score || 0).toLocaleString("zh-CN");
+
+    document.querySelectorAll("#pkqModeTabs .sub-pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pkqtab === state.pkqTab);
+    });
+    $("pkqBattlesPane").classList.toggle("hidden", state.pkqTab !== "battles");
+    $("pkqContributorsPane").classList.toggle("hidden", state.pkqTab !== "contributors");
+
+    const battles = d.battles || [];
+    const tbody = $("pkqBattlesBody");
+    tbody.innerHTML = renderPkRowsHtml(battles, "当前筛选条件下暂无匹配的 PK 场次记录");
+    wirePkDeleteButtons(tbody, () => loadPkQuery());
+
+    const contribs = d.top_contributors || [];
+    const ctbody = $("pkqContributorsBody");
+    if (!contribs.length) {
+      ctbody.innerHTML = `<tr><td colspan="11" class="empty-mini">当前筛选条件下暂无已记录的 PK 上分观众（新开打的 PK 会实时记录每位上分观众）</td></tr>`;
+    } else {
+      ctbody.innerHTML = contribs
+        .map((c, idx) => {
+          const rk = idx + 1;
+          const sideTag = c.team_side === "opp"
+            ? `<span class="badge badge-neutral">对方</span>`
+            : `<span class="badge badge-warm">我方</span>`;
+          const lvTag = Number(c.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${c.pay_level}</span>` : "";
+          return `
+          <tr>
+            <td><span class="hb-rank-num ${rk <= 3 ? "r" + rk : ""}">${rk}</span></td>
+            <td>${sideTag}</td>
+            <td>${lvTag} <strong>${escapeHtml(c.nickname)}</strong></td>
+            <td class="mono-text text-accent" style="text-align:right;font-weight:700">${Number(c.total_score || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text" style="text-align:right">¥${Number(c.est_rmb || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text" style="text-align:right">${c.battle_count} 场</td>
+            <td class="mono-text" style="text-align:right">${Number(c.max_single_score || 0).toLocaleString("zh-CN")}</td>
+            <td class="mono-text" style="text-align:right">${Number(c.win_rate || 0).toFixed(1)}%</td>
+            <td class="sub-text" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(c.gifts_text || "")}">${escapeHtml(c.gifts_text || "-")}</td>
+            <td class="mono-text">${escapeHtml(c.last_battle_at || "-")}</td>
+            <td style="text-align:right"><button class="btn btn-secondary btn-xxs" data-pkq-filter-user="${escapeHtml(c.nickname)}">查他场次</button></td>
+          </tr>`;
+        })
+        .join("");
+      ctbody.querySelectorAll("[data-pkq-filter-user]").forEach((btn) => {
+        btn.onclick = () => {
+          $("pkqContributorInput").value = btn.dataset.pkqFilterUser || "";
+          state.pkqTab = "battles";
+          loadPkQuery();
+        };
+      });
+    }
   }
 
   function renderPkDashboard(pk) {
@@ -1563,7 +1821,7 @@
     }
 
     if (showTable) {
-      const pkSig = `${state.activeRoomId}|${matches.length}|${matches[0]?.battle_id || ""}|${matches[0]?.self_score || 0}|${matches[0]?.opponent_score || 0}|${matches[0]?.status || ""}`;
+      const pkSig = `${state.activeRoomId}|${matches.length}|${matches[0]?.battle_id || ""}|${matches[0]?.self_score || 0}|${matches[0]?.opponent_score || 0}|${matches[0]?.status || ""}|${matches[0]?.contributor_count || 0}`;
       if (pkSig !== state._sigs.pk) {
         state._sigs.pk = pkSig;
         $("pkHistoryBody").innerHTML = renderPkRowsHtml(matches, "暂无 PK 场次记录（连麦开打 PK 后每场将自动分开记录在此）");
@@ -4786,6 +5044,82 @@
     });
     if ($("pkQuickBanner")) {
       $("pkQuickBanner").onclick = () => setMonitorTab("pk");
+    }
+    if ($("openPkQueryJumpBtn")) {
+      $("openPkQueryJumpBtn").onclick = () => {
+        switchView("pkquery");
+        if (state.activeRoomId && $("pkqRoomSelect")) {
+          const optExists = [...$("pkqRoomSelect").options].some((o) => o.value === state.activeRoomId);
+          if (optExists) $("pkqRoomSelect").value = state.activeRoomId;
+        }
+      };
+    }
+    if ($("pkLiveDetailBtn")) {
+      $("pkLiveDetailBtn").onclick = () => {
+        const act = state.active?.pk?.active;
+        if (!act) { showToast("当前暂无进行中的 PK", "error"); return; }
+        openPkBattleDetail({
+          pkId: Number(act.id || 0),
+          liveId: state.activeRoomId || act.live_id || "",
+          battleId: act.battle_id || "",
+        });
+      };
+    }
+    // Single-Match PK Contributor Detail Modal controls
+    if ($("closePkDetailModalBtn")) {
+      $("closePkDetailModalBtn").onclick = () => $("pkDetailModal").classList.add("hidden");
+    }
+    document.querySelectorAll("#pkDetailSideTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pkDetailSide = btn.dataset.pkdside || "self";
+        renderPkDetailModal();
+      };
+    });
+    if ($("pkDetailSearchInput")) {
+      $("pkDetailSearchInput").oninput = () => {
+        state.pkDetailSearch = $("pkDetailSearchInput").value;
+        renderPkDetailModal();
+      };
+    }
+    if ($("pkDetailExportBtn")) {
+      $("pkDetailExportBtn").onclick = () => {
+        const pkId = Number(state.pkDetailData?.battle?.id || 0);
+        if (!pkId) { showToast("本场 PK 尚未入库完成，请稍后导出", "error"); return; }
+        window.open(`/api/pk_battles/${encodeURIComponent(pkId)}/export.csv`, "_blank");
+      };
+    }
+    // Multi-Dimensional PK Data Query Center controls
+    if ($("pkqSearchBtn")) $("pkqSearchBtn").onclick = loadPkQuery;
+    if ($("pkQueryRefreshBtn")) $("pkQueryRefreshBtn").onclick = loadPkQuery;
+    if ($("pkqResetBtn")) {
+      $("pkqResetBtn").onclick = () => {
+        $("pkqRoomSelect").value = "all";
+        $("pkqDaysSelect").value = "30";
+        $("pkqResultSelect").value = "";
+        $("pkqMinScoreSelect").value = "0";
+        $("pkqOpponentInput").value = "";
+        $("pkqContributorInput").value = "";
+        loadPkQuery();
+      };
+    }
+    ["pkqRoomSelect", "pkqDaysSelect", "pkqResultSelect", "pkqMinScoreSelect"].forEach((id) => {
+      if ($(id)) $(id).onchange = loadPkQuery;
+    });
+    ["pkqOpponentInput", "pkqContributorInput"].forEach((id) => {
+      if ($(id)) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") loadPkQuery(); });
+    });
+    document.querySelectorAll("#pkqModeTabs .sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.pkqTab = btn.dataset.pkqtab || "battles";
+        renderPkQuery();
+      };
+    });
+    if ($("pkQueryExportBtn")) {
+      $("pkQueryExportBtn").onclick = () => {
+        const p = buildPkQueryParams();
+        p.set("mode", state.pkqTab === "contributors" ? "contributors" : "battles");
+        window.open(`/api/pk/export.csv?${p.toString()}`, "_blank");
+      };
     }
     // Recordings fast download cancel & Direct Link Modal copy buttons
     if ($("fastDlCancelBtn")) {

@@ -112,6 +112,15 @@ METHOD_TO_CATEGORY: dict[str, str] = {
     "RoomIndicatorMessage": "analytics",
 }
 
+# Wire method aliases Douyin Webcast sometimes uses on PushFrame (suffix 'Method' / 'Finish')
+METHOD_ALIAS_MAP: dict[str, str] = {
+    "LinkMicArmiesMethod": "LinkMicArmies",
+    "LinkMicBattleMethod": "LinkMicBattle",
+    "LinkMicBattleFinishMethod": "LinkMicBattleFinish",
+    "LinkMicBattlePunishFinish": "LinkMicBattlePunish",
+    "LinkMicBattlePunishMethod": "LinkMicBattlePunish",
+}
+
 WS_HOSTS: tuple[str, ...] = (
     "webcast5-ws-web-lf.douyin.com",
     "webcast5-ws-web-hl.douyin.com",
@@ -1759,7 +1768,8 @@ class RoomMonitorSession:
         deep_mute = bool(self.config.get_options().get("deep_mute", False))
 
         for msg in response.messages:
-            method = msg.method.removeprefix("Webcast")
+            raw_method = msg.method.removeprefix("Webcast")
+            method = METHOD_ALIAS_MAP.get(raw_method, raw_method)
             category = METHOD_TO_CATEGORY.get(method)
             if not category:
                 continue
@@ -1877,6 +1887,19 @@ class RoomMonitorSession:
             )
             if calc.get("duplicate"):
                 return
+            # Record full per-viewer PK gift contribution whenever a PK is active in this room
+            if calc.get("delta_diamonds", 0) > 0:
+                to_uid_s = str(getattr(m.to_user, "id_str", "") or getattr(m.to_user, "id", "") or "")
+                self.pk.ingest_room_gift(
+                    user_id=u["id"],
+                    nickname=u["nickname"],
+                    gift_name=gift_name,
+                    delta_units=calc.get("delta_units", 1),
+                    delta_diamonds=calc["delta_diamonds"],
+                    pay_level=u["pay_level"],
+                    display_id=u.get("display_id", ""),
+                    to_user_id=to_uid_s,
+                )
             # Fansclub badge gift detection (only once on first frame of a combo, after dedup; record_fansclub also dedups per user)
             if (
                 calc.get("delta_units", 0) > 0
@@ -1942,6 +1965,19 @@ class RoomMonitorSession:
             )
             if calc.get("duplicate"):
                 return
+            # Record full per-viewer PK gift contribution whenever a PK is active in this room
+            if calc.get("delta_diamonds", 0) > 0:
+                to_uid_s = str(getattr(m.to_user, "id_str", "") or getattr(m.to_user, "id", "") or "")
+                self.pk.ingest_room_gift(
+                    user_id=u["id"],
+                    nickname=u["nickname"],
+                    gift_name=gift_name,
+                    delta_units=calc.get("delta_units", 1),
+                    delta_diamonds=calc["delta_diamonds"],
+                    pay_level=u["pay_level"],
+                    display_id=u.get("display_id", ""),
+                    to_user_id=to_uid_s,
+                )
             diamond_str = f" · {calc['combo_diamonds']} 音浪" if calc["combo_diamonds"] > 0 else ""
             self._emit_event("gift", f"送出 {gift_name} ×{calc['combo_units']}{diamond_str}", user=u, meta={"gift_name": gift_name, "light": True})
 
@@ -2542,9 +2578,18 @@ class RoomMonitorSession:
                     for c in (getattr(clist, "contributor_list", None) or []):
                         cu = getattr(c, "user", None)
                         cnick = str(getattr(cu, "nickname", "") or "").replace(ZWSP, "").strip()
+                        cuid = str(getattr(c, "user_id", "") or getattr(cu, "id_str", "") or getattr(cu, "id", "") or "")
+                        coid = str(getattr(c, "open_id", "") or "")
                         csc = int(getattr(c, "score", 0) or 0)
-                        if cnick:
-                            items.append({"nickname": cnick, "score": csc})
+                        cpl = _extract_user_info(cu)["pay_level"] if cu is not None else 0
+                        if (cnick or cuid) and csc > 0:
+                            items.append({
+                                "user_id": cuid,
+                                "open_id": coid,
+                                "nickname": cnick,
+                                "pay_level": cpl,
+                                "score": csc,
+                            })
                     if items:
                         contrib_map[str(aid)] = items
 
@@ -2612,10 +2657,17 @@ class RoomMonitorSession:
                         aid_s = str(aid)
                         items = []
                         for x in (getattr(ua, "user_armies", None) or []):
-                            items.append({
-                                "nickname": str(getattr(x, "nickname", "") or "").replace(ZWSP, "").strip(),
-                                "score": int(getattr(x, "score", 0) or 0),
-                            })
+                            xuid = str(getattr(x, "user_id", "") or "")
+                            xoid = str(getattr(x, "open_id", "") or "")
+                            xnick = str(getattr(x, "nickname", "") or "").replace(ZWSP, "").strip()
+                            xsc = int(getattr(x, "score", 0) or 0)
+                            if (xnick or xuid) and xsc > 0:
+                                items.append({
+                                    "user_id": xuid,
+                                    "open_id": xoid,
+                                    "nickname": xnick,
+                                    "score": xsc,
+                                })
                         if items or aid_s:
                             armies_by_anchor[aid_s] = items
 
@@ -2626,10 +2678,15 @@ class RoomMonitorSession:
                     items = []
                     for rk in (getattr(bac, "ranks", None) or []):
                         ru = getattr(rk, "user", None)
-                        items.append({
-                            "nickname": str(getattr(ru, "nickname", "") or "").replace(ZWSP, "").strip(),
-                            "score": int(getattr(rk, "score", 0) or 0),
-                        })
+                        ru_info = _extract_user_info(ru) if ru is not None else {"id": "", "nickname": "", "pay_level": 0}
+                        rsc = int(getattr(rk, "score", 0) or 0) + int(getattr(rk, "grade_buff_score", 0) or 0)
+                        if (ru_info["nickname"] or ru_info["id"]) and rsc > 0:
+                            items.append({
+                                "user_id": ru_info["id"],
+                                "nickname": ru_info["nickname"],
+                                "pay_level": ru_info["pay_level"],
+                                "score": rsc,
+                            })
                     if items or aid_s not in armies_by_anchor:
                         armies_by_anchor[aid_s] = items
 
@@ -2656,13 +2713,18 @@ class RoomMonitorSession:
             armies_map: dict[str, list[dict[str, Any]]] = {}
             for ba in (getattr(m, "battle_armies", None) or []):
                 aid = str(getattr(ba, "anchor_id_str", "") or getattr(ba, "anchor_id", "") or getattr(ba, "anchor_open_id", "") or "")
-                items = [
-                    {
-                        "nickname": str(getattr(ru, "nickname", "") or "").replace(ZWSP, "").strip(),
-                        "score": int(getattr(ru, "score", 0) or 0),
-                    }
-                    for ru in (getattr(ba, "rank_list", None) or [])
-                ]
+                items = []
+                for ru in (getattr(ba, "rank_list", None) or []):
+                    ruid = str(getattr(ru, "user_id_str", "") or getattr(ru, "user_id", "") or getattr(ru, "open_id", "") or "")
+                    rnick = str(getattr(ru, "nickname", "") or "").replace(ZWSP, "").strip()
+                    rsc = int(getattr(ru, "score", 0) or 0)
+                    if (rnick or ruid) and rsc > 0:
+                        items.append({
+                            "user_id": ruid,
+                            "open_id": str(getattr(ru, "open_id", "") or ""),
+                            "nickname": rnick,
+                            "score": rsc,
+                        })
                 if aid and items:
                     armies_map[aid] = items
 
@@ -2697,6 +2759,7 @@ class RoomMonitorSession:
                 theme=theme,
                 participants=parts,
                 scores=final_scores,
+                armies_by_anchor=armies_map,
             )
             self._set_status(self._status, self._status_message)
 

@@ -1463,3 +1463,69 @@ textarea { resize: vertical; }
   gap: 5px;
   flex-wrap: nowrap;
 }
+
+/* ==========================================================================
+   v4.7 PK Contributor Detail Modal & Multi-Dimensional PK Data Query Center
+   ========================================================================== */
+.pkq-filter-card { padding: 12px 14px; }
+.pkq-filters-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.pkq-filters-grid .field:last-child { grid-column: span 2; }
+.pkq-search-inline { display: flex; align-items: center; gap: 6px; }
+.pkq-search-inline input { flex: 1; min-width: 0; width: 100% !important; }
+.pkq-filters-grid select, .pkq-filters-grid input { width: 100% !important; }
+.pk-contrib-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.pk-cchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--text);
+  border: 1px solid rgba(217, 119, 87, 0.28);
+}
+.pk-cchip strong { font-family: var(--mono); color: var(--accent); }
+.pk-cchip.match-hi {
+  background: var(--success-soft);
+  border-color: rgba(45, 125, 91, 0.42);
+  color: var(--success);
+  font-weight: 600;
+}
+.pk-detail-hero {
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.pk-detail-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+}
+.pk-dside { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pk-dside.opp { align-items: flex-end; text-align: right; }
+.pk-dside-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.pk-dside-score { font-size: 22px; font-weight: 800; line-height: 1.15; }
+.pk-dvs { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+
+@media (max-width: 1120px) {
+  .pkq-filters-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .pkq-filters-grid .field:last-child { grid-column: span 3; }
+}
+@media (max-width: 860px) {
+  .pkq-filters-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .pkq-filters-grid .field:last-child { grid-column: span 2; }
+  .pk-dside-score { font-size: 17px; }
+}

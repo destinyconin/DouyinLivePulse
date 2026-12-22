@@ -264,6 +264,32 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pk_user_room_time ON pk_battles(user_id, live_id, started_at DESC);
 
+                CREATE TABLE IF NOT EXISTS pk_contributors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    live_id TEXT NOT NULL,
+                    battle_id TEXT NOT NULL,
+                    anchor_uid TEXT NOT NULL DEFAULT '',
+                    anchor_name TEXT NOT NULL DEFAULT '',
+                    team_side TEXT NOT NULL DEFAULT 'self',
+                    contributor_key TEXT NOT NULL,
+                    contributor_uid TEXT NOT NULL DEFAULT '',
+                    contributor_name TEXT NOT NULL DEFAULT '',
+                    display_id TEXT NOT NULL DEFAULT '',
+                    pay_level INTEGER NOT NULL DEFAULT 0,
+                    score INTEGER NOT NULL DEFAULT 0,
+                    gift_diamonds INTEGER NOT NULL DEFAULT 0,
+                    gift_count INTEGER NOT NULL DEFAULT 0,
+                    gifts_json TEXT NOT NULL DEFAULT '{}',
+                    source TEXT NOT NULL DEFAULT 'ws_gift',
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    UNIQUE(user_id, live_id, battle_id, anchor_uid, contributor_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pkc_battle ON pk_contributors(user_id, live_id, battle_id, score DESC);
+                CREATE INDEX IF NOT EXISTS idx_pkc_user_name ON pk_contributors(user_id, contributor_name, score DESC);
+                CREATE INDEX IF NOT EXISTS idx_pkc_live_time ON pk_contributors(user_id, live_id, updated_at DESC);
+
                 CREATE TABLE IF NOT EXISTS ecom_products (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL,
@@ -982,6 +1008,7 @@ class Database:
             conn.execute("DELETE FROM monitor_snapshots WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM monitor_sessions WHERE started_at < ?", (cutoff,))
             conn.execute("DELETE FROM pk_battles WHERE started_at < ?", (cutoff,))
+            conn.execute("DELETE FROM pk_contributors WHERE updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM ecom_products WHERE updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM room_lotteries WHERE updated_at < ?", (cutoff,))
             conn.execute("DELETE FROM room_timeline_events WHERE ts < ?", (cutoff,))
@@ -2111,6 +2138,38 @@ class Database:
                 ).fetchall()
         out: list[dict[str, Any]] = []
         total = len(rows)
+        # Batch-load contributor counts & top-3 preview per battle_id
+        contrib_meta: dict[str, dict[str, Any]] = {}
+        bids = [str(r["battle_id"]) for r in rows if r["battle_id"]]
+        if bids:
+            with self._lock, self._connect() as conn:
+                placeholders = ",".join("?" for _ in bids)
+                crows = conn.execute(
+                    f"""
+                    SELECT battle_id, team_side, contributor_name, pay_level, score, gift_diamonds
+                    FROM pk_contributors
+                    WHERE user_id=? AND live_id=? AND battle_id IN ({placeholders})
+                    ORDER BY score DESC, gift_diamonds DESC
+                    """,
+                    (uid, lid, *bids),
+                ).fetchall()
+            for cr in crows:
+                b = str(cr["battle_id"])
+                cm = contrib_meta.setdefault(b, {"count": 0, "self_count": 0, "opp_count": 0, "top_self": [], "top_opp": []})
+                cm["count"] += 1
+                item = {
+                    "nickname": str(cr["contributor_name"] or "匿名观众"),
+                    "score": int(cr["score"] or cr["gift_diamonds"] or 0),
+                    "pay_level": int(cr["pay_level"] or 0),
+                }
+                if str(cr["team_side"] or "self") == "self":
+                    cm["self_count"] += 1
+                    if len(cm["top_self"]) < 3:
+                        cm["top_self"].append(item)
+                else:
+                    cm["opp_count"] += 1
+                    if len(cm["top_opp"]) < 3:
+                        cm["top_opp"].append(item)
         for idx, r in enumerate(rows):
             st_ts = float(r["started_at"] or 0.0)
             en_ts = float(r["ended_at"] or 0.0)
@@ -2132,8 +2191,10 @@ class Database:
                 if isinstance(p, dict) and p.get("team_side") == "self" and not p.get("is_self") and p.get("nickname")
             ]
             self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
+            cm = contrib_meta.get(str(r["battle_id"]), {})
             out.append({
                 "id": int(r["id"]),
+                "live_id": lid,
                 "match_no": total - idx,
                 "battle_id": r["battle_id"],
                 "channel_id": r["channel_id"] or "",
@@ -2157,11 +2218,570 @@ class Database:
                 "started_at_short": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if st_ts > 0 else "",
                 "ended_at": datetime.fromtimestamp(en_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if en_ts > 0 else "",
                 "participants": parts,
+                "contributor_count": int(cm.get("count") or 0),
+                "self_contributor_count": int(cm.get("self_count") or 0),
+                "opp_contributor_count": int(cm.get("opp_count") or 0),
+                "top_self_contributors": cm.get("top_self") or [],
+                "top_opp_contributors": cm.get("top_opp") or [],
             })
         return out
 
+    @staticmethod
+    def _format_gifts_summary(gifts_raw: Any) -> str:
+        if isinstance(gifts_raw, str):
+            try:
+                gifts = json.loads(gifts_raw or "{}")
+            except Exception:
+                gifts = {}
+        elif isinstance(gifts_raw, dict):
+            gifts = gifts_raw
+        else:
+            gifts = {}
+        if not gifts:
+            return ""
+        items = sorted(
+            ((str(k), int(v or 0)) for k, v in gifts.items() if k and int(v or 0) > 0),
+            key=lambda x: -x[1],
+        )
+        return " · ".join(f"{name}×{cnt}" for name, cnt in items[:5])
+
+    def upsert_pk_contributors(
+        self,
+        user_id: int,
+        live_id: str,
+        battle_id: str,
+        contributors: list[dict[str, Any]],
+    ) -> int:
+        """Batch upsert per-contributor PK scores & gift breakdowns into pk_contributors."""
+        uid = int(user_id)
+        lid = str(live_id).strip()
+        bid = str(battle_id).strip()
+        if not lid or not bid or not contributors:
+            return 0
+        now = time.time()
+        rows_data: list[tuple[Any, ...]] = []
+        for c in contributors:
+            ckey = str(c.get("contributor_key") or c.get("contributor_uid") or "").strip()
+            cname = str(c.get("contributor_name") or c.get("nickname") or "").strip()
+            if not ckey:
+                if not cname:
+                    continue
+                ckey = f"name:{cname}"
+            if not cname:
+                cname = f"观众#{ckey[-4:]}"
+            auid = str(c.get("anchor_uid") or "").strip()
+            aname = str(c.get("anchor_name") or "").strip()
+            tside = "opp" if str(c.get("team_side") or "self") == "opp" else "self"
+            cuid = str(c.get("contributor_uid") or "").strip()
+            did = str(c.get("display_id") or "").strip()
+            plv = max(0, int(c.get("pay_level") or 0))
+            sc = max(0, int(c.get("score") or 0))
+            gd = max(0, int(c.get("gift_diamonds") or 0))
+            gcnt = max(0, int(c.get("gift_count") or 0))
+            if sc <= 0 and gd <= 0:
+                continue
+            gifts_obj = c.get("gifts") if isinstance(c.get("gifts"), dict) else {}
+            gjson = json.dumps(gifts_obj, ensure_ascii=False) if gifts_obj else "{}"
+            src = str(c.get("source") or "ws_gift")[:16]
+            rows_data.append((
+                uid, lid, bid, auid, aname, tside, ckey, cuid, cname, did,
+                plv, max(sc, gd), gd, gcnt, gjson, src, now,
+            ))
+        if not rows_data:
+            return 0
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO pk_contributors(
+                    user_id, live_id, battle_id, anchor_uid, anchor_name, team_side,
+                    contributor_key, contributor_uid, contributor_name, display_id,
+                    pay_level, score, gift_diamonds, gift_count, gifts_json, source, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, live_id, battle_id, anchor_uid, contributor_key) DO UPDATE SET
+                    anchor_name = CASE WHEN excluded.anchor_name != '' THEN excluded.anchor_name ELSE pk_contributors.anchor_name END,
+                    team_side = excluded.team_side,
+                    contributor_uid = CASE WHEN excluded.contributor_uid != '' THEN excluded.contributor_uid ELSE pk_contributors.contributor_uid END,
+                    contributor_name = CASE
+                        WHEN excluded.contributor_name != '' AND excluded.contributor_name NOT LIKE '观众#%'
+                        THEN excluded.contributor_name
+                        ELSE pk_contributors.contributor_name
+                    END,
+                    display_id = CASE WHEN excluded.display_id != '' THEN excluded.display_id ELSE pk_contributors.display_id END,
+                    pay_level = MAX(pk_contributors.pay_level, excluded.pay_level),
+                    score = MAX(pk_contributors.score, excluded.score),
+                    gift_diamonds = MAX(pk_contributors.gift_diamonds, excluded.gift_diamonds),
+                    gift_count = MAX(pk_contributors.gift_count, excluded.gift_count),
+                    gifts_json = CASE WHEN excluded.gifts_json != '{}' THEN excluded.gifts_json ELSE pk_contributors.gifts_json END,
+                    source = CASE
+                        WHEN pk_contributors.source != excluded.source THEN 'merged'
+                        ELSE excluded.source
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                rows_data,
+            )
+            conn.commit()
+        return len(rows_data)
+
+    def _build_pk_detail_payload(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        uid = int(row["user_id"])
+        lid = str(row["live_id"])
+        bid = str(row["battle_id"])
+        st_ts = float(row["started_at"] or 0.0)
+        en_ts = float(row["ended_at"] or 0.0)
+        dur = int(row["duration_sec"] or 0)
+        if dur <= 0 and en_ts > st_ts > 0:
+            dur = int(en_ts - st_ts)
+        try:
+            parts = json.loads(row["participants_json"] or "[]")
+            if not isinstance(parts, list):
+                parts = []
+        except Exception:
+            parts = []
+        ss = int(row["self_score"] or 0)
+        os_ = int(row["opponent_score"] or 0)
+        anchor_lbl = row["anchor_name"] or f"直播间 {lid}"
+        teammates = [
+            str(p.get("nickname") or "")
+            for p in parts
+            if isinstance(p, dict) and p.get("team_side") == "self" and not p.get("is_self") and p.get("nickname")
+        ]
+        self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
+
+        crows = conn.execute(
+            """
+            SELECT * FROM pk_contributors
+            WHERE user_id=? AND live_id=? AND battle_id=?
+            ORDER BY score DESC, gift_diamonds DESC
+            LIMIT 500
+            """,
+            (uid, lid, bid),
+        ).fetchall()
+
+        self_list: list[dict[str, Any]] = []
+        opp_list: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for cr in crows:
+            side = "opp" if str(cr["team_side"] or "self") == "opp" else "self"
+            sc = max(int(cr["score"] or 0), int(cr["gift_diamonds"] or 0))
+            denom = ss if side == "self" else os_
+            pct = round((sc / denom) * 100.0, 1) if denom > 0 else 0.0
+            try:
+                gifts_dict = json.loads(cr["gifts_json"] or "{}")
+                if not isinstance(gifts_dict, dict):
+                    gifts_dict = {}
+            except Exception:
+                gifts_dict = {}
+            item = {
+                "anchor_uid": str(cr["anchor_uid"] or ""),
+                "anchor_name": str(cr["anchor_name"] or (anchor_lbl if side == "self" else row["opponent_name"] or "")),
+                "team_side": side,
+                "contributor_uid": str(cr["contributor_uid"] or ""),
+                "nickname": str(cr["contributor_name"] or "匿名观众"),
+                "display_id": str(cr["display_id"] or ""),
+                "pay_level": int(cr["pay_level"] or 0),
+                "score": sc,
+                "gift_diamonds": int(cr["gift_diamonds"] or 0),
+                "gift_count": int(cr["gift_count"] or 0),
+                "gifts": gifts_dict,
+                "gifts_text": self._format_gifts_summary(gifts_dict),
+                "share_pct": pct,
+                "est_rmb": round(sc / 10.0, 1),
+                "source": str(cr["source"] or "ws_gift"),
+            }
+            seen_keys.add((side, item["nickname"]))
+            if side == "self":
+                self_list.append(item)
+            else:
+                opp_list.append(item)
+
+        # Fallback: also surface any top_contributors embedded in legacy participants_json
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            side = "self" if (p.get("team_side") == "self" or (not p.get("team_side") and p.get("is_self"))) else "opp"
+            aname = str(p.get("nickname") or "")
+            auid = str(p.get("uid") or "")
+            denom = ss if side == "self" else os_
+            for tc in (p.get("top_contributors") or []):
+                if not isinstance(tc, dict):
+                    continue
+                nick = str(tc.get("nickname") or "").strip()
+                sc = int(tc.get("score") or 0)
+                if not nick or (side, nick) in seen_keys:
+                    continue
+                seen_keys.add((side, nick))
+                item = {
+                    "anchor_uid": auid,
+                    "anchor_name": aname,
+                    "team_side": side,
+                    "contributor_uid": str(tc.get("user_id") or tc.get("uid") or ""),
+                    "nickname": nick,
+                    "display_id": "",
+                    "pay_level": int(tc.get("pay_level") or 0),
+                    "score": sc,
+                    "gift_diamonds": int(tc.get("gift_diamonds") or 0),
+                    "gift_count": int(tc.get("gift_count") or 0),
+                    "gifts": tc.get("gifts") if isinstance(tc.get("gifts"), dict) else {},
+                    "gifts_text": self._format_gifts_summary(tc.get("gifts") or {}),
+                    "share_pct": round((sc / denom) * 100.0, 1) if denom > 0 else 0.0,
+                    "est_rmb": round(sc / 10.0, 1),
+                    "source": "pk_army",
+                }
+                if side == "self":
+                    self_list.append(item)
+                else:
+                    opp_list.append(item)
+
+        self_list.sort(key=lambda x: (-x["score"], -x["gift_diamonds"]))
+        opp_list.sort(key=lambda x: (-x["score"], -x["gift_diamonds"]))
+        for i, it in enumerate(self_list, 1):
+            it["rank"] = i
+        for i, it in enumerate(opp_list, 1):
+            it["rank"] = i
+
+        tot = ss + os_
+        self_pct = round((ss / tot) * 100.0, 1) if tot > 0 else 50.0
+        battle_pub = {
+            "id": int(row["id"]),
+            "live_id": lid,
+            "battle_id": bid,
+            "channel_id": row["channel_id"] or "",
+            "mode_label": row["mode_label"] or "1v1 PK",
+            "theme": row["theme"] or "",
+            "anchor_id": row["anchor_id"] or "",
+            "anchor_name": anchor_lbl,
+            "self_team_label": self_team_label,
+            "teammates": teammates,
+            "opponent_id": row["opponent_id"] or "",
+            "opponent_name": row["opponent_name"] or "未知对手",
+            "self_score": ss,
+            "opponent_score": os_,
+            "diff": ss - os_,
+            "self_pct": self_pct,
+            "opponent_pct": round(100.0 - self_pct, 1),
+            "status": row["status"] or "finished",
+            "result": row["result"] or ("win" if ss > os_ else ("lose" if ss < os_ else "draw")),
+            "duration_sec": dur,
+            "started_at_ts": st_ts,
+            "ended_at_ts": en_ts,
+            "started_at": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+            "started_at_short": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if st_ts > 0 else "",
+            "ended_at": datetime.fromtimestamp(en_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if en_ts > 0 else "",
+            "participants": parts,
+        }
+        return {
+            "battle": battle_pub,
+            "self_contributors": self_list,
+            "opp_contributors": opp_list,
+            "total_contributors": len(self_list) + len(opp_list),
+            "self_recorded_sum": sum(x["score"] for x in self_list),
+            "opp_recorded_sum": sum(x["score"] for x in opp_list),
+        }
+
+    def get_pk_battle_detail(self, user_id: int, pk_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pk_battles WHERE id=? AND user_id=? LIMIT 1",
+                (int(pk_id), int(user_id)),
+            ).fetchone()
+            if not row:
+                return None
+            return self._build_pk_detail_payload(conn, row)
+
+    def get_pk_battle_detail_by_battle_id(self, user_id: int, live_id: str, battle_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pk_battles WHERE user_id=? AND live_id=? AND battle_id=? LIMIT 1",
+                (int(user_id), str(live_id).strip(), str(battle_id).strip()),
+            ).fetchone()
+            if not row:
+                return None
+            return self._build_pk_detail_payload(conn, row)
+
+    def query_pk_battles(
+        self,
+        user_id: int,
+        live_id: str = "",
+        days: int = 30,
+        result: str = "",
+        opponent: str = "",
+        contributor: str = "",
+        min_score: int = 0,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Multi-dimensional PK data query: filter by room, time, win/lose, opponent, contributor, min score."""
+        uid = int(user_id)
+        lid = str(live_id or "").strip()
+        if lid in ("all", "*"):
+            lid = ""
+        res_f = str(result or "").strip().lower()
+        if res_f not in ("win", "lose", "draw"):
+            res_f = ""
+        opp_q = str(opponent or "").strip()
+        contrib_q = str(contributor or "").strip()
+        min_sc = max(0, int(min_score or 0))
+        lim = max(1, min(500, int(limit or 200)))
+
+        where = ["b.user_id = ?"]
+        params: list[Any] = [uid]
+        if lid:
+            where.append("b.live_id = ?")
+            params.append(lid)
+        if int(days or 0) > 0:
+            since = time.time() - min(365, int(days)) * 86400
+            where.append("b.started_at >= ?")
+            params.append(since)
+        if res_f:
+            where.append("b.result = ?")
+            params.append(res_f)
+        if opp_q:
+            where.append("(b.opponent_name LIKE ? OR b.anchor_name LIKE ? OR b.participants_json LIKE ?)")
+            like_opp = f"%{opp_q}%"
+            params.extend([like_opp, like_opp, like_opp])
+        if min_sc > 0:
+            where.append("(b.self_score >= ? OR b.opponent_score >= ?)")
+            params.extend([min_sc, min_sc])
+        if contrib_q:
+            where.append(
+                "EXISTS (SELECT 1 FROM pk_contributors c WHERE c.user_id=b.user_id AND c.live_id=b.live_id AND c.battle_id=b.battle_id "
+                "AND (c.contributor_name LIKE ? OR c.contributor_uid = ? OR c.display_id = ?))"
+            )
+            params.extend([f"%{contrib_q}%", contrib_q, contrib_q])
+
+        sql = f"""
+            SELECT b.* FROM pk_battles b
+            WHERE {' AND '.join(where)}
+            ORDER BY b.started_at DESC
+            LIMIT ?
+        """
+        params.append(lim)
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            battle_keys = [(str(r["live_id"]), str(r["battle_id"])) for r in rows]
+            crows: list[sqlite3.Row] = []
+            if battle_keys:
+                # Fetch all contributors for the matched battles (chunked to stay within SQLite param limits)
+                for i in range(0, len(battle_keys), 80):
+                    chunk = battle_keys[i : i + 80]
+                    cond = " OR ".join("(live_id=? AND battle_id=?)" for _ in chunk)
+                    cparams: list[Any] = [uid]
+                    for clid, cbid in chunk:
+                        cparams.extend([clid, cbid])
+                    crows.extend(
+                        conn.execute(
+                            f"SELECT * FROM pk_contributors WHERE user_id=? AND ({cond}) ORDER BY score DESC, gift_diamonds DESC",
+                            cparams,
+                        ).fetchall()
+                    )
+
+        # Index contributors per battle and aggregate leaderboard across all matched battles
+        by_battle: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        for cr in crows:
+            by_battle.setdefault((str(cr["live_id"]), str(cr["battle_id"])), []).append(cr)
+
+        battles_out: list[dict[str, Any]] = []
+        battle_result_map: dict[tuple[str, str], tuple[str, float]] = {}
+        total_cnt = len(rows)
+        wins = losses = draws = 0
+        sum_self = sum_opp = max_self = 0
+
+        for idx, r in enumerate(rows):
+            bk = (str(r["live_id"]), str(r["battle_id"]))
+            st_ts = float(r["started_at"] or 0.0)
+            en_ts = float(r["ended_at"] or 0.0)
+            dur = int(r["duration_sec"] or 0)
+            if dur <= 0 and en_ts > st_ts > 0:
+                dur = int(en_ts - st_ts)
+            ss = int(r["self_score"] or 0)
+            os_ = int(r["opponent_score"] or 0)
+            res_val = str(r["result"] or ("win" if ss > os_ else ("lose" if ss < os_ else "draw")))
+            status_val = str(r["status"] or "finished")
+            battle_result_map[bk] = (res_val, st_ts)
+            if status_val == "finished":
+                if res_val == "win":
+                    wins += 1
+                elif res_val == "lose":
+                    losses += 1
+                else:
+                    draws += 1
+            sum_self += ss
+            sum_opp += os_
+            if ss > max_self:
+                max_self = ss
+
+            try:
+                parts = json.loads(r["participants_json"] or "[]")
+                if not isinstance(parts, list):
+                    parts = []
+            except Exception:
+                parts = []
+            anchor_lbl = r["anchor_name"] or f"直播间 {r['live_id']}"
+            teammates = [
+                str(p.get("nickname") or "")
+                for p in parts
+                if isinstance(p, dict) and p.get("team_side") == "self" and not p.get("is_self") and p.get("nickname")
+            ]
+            self_team_label = " + ".join([anchor_lbl] + teammates) if teammates else anchor_lbl
+
+            bc_rows = by_battle.get(bk) or []
+            top_self = []
+            top_opp = []
+            matched_c_score = 0
+            matched_c_side = ""
+            matched_c_gifts = ""
+            matched_c_name = ""
+            cq_low = contrib_q.lower()
+            for cr in bc_rows:
+                side = "opp" if str(cr["team_side"] or "self") == "opp" else "self"
+                sc = max(int(cr["score"] or 0), int(cr["gift_diamonds"] or 0))
+                cname = str(cr["contributor_name"] or "匿名观众")
+                entry = {"nickname": cname, "score": sc, "pay_level": int(cr["pay_level"] or 0)}
+                if side == "self" and len(top_self) < 3:
+                    top_self.append(entry)
+                elif side == "opp" and len(top_opp) < 3:
+                    top_opp.append(entry)
+                if contrib_q and (
+                    cq_low in cname.lower()
+                    or str(cr["contributor_uid"] or "") == contrib_q
+                    or str(cr["display_id"] or "") == contrib_q
+                ):
+                    if sc >= matched_c_score:
+                        matched_c_score = sc
+                        matched_c_side = side
+                        matched_c_name = cname
+                        matched_c_gifts = self._format_gifts_summary(cr["gifts_json"])
+
+            battles_out.append({
+                "id": int(r["id"]),
+                "live_id": str(r["live_id"]),
+                "match_no": total_cnt - idx,
+                "battle_id": str(r["battle_id"]),
+                "mode_label": r["mode_label"] or "1v1 PK",
+                "theme": r["theme"] or "",
+                "anchor_name": anchor_lbl,
+                "self_team_label": self_team_label,
+                "opponent_name": r["opponent_name"] or "未知对手",
+                "self_score": ss,
+                "opponent_score": os_,
+                "diff": ss - os_,
+                "status": status_val,
+                "result": res_val,
+                "duration_sec": dur,
+                "started_at_ts": st_ts,
+                "started_at": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+                "started_at_short": datetime.fromtimestamp(st_ts, BJ_TZ).strftime("%m-%d %H:%M:%S") if st_ts > 0 else "",
+                "ended_at": datetime.fromtimestamp(en_ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S") if en_ts > 0 else "",
+                "participants": parts,
+                "contributor_count": len(bc_rows),
+                "top_self_contributors": top_self,
+                "top_opp_contributors": top_opp,
+                "matched_contributor_name": matched_c_name,
+                "matched_contributor_score": matched_c_score,
+                "matched_contributor_side": matched_c_side,
+                "matched_contributor_gifts": matched_c_gifts,
+            })
+
+        # Aggregate PK Contributor Leaderboard across the filtered battles
+        agg_map: dict[tuple[str, str], dict[str, Any]] = {}
+        cq_low = contrib_q.lower()
+        for cr in crows:
+            side = "opp" if str(cr["team_side"] or "self") == "opp" else "self"
+            cname = str(cr["contributor_name"] or "匿名观众")
+            cuid = str(cr["contributor_uid"] or "")
+            if contrib_q and not (cq_low in cname.lower() or cuid == contrib_q or str(cr["display_id"] or "") == contrib_q):
+                continue
+            sc = max(int(cr["score"] or 0), int(cr["gift_diamonds"] or 0))
+            if sc <= 0:
+                continue
+            akey = (side, cuid if cuid else f"name:{cname}")
+            bk = (str(cr["live_id"]), str(cr["battle_id"]))
+            bres, bts = battle_result_map.get(bk, ("draw", 0.0))
+            rec = agg_map.get(akey)
+            if rec is None:
+                rec = {
+                    "contributor_uid": cuid,
+                    "nickname": cname,
+                    "display_id": str(cr["display_id"] or ""),
+                    "pay_level": int(cr["pay_level"] or 0),
+                    "team_side": side,
+                    "total_score": 0,
+                    "max_single_score": 0,
+                    "battle_keys": set(),
+                    "win_battles": set(),
+                    "gifts_acc": {},
+                    "last_ts": 0.0,
+                }
+                agg_map[akey] = rec
+            if cname and not cname.startswith("观众#"):
+                rec["nickname"] = cname
+            rec["pay_level"] = max(rec["pay_level"], int(cr["pay_level"] or 0))
+            rec["total_score"] += sc
+            if sc > rec["max_single_score"]:
+                rec["max_single_score"] = sc
+            rec["battle_keys"].add(bk)
+            if (side == "self" and bres == "win") or (side == "opp" and bres == "lose"):
+                rec["win_battles"].add(bk)
+            if bts > rec["last_ts"]:
+                rec["last_ts"] = bts
+            try:
+                gd = json.loads(cr["gifts_json"] or "{}")
+                if isinstance(gd, dict):
+                    for gname, gcnt in gd.items():
+                        if gname and int(gcnt or 0) > 0:
+                            rec["gifts_acc"][gname] = rec["gifts_acc"].get(gname, 0) + int(gcnt)
+            except Exception:
+                pass
+
+        top_contributors: list[dict[str, Any]] = []
+        for rec in agg_map.values():
+            bcnt = len(rec["battle_keys"])
+            wcnt = len(rec["win_battles"])
+            top_contributors.append({
+                "contributor_uid": rec["contributor_uid"],
+                "nickname": rec["nickname"],
+                "display_id": rec["display_id"],
+                "pay_level": rec["pay_level"],
+                "team_side": rec["team_side"],
+                "total_score": rec["total_score"],
+                "est_rmb": round(rec["total_score"] / 10.0, 1),
+                "max_single_score": rec["max_single_score"],
+                "avg_score": int(rec["total_score"] / max(1, bcnt)),
+                "battle_count": bcnt,
+                "win_count": wcnt,
+                "win_rate": round((wcnt / bcnt) * 100.0, 1) if bcnt > 0 else 0.0,
+                "gifts_text": self._format_gifts_summary(rec["gifts_acc"]),
+                "last_battle_at": datetime.fromtimestamp(rec["last_ts"], BJ_TZ).strftime("%m-%d %H:%M") if rec["last_ts"] > 0 else "-",
+            })
+        top_contributors.sort(key=lambda x: (-x["total_score"], -x["battle_count"]))
+
+        finished_cnt = wins + losses + draws
+        mvp = next((x for x in top_contributors if x["team_side"] == "self"), top_contributors[0] if top_contributors else None)
+        return {
+            "summary": {
+                "total_battles": total_cnt,
+                "wins": wins,
+                "losses": losses,
+                "draws": draws,
+                "win_rate": round((wins / finished_cnt) * 100.0, 1) if finished_cnt > 0 else 0.0,
+                "total_self_score": sum_self,
+                "total_opp_score": sum_opp,
+                "max_self_score": max_self,
+                "unique_contributors": len(top_contributors),
+                "mvp_name": mvp["nickname"] if mvp else "-",
+                "mvp_score": mvp["total_score"] if mvp else 0,
+            },
+            "battles": battles_out,
+            "top_contributors": top_contributors[:120],
+        }
+
     def clear_room_pk_battles(self, user_id: int, live_id: str) -> int:
         with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM pk_contributors WHERE user_id=? AND live_id=?",
+                (int(user_id), str(live_id).strip()),
+            )
             cur = conn.execute(
                 "DELETE FROM pk_battles WHERE user_id=? AND live_id=?",
                 (int(user_id), str(live_id).strip()),
@@ -2179,6 +2799,10 @@ class Database:
             ).fetchone()
             if not row:
                 return None
+            conn.execute(
+                "DELETE FROM pk_contributors WHERE user_id=? AND live_id=? AND battle_id=?",
+                (uid, str(row["live_id"]), str(row["battle_id"])),
+            )
             conn.execute("DELETE FROM pk_battles WHERE id=? AND user_id=?", (pid, uid))
             conn.commit()
             return {"id": int(row["id"]), "live_id": str(row["live_id"]), "battle_id": str(row["battle_id"])}
@@ -2451,6 +3075,10 @@ class Database:
                     "DELETE FROM pk_battles WHERE user_id=? AND live_id=? AND started_at >= ?",
                     (uid, lid, since),
                 ).rowcount
+                conn.execute(
+                    "DELETE FROM pk_contributors WHERE user_id=? AND live_id=? AND updated_at >= ?",
+                    (uid, lid, since),
+                )
                 c4 = conn.execute(
                     "DELETE FROM ecom_products WHERE user_id=? AND live_id=? AND updated_at >= ?",
                     (uid, lid, since),
@@ -2476,6 +3104,7 @@ class Database:
                     "DELETE FROM pk_battles WHERE user_id=? AND live_id=?",
                     (uid, lid),
                 ).rowcount
+                conn.execute("DELETE FROM pk_contributors WHERE user_id=? AND live_id=?", (uid, lid))
                 c4 = conn.execute(
                     "DELETE FROM ecom_products WHERE user_id=? AND live_id=?",
                     (uid, lid),
