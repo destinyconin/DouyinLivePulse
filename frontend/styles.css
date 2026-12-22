@@ -919,8 +919,9 @@ textarea { resize: vertical; }
   .input-with-drop { min-width: 0; flex: 1; }
   .topbar-add-bar .btn { padding: 7px 10px; font-size: 12.5px; white-space: nowrap; flex-shrink: 0; }
 
-  .view-pane { padding: 8px 10px calc(76px + env(safe-area-inset-bottom, 0px)); gap: 9px; max-width: 100%; overflow-x: hidden !important; overscroll-behavior-x: none; }
-  .cl-card { padding: 11px; border-radius: 12px; max-width: 100%; min-width: 0; overflow-x: hidden; }
+  .view-pane { padding: 8px 10px calc(76px + env(safe-area-inset-bottom, 0px)); gap: 9px; max-width: 100%; overflow-y: auto; overflow-x: hidden !important; -webkit-overflow-scrolling: touch; overscroll-behavior-x: none; }
+  .view-pane > * { flex-shrink: 0; }
+  .cl-card { padding: 11px; border-radius: 12px; max-width: 100%; min-width: 0; flex-shrink: 0; overflow-x: clip; }
   .page-head { gap: 8px; }
   .page-head h2 { font-size: 17px; }
   .head-actions, .head-inline, .section-head { min-width: 0; max-width: 100%; }
@@ -967,7 +968,7 @@ textarea { resize: vertical; }
   .pk-side-score { font-size: 19px; }
 
   /* Horizontal smooth scroll for pill/tab rows on mobile instead of cramped wrapping */
-  .filter-tabs, .gift-subtabs, .hb-main-tabs, .mwb-tabs-bar {
+  .filter-tabs, .gift-subtabs, .hb-main-tabs {
     flex-wrap: nowrap !important;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
@@ -977,10 +978,39 @@ textarea { resize: vertical; }
     max-width: 100%;
     padding-bottom: 2px;
   }
-  .filter-tabs::-webkit-scrollbar, .gift-subtabs::-webkit-scrollbar, .hb-main-tabs::-webkit-scrollbar, .mwb-tabs-bar::-webkit-scrollbar { display: none; }
-  .tab-pill, .sub-pill, .mwb-tab { flex-shrink: 0; white-space: nowrap; }
+  .filter-tabs::-webkit-scrollbar, .gift-subtabs::-webkit-scrollbar, .hb-main-tabs::-webkit-scrollbar { display: none; }
+  .tab-pill, .sub-pill { flex-shrink: 0; white-space: nowrap; }
   .mwb-tab-desktop-only { display: none !important; }
-  .mwb-tabs-bar { top: -8px; margin-left: -2px; margin-right: -2px; padding: 5px; }
+  /* 5-column equal grid on mobile: ALL 5 workbench tabs 100% visible at once with ZERO horizontal clipping! */
+  .mwb-tabs-bar {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+    top: -8px;
+    padding: 4px;
+    overflow: visible;
+  }
+  .mwb-tab {
+    position: relative;
+    flex-direction: column;
+    gap: 1px;
+    padding: 6px 2px 5px;
+    font-size: 11px;
+    line-height: 1.2;
+    min-width: 0;
+  }
+  .mwb-ico { font-size: 15px; line-height: 1.15; }
+  .mwb-lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .mwb-tab .mwb-badge {
+    position: absolute;
+    top: 2px;
+    right: 3px;
+    font-size: 9.5px;
+    padding: 0 4px;
+    line-height: 14px;
+    min-width: 14px;
+    text-align: center;
+  }
 
   .stream-panes { grid-template-columns: 1fr; }
   .feed-list { max-height: calc(100dvh - 340px); min-height: 280px; }
@@ -1297,7 +1327,8 @@ textarea { resize: vertical; }
    v4.6 Integrated Monitor Workbench Tabs, Live PK Strip & Fast Download UI
    ========================================================================== */
 .cl-main, .view-pane { min-width: 0; max-width: 100%; overflow-x: hidden; overscroll-behavior-x: none; }
-.cl-card { min-width: 0; max-width: 100%; }
+.view-pane > * { flex-shrink: 0; }
+.cl-card { min-width: 0; max-width: 100%; flex-shrink: 0; }
 
 .pk-quick-banner {
   display: flex;

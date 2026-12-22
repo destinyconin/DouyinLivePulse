@@ -345,6 +345,7 @@ class LocalAppServer:
 
         # Per-user Recordings Management (list, quota, stream, download, delete)
         app.router.add_get("/api/recordings", self._handle_list_recordings)
+        app.router.add_get("/api/recordings/", self._handle_list_recordings)
         app.router.add_get("/api/recordings/{rec_id}/download", self._handle_download_recording)
         app.router.add_get("/api/recordings/{rec_id}/stream", self._handle_stream_recording)
         app.router.add_post("/api/recordings/{rec_id}/clip", self._handle_recording_clip)
