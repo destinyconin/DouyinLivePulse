@@ -121,6 +121,10 @@
     toolsJobs: {},
     toolsBannerDismissed: false,
     toolsPollTimer: null,
+    desktopMode: false,
+    desktopStorage: null,
+    onTop: false,
+    lastSavedClipPath: "",
   };
 
   // ---------- Helpers ----------
@@ -234,12 +238,162 @@
     $("authOverlay").classList.remove("hidden");
   }
 
+  function isDesktopMode() {
+    return Boolean(state.desktopMode || (window.pywebview && window.pywebview.api));
+  }
+
+  function applyDesktopModeUI() {
+    const desk = isDesktopMode();
+    // Hide cloud multi-tenant controls in single-machine Desktop Edition
+    if ($("navAdminBtn")) $("navAdminBtn").classList.toggle("hidden", desk || state.user?.role !== "admin");
+    if ($("changePwdBtn")) $("changePwdBtn").classList.toggle("hidden", desk);
+    if ($("logoutBtn")) $("logoutBtn").classList.toggle("hidden", desk);
+    if ($("desktopPinBtn")) $("desktopPinBtn").classList.toggle("hidden", !(desk && window.pywebview?.api?.toggle_on_top));
+    if ($("desktopOpenRecFootBtn")) $("desktopOpenRecFootBtn").classList.toggle("hidden", !desk);
+
+    // Recordings page: swap cloud quota/BBR banner for local folder & disk space banner
+    if ($("recPageSub")) {
+      $("recPageSub").textContent = desk
+        ? "所有录制视频直接保存在您指定的本地文件夹，支持内置预览高光切片、系统播放器直播与资源管理器一键定位。"
+        : "所有录制视频严格按用户独立隔离存储，支持在线播放、下载与删除释放会员配额。";
+    }
+    if ($("quotaBanner")) $("quotaBanner").classList.toggle("hidden", desk);
+    if ($("desktopStorageBanner")) $("desktopStorageBanner").classList.toggle("hidden", !desk);
+
+    // Recorder preferences & Room task modal desktop enhancements
+    if ($("desktopRecPrefsSection")) $("desktopRecPrefsSection").classList.toggle("hidden", !desk);
+    if ($("recorderModalSub")) {
+      $("recorderModalSub").innerHTML = desk
+        ? "采用本机 FFmpeg <code>-c copy</code> 零转码无损封装，视频直接保存到您选定的本地文件夹。"
+        : "采用服务端 FFmpeg <code>-c copy</code> 零转码无损封装，视频保存至您的独立空间。";
+    }
+    if ($("taskSaveDirGroup")) $("taskSaveDirGroup").classList.toggle("hidden", !desk);
+    if ($("roomTaskModalSub")) {
+      $("roomTaskModalSub").innerHTML = desk
+        ? "所有定时时段均按<strong>北京时间</strong>运行；最小化窗口后仍会在后台持续监控与录制（请保持软件运行）。"
+        : "所有定时时段均按<strong>北京时间</strong>在服务端后台运行，关闭网页后依然自动监控与录制。";
+    }
+    if ($("roomTaskQuotaNote")) {
+      $("roomTaskQuotaNote").textContent = desk
+        ? "本地桌面版不限制录制数量，自动写入指定本地文件夹"
+        : "普通会员最多保存 1 个录制，满额时定时录制会提示跳过";
+    }
+    if ($("clipExportBtn")) {
+      $("clipExportBtn").textContent = desk ? "无损切片保存到本地 MP4" : "无损导出切片 MP4";
+    }
+    renderDesktopStorageBanner();
+  }
+
+  function renderDesktopStorageBanner() {
+    if (!isDesktopMode()) return;
+    const rec = state.config?.recorder || {};
+    const st = state.desktopStorage || {};
+    const saveDir = st.save_dir || rec.save_dir || "-";
+    const freeGb = Number(st.disk_free_gb ?? rec.disk_free_gb ?? 0);
+    const totalGb = Number(st.disk_total_gb ?? rec.disk_total_gb ?? 0);
+    const askBefore = Boolean(st.ask_dir_before_record ?? rec.ask_dir_before_record ?? false);
+    if ($("desktopSaveDirPath")) $("desktopSaveDirPath").textContent = saveDir;
+    if ($("desktopAskDirToggle")) $("desktopAskDirToggle").checked = askBefore;
+    const diskEl = $("desktopDiskFreeText");
+    if (diskEl) {
+      if (totalGb > 0) {
+        diskEl.textContent = freeGb < 2.0
+          ? `⚠ 磁盘空间不足：剩余 ${freeGb.toFixed(2)} GB / ${totalGb.toFixed(0)} GB`
+          : `所在磁盘剩余 ${freeGb.toFixed(1)} GB / ${totalGb.toFixed(0)} GB`;
+        diskEl.classList.toggle("dsb-disk-low", freeGb < 2.0);
+      } else {
+        diskEl.textContent = "本地硬盘存储";
+        diskEl.classList.remove("dsb-disk-low");
+      }
+    }
+  }
+
+  async function desktopOpenPath(action, extra = {}) {
+    try {
+      if (isDesktopBridge()) {
+        const api = window.pywebview.api;
+        if (action === "open_recordings_dir" && api.open_recordings_folder) {
+          const r = await api.open_recordings_folder(extra.folder || "");
+          if (r && r.ok === false) throw new Error(r.error || "打开文件夹失败");
+          return;
+        }
+        if (action === "open_data_dir" && api.open_data_dir) {
+          const r = await api.open_data_dir();
+          if (r && r.ok === false) throw new Error(r.error || "打开数据目录失败");
+          return;
+        }
+        if ((action === "reveal_recording" || action === "reveal_clip") && extra.file_path && api.reveal_file) {
+          const r = await api.reveal_file(extra.file_path);
+          if (r && r.ok === false) throw new Error(r.error || "定位文件失败");
+          return;
+        }
+        if ((action === "play_recording" || action === "play_clip") && extra.file_path && api.open_file_external) {
+          const r = await api.open_file_external(extra.file_path);
+          if (r && r.ok === false) throw new Error(r.error || "打开系统播放器失败");
+          return;
+        }
+      }
+      await apiPost("/api/desktop/open_path", { action, ...extra });
+    } catch (err) {
+      showToast(err.message || "打开本地路径失败", "error");
+    }
+  }
+
+  async function pickLocalFolder(updateGlobal = true, initialDir = "") {
+    if (isDesktopBridge()) {
+      const api = window.pywebview.api;
+      if (updateGlobal && api.pick_recordings_folder) {
+        const res = await api.pick_recordings_folder();
+        if (res?.cancelled) return null;
+        if (!res?.ok) throw new Error(res?.error || "选择文件夹失败");
+        if (res.config) {
+          state.config = res.config;
+          state.desktopStorage = {
+            ...(state.desktopStorage || {}),
+            save_dir: res.config.recorder?.save_dir || res.path,
+            disk_free_gb: res.config.recorder?.disk_free_gb,
+            disk_total_gb: res.config.recorder?.disk_total_gb,
+          };
+          applyConfigUI();
+          renderDesktopStorageBanner();
+        }
+        return res.path;
+      }
+      if (!updateGlobal && api.pick_folder_dialog) {
+        const res = await api.pick_folder_dialog(initialDir || "");
+        if (res?.cancelled) return null;
+        if (!res?.ok) throw new Error(res?.error || "选择文件夹失败");
+        return res.path;
+      }
+    }
+    // Fallback for fallback-browser desktop launch without pywebview bridge
+    const cur = initialDir || state.config?.recorder?.save_dir || "";
+    const entered = prompt("请输入录制视频保存的本地文件夹完整路径（例如 D:\\DouyinRecordings）：", cur);
+    if (entered === null) return null;
+    const trimmed = entered.trim();
+    if (!trimmed) return "";
+    if (updateGlobal) {
+      const res = await apiPost("/api/config", { recorder: { save_dir: trimmed } });
+      state.config = res.config;
+      state.desktopStorage = {
+        ...(state.desktopStorage || {}),
+        save_dir: res.config.recorder?.save_dir || trimmed,
+        disk_free_gb: res.config.recorder?.disk_free_gb,
+        disk_total_gb: res.config.recorder?.disk_total_gb,
+      };
+      applyConfigUI();
+      renderDesktopStorageBanner();
+    }
+    return trimmed;
+  }
+
   function enterAppShell(user, quota) {
     state.user = user;
     if (quota) state.quota = quota;
     $("authOverlay").classList.add("hidden");
     $("appShell").classList.remove("hidden");
     renderUserProfile();
+    applyDesktopModeUI();
     connectWebSocket();
     loadToolsStatus(true);
   }
@@ -247,6 +401,16 @@
   function renderUserProfile() {
     const u = state.user;
     if (!u) return;
+    if (isDesktopMode()) {
+      $("userAvatar").textContent = "💻";
+      $("userNameDisplay").textContent = "本地桌面版";
+      const badge = $("userTierBadge");
+      badge.textContent = "本机独享";
+      badge.className = "tier-pill tier-vip";
+      $("navAdminBtn").classList.add("hidden");
+      updateQuotaNavBadge();
+      return;
+    }
     $("userAvatar").textContent = (u.username || "U").slice(0, 1).toUpperCase();
     $("userNameDisplay").textContent = u.username;
     const badge = $("userTierBadge");
@@ -259,6 +423,10 @@
   function updateQuotaNavBadge() {
     const q = state.quota;
     if (!q) return;
+    if (isDesktopMode()) {
+      $("navQuotaBadge").textContent = String(q.used || 0);
+      return;
+    }
     $("navQuotaBadge").textContent = q.unlimited ? `${q.used}/∞` : `${q.used}/${q.limit}`;
   }
 
@@ -266,6 +434,9 @@
     try {
       const res = await fetch("/api/auth/me");
       const data = await res.json();
+      if (typeof data.desktop_mode === "boolean") {
+        state.desktopMode = data.desktop_mode;
+      }
       if (data.authenticated && data.user) {
         enterAppShell(data.user, data.quota);
       } else {
@@ -417,9 +588,13 @@
         if (msg.kind === "init") {
           const d = msg.data;
           if (d.app?.version) $("appVersion").textContent = `v${d.app.version}`;
+          if (typeof d.app?.desktop_mode === "boolean") {
+            state.desktopMode = d.app.desktop_mode;
+          }
           if (d.user) { state.user = d.user; renderUserProfile(); }
           if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); }
           if (d.config) state.config = d.config;
+          applyDesktopModeUI();
           state.rooms = d.rooms || [];
 
           const prevRid = state.activeRoomId || getSavedRoomId() || "";
@@ -500,6 +675,7 @@
         } else if (msg.kind === "config") {
           state.config = msg.data;
           applyConfigUI();
+          renderDesktopStorageBanner();
         } else if (msg.kind === "tool_progress") {
           handleToolProgressEvent(msg.data);
         } else if (msg.kind === "cookie_event") {
@@ -2573,8 +2749,11 @@
   async function loadRecordings() {
     try {
       const data = await apiGet("/api/recordings");
+      if (typeof data.desktop_mode === "boolean") state.desktopMode = data.desktop_mode;
+      if (data.storage) state.desktopStorage = data.storage;
       state.quota = data.quota;
       updateQuotaNavBadge();
+      applyDesktopModeUI();
       renderRecordings(data.recordings || [], data.quota);
     } catch (err) {
       showToast(err.message, "error");
@@ -2582,7 +2761,14 @@
   }
 
   function renderRecordings(items, quota) {
-    if (quota) {
+    const desk = isDesktopMode();
+    if (desk) {
+      const totalMb = (Number(quota?.total_bytes || 0) / (1024 * 1024)).toFixed(2);
+      if ($("desktopRecCountText")) {
+        $("desktopRecCountText").textContent = `已录制 ${items.length} 个本地视频 · 共占用 ${totalMb} MB`;
+      }
+      renderDesktopStorageBanner();
+    } else if (quota) {
       $("recTierPill").textContent = quota.tier_label || "普通会员";
       $("recTierPill").className = `tier-pill tier-${state.user?.role === "admin" ? "admin" : (quota.tier || "normal")}`;
       const limitStr = quota.unlimited ? "无限制" : `${quota.limit} 个`;
@@ -2602,6 +2788,8 @@
       return;
     }
 
+    const defaultDir = String(state.desktopStorage?.save_dir || state.config?.recorder?.save_dir || "").toLowerCase();
+
     tbody.innerHTML = items
       .map((r) => {
         const isRec = r.status === "recording";
@@ -2610,16 +2798,30 @@
           : `<span class="badge badge-success">已完成</span>`;
         const playBtn =
           !isRec && r.format === "mp4"
-            ? `<button class="btn btn-secondary btn-xs" data-play="${r.id}" data-title="${escapeHtml(r.anchor_name)}" data-file="${escapeHtml(r.filename)}">播放</button>`
+            ? `<button class="btn btn-secondary btn-xs" data-play="${r.id}" data-title="${escapeHtml(r.anchor_name)}" data-file="${escapeHtml(r.filename)}">${desk ? "▶ 预览/切片" : "播放"}</button>`
             : "";
-        const dlBtns = !isRec
-          ? `<button class="btn btn-primary btn-xs" data-fast-dl="${r.id}" data-file="${escapeHtml(r.filename)}" data-size="${Number(r.size_bytes || 0)}" title="浏览器 8 线程并行直写硬盘（不支持的浏览器自动切高速单线）">⚡ 极速下载</button>
-             <button class="btn btn-secondary btn-xs" data-direct-link="${r.id}" title="生成 24 小时免 Cookie 高速直链，粘贴到 IDM / Aria2 / 迅雷 16 线程下载">🔗 直链</button>`
-          : `<a class="btn btn-secondary btn-xs" href="/api/recordings/${r.id}/download" download>下载</a>`;
+        let actionBtns = "";
+        if (desk) {
+          actionBtns = !isRec
+            ? `<button class="btn btn-primary btn-xs" data-ext-play="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="使用本机默认播放器（PotPlayer / VLC / 系统播放器）直接播放">🎬 本地播放</button>
+               <button class="btn btn-secondary btn-xs" data-reveal="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="打开所在文件夹并高亮选中该视频文件">📂 定位文件</button>`
+            : `<button class="btn btn-secondary btn-xs" data-reveal="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="打开正在写入的本地文件夹">📂 打开位置</button>`;
+        } else {
+          actionBtns = !isRec
+            ? `<button class="btn btn-primary btn-xs" data-fast-dl="${r.id}" data-file="${escapeHtml(r.filename)}" data-size="${Number(r.size_bytes || 0)}" title="浏览器 8 线程并行直写硬盘（不支持的浏览器自动切高速单线）">⚡ 极速下载</button>
+               <button class="btn btn-secondary btn-xs" data-direct-link="${r.id}" title="生成 24 小时免 Cookie 高速直链，粘贴到 IDM / Aria2 / 迅雷 16 线程下载">🔗 直链</button>`
+            : `<a class="btn btn-secondary btn-xs" href="/api/recordings/${r.id}/download" download>下载</a>`;
+        }
+        const customDirHint = desk && r.parent_dir && r.parent_dir.toLowerCase() !== defaultDir
+          ? `<div class="sub-text mono-text" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.parent_dir)}">📁 ${escapeHtml(r.parent_dir)}</div>`
+          : "";
         return `
         <tr>
           <td><strong>${escapeHtml(r.anchor_name)}</strong><div class="sub-text mono-text">${escapeHtml(r.live_id)}</div></td>
-          <td class="mono-text" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.filename)}">${escapeHtml(r.filename)}</td>
+          <td style="max-width:240px">
+            <div class="mono-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.file_path || r.filename)}">${escapeHtml(r.filename)}</div>
+            ${customDirHint}
+          </td>
           <td><span class="badge badge-neutral">${escapeHtml((r.format || "mp4").toUpperCase())}</span> <span class="sub-text">${escapeHtml(r.quality || "")}</span></td>
           <td class="mono-text">${formatDuration(r.duration_sec)}</td>
           <td class="mono-text">${r.size_mb.toFixed(2)} MB</td>
@@ -2628,7 +2830,7 @@
           <td style="text-align:right;white-space:nowrap">
             <div class="rec-actions-cell">
               ${playBtn}
-              ${dlBtns}
+              ${actionBtns}
               <button class="btn btn-outline-danger btn-xs" data-del-rec="${r.id}" ${isRec ? "disabled title='请先停止录制'" : ""}>删除</button>
             </div>
           </td>
@@ -2640,6 +2842,8 @@
       btn.onclick = () => {
         const id = btn.dataset.play;
         state.playingRecId = id;
+        state.lastSavedClipPath = "";
+        if ($("clipSavedNotice")) $("clipSavedNotice").classList.add("hidden");
         $("playerModalTitle").textContent = btn.dataset.title || "视频预览";
         $("playerModalMeta").textContent = btn.dataset.file || "";
         $("clipStartInput").value = "0";
@@ -2650,6 +2854,14 @@
         v.play().catch(() => {});
         loadRecordingHighlights(id);
       };
+    });
+
+    tbody.querySelectorAll("[data-ext-play]").forEach((btn) => {
+      btn.onclick = () => desktopOpenPath("play_recording", { rec_id: btn.dataset.extPlay, file_path: btn.dataset.fpath || "" });
+    });
+
+    tbody.querySelectorAll("[data-reveal]").forEach((btn) => {
+      btn.onclick = () => desktopOpenPath("reveal_recording", { rec_id: btn.dataset.reveal, file_path: btn.dataset.fpath || "" });
     });
 
     tbody.querySelectorAll("[data-fast-dl]").forEach((btn) => {
@@ -2668,10 +2880,11 @@
 
     tbody.querySelectorAll("[data-del-rec]").forEach((btn) => {
       btn.onclick = async () => {
-        if (!confirm("确定永久删除该录制视频并释放配额吗？")) return;
+        const msg = desk ? "确定永久删除本地磁盘上的该录制视频吗？" : "确定永久删除该录制视频并释放配额吗？";
+        if (!confirm(msg)) return;
         try {
           await apiDelete(`/api/recordings/${btn.dataset.delRec}`);
-          showToast("已删除录制视频，配额已释放", "success");
+          showToast(desk ? "已删除本地录制视频" : "已删除录制视频，配额已释放", "success");
           await loadRecordings();
         } catch (err) {
           showToast(err.message, "error");
@@ -4164,6 +4377,10 @@
     $("taskAutoRecord").checked = Boolean(t.auto_record);
     $("taskRecQuality").value = t.record_quality || state.config.recorder?.quality || "FULL_HD1";
     $("taskRecFormat").value = t.record_format || state.config.recorder?.format || "mp4";
+    if ($("taskSaveDirInput")) {
+      $("taskSaveDirInput").value = t.record_save_dir || "";
+    }
+    applyDesktopModeUI();
     $("roomTaskModal").classList.remove("hidden");
   }
 
@@ -4358,7 +4575,7 @@
         : `⚡ 一键部署全部缺失 (${deployableMissing.length})`;
     }
     if ($("openDataDirBtn")) {
-      $("openDataDirBtn").classList.toggle("hidden", !(isDesktopBridge() && window.pywebview.api.open_data_dir));
+      $("openDataDirBtn").classList.toggle("hidden", !isDesktopMode());
     }
   }
 
@@ -4742,9 +4959,18 @@
           if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
           showToast("已停止并保存录制视频", "success");
         } else {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/start`);
+          const recBody = {};
+          const askDir = Boolean(isDesktopMode() && state.config?.recorder?.ask_dir_before_record);
+          if (askDir) {
+            const initDir = state.active?.task?.record_save_dir || state.config?.recorder?.save_dir || "";
+            const chosen = await pickLocalFolder(false, initDir);
+            if (chosen === null) return; // User cancelled folder picker
+            if (chosen) recBody.save_dir = chosen;
+          }
+          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/start`, recBody);
           if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
-          showToast("已开始 FFmpeg 无损录制", "success");
+          const savedTo = res.file ? `（保存至 ${res.file}）` : "";
+          showToast(`已开始 FFmpeg 无损录制${savedTo}`, "success");
         }
       } catch (err) {
         if (err.data?.missing_tool === "ffmpeg" || String(err.message || "").includes("未检测到 FFmpeg")) {
@@ -4759,6 +4985,19 @@
     const closeTask = () => $("roomTaskModal").classList.add("hidden");
     $("closeRoomTaskModalBtn").onclick = closeTask;
     $("cancelRoomTaskBtn").onclick = closeTask;
+    if ($("taskPickSaveDirBtn")) {
+      $("taskPickSaveDirBtn").onclick = async () => {
+        try {
+          const chosen = await pickLocalFolder(false, $("taskSaveDirInput")?.value.trim() || "");
+          if (chosen !== null && $("taskSaveDirInput")) $("taskSaveDirInput").value = chosen;
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    }
+    if ($("taskClearSaveDirBtn")) {
+      $("taskClearSaveDirBtn").onclick = () => {
+        if ($("taskSaveDirInput")) $("taskSaveDirInput").value = "";
+      };
+    }
     $("saveRoomTaskBtn").onclick = async () => {
       const payload = {
         alias: $("taskAliasInput").value.trim(),
@@ -4771,16 +5010,22 @@
         record_quality: $("taskRecQuality").value,
         record_format: $("taskRecFormat").value,
       };
+      if (isDesktopMode() && $("taskSaveDirInput")) {
+        payload.record_save_dir = $("taskSaveDirInput").value.trim();
+      }
       try {
         if (state.editingRoomId) {
           await apiPost(`/api/rooms/${encodeURIComponent(state.editingRoomId)}/update`, payload);
-          showToast("定时与录制规则已更新（后台自动运行）", "success");
+          showToast("定时与录制规则已更新", "success");
         } else {
           const raw = $("taskRoomInput").value.trim();
           if (!raw) { showToast("请输入直播间号或链接", "error"); return; }
           const res = await apiPost("/api/rooms/add", { room: raw, auto_start: !payload.schedule_enabled, ...payload });
           selectRoom(res.room.live_id);
-          showToast(payload.schedule_enabled ? "已创建定时监控任务（关闭网页照常运行）" : "已添加并启动监控", "success");
+          const schedTip = isDesktopMode()
+            ? "已创建定时监控任务（最小化窗口后台照常运行）"
+            : "已创建定时监控任务（关闭网页照常运行）";
+          showToast(payload.schedule_enabled ? schedTip : "已添加并启动监控", "success");
         }
         closeTask();
       } catch (err) { showToast(err.message, "error"); }
@@ -5065,6 +5310,10 @@
           $("desktopOpenLoginBtn").textContent = `打开 ${lbl} 内置登录窗口`;
           $("desktopLoginStatus").textContent = `点击打开 ${lbl} 官方网页窗口完成登录，系统将自动捕获完整 HttpOnly sessionid 并保存，无需安装 Playwright。`;
         }
+      }
+      // Hide cloud Playwright QR card in local desktop .exe (desktop bundle uses built-in WebView2 login)
+      if ($("qrLoginCard")) {
+        $("qrLoginCard").classList.toggle("hidden", isDesktopMode());
       }
 
       resetQrBox(target);
@@ -5362,14 +5611,52 @@
 
     // Recorder preferences modal
     $("recorderCfgBtn").onclick = () => {
-      $("recDefaultQuality").value = state.config.recorder?.quality || "FULL_HD1";
-      $("recDefaultFormat").value = state.config.recorder?.format || "mp4";
+      const rec = state.config.recorder || {};
+      $("recDefaultQuality").value = rec.quality || "FULL_HD1";
+      $("recDefaultFormat").value = rec.format || "mp4";
+      if ($("recSaveDirInput")) $("recSaveDirInput").value = rec.save_dir || "";
+      if ($("recAskDirCheck")) $("recAskDirCheck").checked = Boolean(rec.ask_dir_before_record);
+      if ($("recFfmpegPathInput")) $("recFfmpegPathInput").value = rec.ffmpeg_path || "";
+      applyDesktopModeUI();
       $("recorderModal").classList.remove("hidden");
       closeMobileSidebar();
       checkFfmpegUI();
     };
     $("closeRecorderModalBtn").onclick = () => $("recorderModal").classList.add("hidden");
     $("recheckFfmpegBtn").onclick = checkFfmpegUI;
+    if ($("recPickSaveDirBtn")) {
+      $("recPickSaveDirBtn").onclick = async () => {
+        try {
+          const chosen = await pickLocalFolder(false, $("recSaveDirInput")?.value.trim() || "");
+          if (chosen !== null && $("recSaveDirInput")) $("recSaveDirInput").value = chosen;
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    }
+    if ($("recOpenSaveDirBtn")) {
+      $("recOpenSaveDirBtn").onclick = () => desktopOpenPath("open_recordings_dir", { folder: $("recSaveDirInput")?.value.trim() || "" });
+    }
+    if ($("recPickFfmpegBtn")) {
+      $("recPickFfmpegBtn").onclick = async () => {
+        if (!isDesktopBridge() || !window.pywebview.api.pick_ffmpeg_exe) {
+          showToast("请直接粘贴本机 ffmpeg.exe 路径，或使用「一键部署 FFmpeg」", "info");
+          return;
+        }
+        try {
+          const res = await window.pywebview.api.pick_ffmpeg_exe();
+          if (res?.cancelled) return;
+          if (!res?.ok) throw new Error(res?.error || "选择 FFmpeg 失败");
+          if (res.config) { state.config = res.config; applyConfigUI(); }
+          if ($("recFfmpegPathInput")) $("recFfmpegPathInput").value = res.path || "";
+          await checkFfmpegUI();
+          showToast("已设置自定义 FFmpeg 路径", "success");
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    }
+    if ($("recClearFfmpegBtn")) {
+      $("recClearFfmpegBtn").onclick = () => {
+        if ($("recFfmpegPathInput")) $("recFfmpegPathInput").value = "";
+      };
+    }
     if ($("recModalDeployFfmpegBtn")) {
       $("recModalDeployFfmpegBtn").onclick = () => {
         $("recorderModal").classList.add("hidden");
@@ -5379,15 +5666,80 @@
     }
     $("saveRecorderBtn").onclick = async () => {
       try {
-        const res = await apiPost("/api/config", {
-          recorder: { quality: $("recDefaultQuality").value, format: $("recDefaultFormat").value },
-        });
+        const recPatch = {
+          quality: $("recDefaultQuality").value,
+          format: $("recDefaultFormat").value,
+        };
+        if (isDesktopMode()) {
+          if ($("recSaveDirInput")) recPatch.save_dir = $("recSaveDirInput").value.trim();
+          if ($("recAskDirCheck")) recPatch.ask_dir_before_record = $("recAskDirCheck").checked;
+          if ($("recFfmpegPathInput")) recPatch.ffmpeg_path = $("recFfmpegPathInput").value.trim();
+        }
+        const res = await apiPost("/api/config", { recorder: recPatch });
         state.config = res.config;
+        if (isDesktopMode() && res.config?.recorder) {
+          state.desktopStorage = {
+            ...(state.desktopStorage || {}),
+            save_dir: res.config.recorder.save_dir,
+            disk_free_gb: res.config.recorder.disk_free_gb,
+            disk_total_gb: res.config.recorder.disk_total_gb,
+            ask_dir_before_record: Boolean(res.config.recorder.ask_dir_before_record),
+          };
+        }
         applyConfigUI();
+        renderDesktopStorageBanner();
         $("recorderModal").classList.add("hidden");
         showToast("录制偏好已保存", "success");
       } catch (err) { showToast(err.message, "error"); }
     };
+
+    // Desktop Sidebar Quick Actions & Recordings Folder Controls
+    if ($("desktopPinBtn")) {
+      $("desktopPinBtn").onclick = async () => {
+        if (!isDesktopBridge() || !window.pywebview.api.toggle_on_top) return;
+        const next = !state.onTop;
+        try {
+          const res = await window.pywebview.api.toggle_on_top(next);
+          if (res?.ok) {
+            state.onTop = next;
+            $("desktopPinBtn").classList.toggle("pin-active", next);
+            $("desktopPinBtn").textContent = next ? "📌 已置顶" : "📌 置顶";
+            showToast(next ? "窗口已置顶" : "已取消窗口置顶");
+          }
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    }
+    if ($("desktopOpenRecFootBtn")) {
+      $("desktopOpenRecFootBtn").onclick = () => desktopOpenPath("open_recordings_dir");
+    }
+    if ($("desktopPickSaveDirBtn")) {
+      $("desktopPickSaveDirBtn").onclick = async () => {
+        try {
+          const chosen = await pickLocalFolder(true, state.desktopStorage?.save_dir || "");
+          if (chosen) {
+            showToast(`已切换录制保存文件夹：${chosen}`, "success");
+            await loadRecordings();
+          }
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    }
+    if ($("desktopOpenSaveDirBtn")) {
+      $("desktopOpenSaveDirBtn").onclick = () => desktopOpenPath("open_recordings_dir");
+    }
+    if ($("desktopAskDirToggle")) {
+      $("desktopAskDirToggle").onchange = async () => {
+        const checked = $("desktopAskDirToggle").checked;
+        try {
+          const res = await apiPost("/api/config", { recorder: { ask_dir_before_record: checked } });
+          state.config = res.config;
+          state.desktopStorage = { ...(state.desktopStorage || {}), ask_dir_before_record: checked };
+          showToast(checked ? "已开启：每次手动开录前先弹出选择文件夹" : "已关闭：自动保存到默认文件夹", "success");
+        } catch (err) {
+          $("desktopAskDirToggle").checked = !checked;
+          showToast(err.message, "error");
+        }
+      };
+    }
 
     // External Tools Auto-Deploy Center controls
     if ($("toolsBtn")) $("toolsBtn").onclick = () => openToolsModal("");
@@ -5408,15 +5760,7 @@
       };
     }
     if ($("openDataDirBtn")) {
-      $("openDataDirBtn").onclick = async () => {
-        if (!isDesktopBridge() || !window.pywebview.api.open_data_dir) return;
-        try {
-          const res = await window.pywebview.api.open_data_dir();
-          if (!res?.ok) throw new Error(res?.error || "打开目录失败");
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      };
+      $("openDataDirBtn").onclick = () => desktopOpenPath("open_data_dir");
     }
 
     // History view controls, Hamburger Drawer & Tabbed Analytics
@@ -5738,6 +6082,7 @@
         openToolsModal("无损切片导出需要 FFmpeg，点击下方即可一键自动部署。");
         return;
       }
+      const desk = isDesktopMode();
       const startSec = Math.max(0, Number($("clipStartInput").value || 0));
       const durSec = Math.max(3, Math.min(600, Number($("clipDurInput").value || 45)));
       const btn = $("clipExportBtn");
@@ -5747,7 +6092,7 @@
         const resp = await fetch(`/api/recordings/${state.playingRecId}/clip`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ start_sec: startSec, duration_sec: durSec }),
+          body: JSON.stringify({ start_sec: startSec, duration_sec: durSec, save_local: desk }),
         });
         if (!resp.ok) {
           const errJ = await resp.json().catch(() => ({}));
@@ -5756,6 +6101,16 @@
             return;
           }
           throw new Error(errJ.error || "FFmpeg 切片导出失败");
+        }
+        if (desk) {
+          const info = await resp.json();
+          state.lastSavedClipPath = info.file_path || "";
+          if ($("clipSavedText")) {
+            $("clipSavedText").textContent = `✅ 已无损保存至本地：${info.filename} (${info.size_mb || 0} MB)`;
+          }
+          if ($("clipSavedNotice")) $("clipSavedNotice").classList.remove("hidden");
+          showToast(`切片已保存到本地目录：${info.filename}`, "success");
+          return;
         }
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
@@ -5771,9 +6126,19 @@
         showToast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "无损导出切片 MP4";
+        btn.textContent = desk ? "无损切片保存到本地 MP4" : "无损导出切片 MP4";
       }
     };
+    if ($("clipRevealSavedBtn")) {
+      $("clipRevealSavedBtn").onclick = () => {
+        if (state.lastSavedClipPath) desktopOpenPath("reveal_clip", { file_path: state.lastSavedClipPath });
+      };
+    }
+    if ($("clipPlaySavedBtn")) {
+      $("clipPlaySavedBtn").onclick = () => {
+        if (state.lastSavedClipPath) desktopOpenPath("play_clip", { file_path: state.lastSavedClipPath });
+      };
+    }
 
     // Change password modal
     const closePwd = () => $("passwordModal").classList.add("hidden");

@@ -103,9 +103,11 @@ jobs:
             - **`DouyinLivePulse_Setup_v${{ steps.ver.outputs.version }}.exe`**：标准 Windows 安装包（含桌面快捷方式、内置 Edge WebView2 桌面窗口、免密本机自动进入工作台与内置登录自动抓 Cookie）。
             - **`DouyinLivePulse_Portable_v${{ steps.ver.outputs.version }}_win64.zip`**：绿色免安装便携版，解压双击 `DouyinLivePulse.exe` 即可运行。
 
-            > 💡 **免配置开箱即用**：
-            > - 修复安装到 `C:\Program Files\DouyinLivePulse` 时的权限报错，所有数据库、录屏与部署工具自动写入当前用户可写目录 `%LOCALAPPDATA%\DouyinLivePulse`；
-            > - 应用内置 **「🧰 工具环境与一键部署中心」**：若本机缺少 **FFmpeg / Aria2 / Edge WebView2** 等组件，顶部与操作入口会自动提示，点击 **「⚡ 一键自动部署」** 即可静默下载配置（内置国内镜像高速源）。
+            > 💡 **Windows 本地原生体验（v4.9.0）**：
+            > - **自由选择本地录像文件夹**：默认保存至 `视频\DouyinLivePulse`，支持在「我的录制」「录制偏好」与「定时任务」随时更改保存目录（含磁盘剩余空间预警）及勾选「每次开录前询问文件夹」；
+            > - **告别云端下载套壳**：录制列表改为 **「▶ 预览/切片」「🎬 本地播放器打开」「📂 资源管理器定位文件」**，高光无损切片直接落盘本地目录并支持一键定位；
+            > - **防误关保护 & 桌面便捷项**：录制或监控中误点右上角 `✕` 自动弹窗二次确认；侧边栏精简去除云端多租户管理/改密/退出，新增 **「📌 窗口置顶」** 与 **「📂 录像目录」**；
+            > - **开箱即用一键部署**：安装到 `C:\Program Files` 无权限报错，内置 **「🧰 工具环境一键部署中心」** 自动检测并一键安装 FFmpeg / Edge WebView2。
           files: |
             release/DouyinLivePulse_Setup_v*.exe
             release/DouyinLivePulse_Portable_v*.zip

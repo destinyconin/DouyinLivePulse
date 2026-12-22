@@ -704,7 +704,7 @@ class Database:
 
     # ---------- Recording Quota & Management ----------
 
-    def sync_user_recordings(self, user_id: int) -> list[dict[str, Any]]:
+    def sync_user_recordings(self, user_id: int, include_paths: bool = False) -> list[dict[str, Any]]:
         """Return user's recordings list, keeping live sizes updated & pruning vanished files."""
         uid = int(user_id)
         now = time.time()
@@ -731,7 +731,7 @@ class Database:
                     size_bytes = p.stat().st_size
                     if size_bytes != int(r["size_bytes"] or 0):
                         conn.execute("UPDATE recordings SET size_bytes=? WHERE id=?", (size_bytes, r["id"]))
-                result.append({
+                item = {
                     "id": int(r["id"]),
                     "user_id": uid,
                     "live_id": r["live_id"],
@@ -749,7 +749,11 @@ class Database:
                         if r["ended_at"]
                         else ""
                     ),
-                })
+                }
+                if include_paths:
+                    item["file_path"] = str(p)
+                    item["parent_dir"] = str(p.parent)
+                result.append(item)
             if removed_ids:
                 conn.executemany("DELETE FROM recordings WHERE id=?", [(i,) for i in removed_ids])
             conn.commit()
@@ -823,7 +827,7 @@ class Database:
             ).fetchone()
             return dict(r) if r else None
 
-    def delete_user_recording(self, user_id: int, rec_id: int) -> dict[str, Any]:
+    def delete_user_recording(self, user_id: int, rec_id: int, allow_custom_dir: bool = False) -> dict[str, Any]:
         uid = int(user_id)
         rec_dir = self.get_user_recordings_dir(uid)
         with self._lock, self._connect() as conn:
@@ -836,8 +840,13 @@ class Database:
             if r["status"] == "recording":
                 raise RuntimeError("该视频正在录制中，请先停止对应直播间的录制后再删除")
             p = Path(r["file_path"]).resolve()
-            # Security: ensure target lies strictly inside user's isolated recordings folder
-            if p.parent == rec_dir and p.is_file():
+            allowed_file = (
+                p.is_file() and (
+                    p.parent == rec_dir
+                    or (allow_custom_dir and p.suffix.lower() in (".mp4", ".ts", ".flv", ".mkv"))
+                )
+            )
+            if allowed_file:
                 try:
                     p.unlink()
                 except OSError as exc:
@@ -889,7 +898,7 @@ class Database:
             "recordings_bytes": int(rec_row["total_bytes"] or 0) if rec_row else 0,
         }
 
-    def delete_room_recordings(self, user_id: int, live_id: str) -> dict[str, Any]:
+    def delete_room_recordings(self, user_id: int, live_id: str, allow_custom_dir: bool = False) -> dict[str, Any]:
         """Delete all saved recordings & video files on disk for a specific room of a user."""
         uid = int(user_id)
         lid = str(live_id or "").strip()
@@ -906,7 +915,11 @@ class Database:
             for r in rows:
                 try:
                     p = Path(r["file_path"]).resolve()
-                    if p.parent == rec_dir and p.is_file():
+                    allowed_file = p.is_file() and (
+                        p.parent == rec_dir
+                        or (allow_custom_dir and p.suffix.lower() in (".mp4", ".ts", ".flv", ".mkv"))
+                    )
+                    if allowed_file:
                         sz = p.stat().st_size
                         p.unlink()
                         freed_bytes += max(sz, int(r["size_bytes"] or 0))

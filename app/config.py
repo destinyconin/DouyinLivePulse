@@ -38,6 +38,7 @@ DEFAULT_RECORDER_CONFIG: dict[str, Any] = {
     "save_dir": "",             # 留空默认使用 Videos\DouyinLivePulse
     "quality": "FULL_HD1",      # FULL_HD1 (原画) | HD1 (超清) | SD1 (高清) | SD2 (标清)
     "format": "mp4",            # mp4 (防损坏分段封装) | ts | flv
+    "ask_dir_before_record": False,  # 桌面端：每次手动开始录制前弹出文件夹选择框
 }
 
 DEFAULT_ROOM_TASK: dict[str, Any] = {
@@ -53,6 +54,7 @@ DEFAULT_ROOM_TASK: dict[str, Any] = {
     "auto_record": False,          # 开播/连接成功自动使用 FFmpeg 录制
     "record_quality": "FULL_HD1",  # 本房间画质
     "record_format": "mp4",        # 本房间封装格式
+    "record_save_dir": "",         # 桌面端：本房间独立录制保存文件夹（留空使用全局默认）
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -90,6 +92,7 @@ def normalize_room_task(raw: dict[str, Any]) -> dict[str, Any]:
     task["record_quality"] = q if q in ("FULL_HD1", "HD1", "SD1", "SD2") else "FULL_HD1"
     fmt = str(raw.get("record_format") or "mp4").lower()
     task["record_format"] = fmt if fmt in ("mp4", "ts", "flv") else "mp4"
+    task["record_save_dir"] = str(raw.get("record_save_dir") or "").strip()
     return task
 
 
@@ -148,12 +151,14 @@ class ConfigManager:
             rec = incoming["recorder"]
             if isinstance(rec.get("ffmpeg_path"), str):
                 target["recorder"]["ffmpeg_path"] = rec["ffmpeg_path"].strip()
-            if isinstance(rec.get("save_dir"), str) and rec["save_dir"].strip():
+            if isinstance(rec.get("save_dir"), str):
                 target["recorder"]["save_dir"] = rec["save_dir"].strip()
             if rec.get("quality") in ("FULL_HD1", "HD1", "SD1", "SD2"):
                 target["recorder"]["quality"] = rec["quality"]
             if rec.get("format") in ("mp4", "ts", "flv"):
                 target["recorder"]["format"] = rec["format"]
+            if "ask_dir_before_record" in rec:
+                target["recorder"]["ask_dir_before_record"] = bool(rec["ask_dir_before_record"])
         if isinstance(incoming.get("saved_rooms"), list):
             rooms = []
             seen = set()

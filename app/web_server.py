@@ -103,10 +103,11 @@ def win32_set_topmost(title: str, enabled: bool) -> dict[str, Any]:
 class UserTenant:
     """Strictly isolated runtime state (config, monitors, WS clients, event buffers) for one user."""
 
-    def __init__(self, db: Database, user_id: int) -> None:
+    def __init__(self, db: Database, user_id: int, desktop_mode: bool = False) -> None:
         self.db = db
         self.user_id = int(user_id)
-        self.config = UserConfigManager(db, self.user_id)
+        self.desktop_mode = bool(desktop_mode)
+        self.config = UserConfigManager(db, self.user_id, desktop_mode=self.desktop_mode)
         self.ws_clients: dict[web.WebSocketResponse, str] = {}
         self.pending_by_room: dict[str, deque[dict[str, Any]]] = {}
         self.pending_lock = threading.Lock()
@@ -196,7 +197,7 @@ class LocalAppServer:
         with self._tenants_lock:
             tenant = self._tenants.get(uid)
             if tenant is None:
-                tenant = UserTenant(self.db, uid)
+                tenant = UserTenant(self.db, uid, desktop_mode=self.desktop_mode)
                 self._tenants[uid] = tenant
             return tenant
 
@@ -216,6 +217,20 @@ class LocalAppServer:
         try:
             asyncio.run_coroutine_threadsafe(
                 tenant.broadcast_json({"kind": "cookie_event", "data": payload}),
+                loop,
+            )
+        except Exception:
+            pass
+
+    def notify_config_updated(self, cfg: dict[str, Any]) -> None:
+        """Broadcast updated config to desktop WebView2 clients."""
+        tenant = self.get_desktop_tenant()
+        loop = self._loop
+        if tenant is None or loop is None or not loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                tenant.broadcast_json({"kind": "config", "data": cfg}),
                 loop,
             )
         except Exception:
@@ -350,6 +365,7 @@ class LocalAppServer:
         app.router.add_get("/api/tools/status", self._handle_tools_status)
         app.router.add_post("/api/tools/deploy", self._handle_tools_deploy)
         app.router.add_get("/api/tools/jobs", self._handle_tools_jobs)
+        app.router.add_post("/api/desktop/open_path", self._handle_desktop_open_path)
         app.router.add_get("/api/clipboard", self._handle_clipboard_read)
         app.router.add_post("/api/clipboard", self._handle_clipboard_write)
 
@@ -738,7 +754,7 @@ class LocalAppServer:
                 return {
                     "kind": "init",
                     "data": {
-                        "app": {"title": APP_TITLE, "version": APP_VERSION},
+                        "app": {"title": APP_TITLE, "version": APP_VERSION, "desktop_mode": self.desktop_mode},
                         "user": user,
                         "quota": self.db.get_user_recording_quota(user["id"]),
                         "config": tenant.config.public_snapshot(),
@@ -808,15 +824,12 @@ class LocalAppServer:
             body = {}
         raw_room = str(body.get("room") or body.get("live_id") or "").strip()
         auto_start = bool(body.get("auto_start", True))
-        task_patch = {
-            k: body[k]
-            for k in (
-                "alias", "schedule_enabled", "schedule_start", "schedule_end",
-                "schedule_daily", "offline_stop_minutes", "auto_record",
-                "record_quality", "record_format",
-            )
-            if k in body
-        }
+        allowed_keys = (
+            "alias", "schedule_enabled", "schedule_start", "schedule_end",
+            "schedule_daily", "offline_stop_minutes", "auto_record",
+            "record_quality", "record_format",
+        ) + (("record_save_dir",) if self.desktop_mode else ())
+        task_patch = {k: body[k] for k in allowed_keys if k in body}
         try:
             room_state = await asyncio.to_thread(tenant.manager.add_room, raw_room, task_patch, auto_start)
             return web.json_response({
@@ -860,6 +873,8 @@ class LocalAppServer:
             body = await request.json()
         except Exception:
             body = {}
+        if not self.desktop_mode and isinstance(body, dict):
+            body.pop("record_save_dir", None)
         st = sess.update_task(body)
         return web.json_response({"ok": True, "room": st, "rooms": tenant.manager.get_all_summaries()})
 
@@ -921,7 +936,9 @@ class LocalAppServer:
 
         deleted_recordings = {"recordings": 0, "freed_bytes": 0}
         if delete_recordings:
-            deleted_recordings = await asyncio.to_thread(self.db.delete_room_recordings, user["id"], lid)
+            deleted_recordings = await asyncio.to_thread(
+                self.db.delete_room_recordings, user["id"], lid, self.desktop_mode
+            )
 
         # Defensive guarantee: ensure saved_rooms never retains this room
         tenant.config.remove_saved_room(lid)
@@ -972,7 +989,13 @@ class LocalAppServer:
             body = await request.json()
         except Exception:
             body = {}
-        res = await asyncio.to_thread(sess.start_recording, body.get("quality"), body.get("format"))
+        custom_save_dir = str(body.get("save_dir") or "").strip() if self.desktop_mode else ""
+        res = await asyncio.to_thread(
+            sess.start_recording,
+            body.get("quality"),
+            body.get("format"),
+            custom_save_dir or None,
+        )
         res["quota"] = self.db.get_user_recording_quota(user["id"])
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
@@ -1667,8 +1690,9 @@ class LocalAppServer:
                 pass
 
     async def _handle_ffmpeg_check(self, request: web.Request) -> web.Response:
-        self._require_user(request)
-        info = await asyncio.to_thread(check_ffmpeg_status, "")
+        _, tenant = self._require_user(request)
+        ff_pref = tenant.config.get_recorder_config().get("ffmpeg_path", "") if self.desktop_mode else ""
+        info = await asyncio.to_thread(check_ffmpeg_status, ff_pref)
         return web.json_response({"ok": True, "ffmpeg": info})
 
     async def _handle_tools_status(self, request: web.Request) -> web.Response:
@@ -1701,13 +1725,99 @@ class LocalAppServer:
     async def _handle_clipboard_write(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "browser_clipboard"})
 
+    async def _handle_desktop_open_path(self, request: web.Request) -> web.Response:
+        """Desktop-only local OS shell helper (open recording folder, reveal file in Explorer, open in default media player)."""
+        if not self.desktop_mode or request.remote not in ("127.0.0.1", "::1", "localhost"):
+            return web.json_response({"ok": False, "error": "仅本地桌面端支持打开本机文件"}, status=403)
+        user, tenant = self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        action = str(body.get("action") or "").strip()
+
+        def _open_folder_os(folder: Path) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(folder))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+
+        def _reveal_file_os(f: Path) -> None:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(f)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(f)])
+            else:
+                subprocess.Popen(["xdg-open", str(f.parent)])
+
+        def _play_file_os(f: Path) -> None:
+            if sys.platform == "win32":
+                os.startfile(str(f))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(f)])
+            else:
+                subprocess.Popen(["xdg-open", str(f)])
+
+        try:
+            if action == "open_recordings_dir":
+                sd = Path(tenant.config.get_recorder_config().get("save_dir") or "").resolve()
+                await asyncio.to_thread(_open_folder_os, sd)
+                return web.json_response({"ok": True, "path": str(sd)})
+            if action == "open_data_dir":
+                from app.paths import get_writable_data_root
+                dd = get_writable_data_root().resolve()
+                await asyncio.to_thread(_open_folder_os, dd)
+                return web.json_response({"ok": True, "path": str(dd)})
+            if action in ("reveal_recording", "play_recording"):
+                rec_id = str(body.get("rec_id") or "").strip()
+                _, target = self._resolve_user_recording_file(user["id"], rec_id)
+                if action == "reveal_recording":
+                    await asyncio.to_thread(_reveal_file_os, target)
+                else:
+                    await asyncio.to_thread(_play_file_os, target)
+                return web.json_response({"ok": True, "path": str(target)})
+            if action in ("reveal_clip", "play_clip"):
+                raw_fp = str(body.get("file_path") or "").strip()
+                if not raw_fp:
+                    return web.json_response({"ok": False, "error": "缺少文件路径"}, status=400)
+                fp = Path(raw_fp).resolve()
+                if not fp.is_file() or fp.suffix.lower() not in (".mp4", ".ts", ".flv", ".mkv"):
+                    return web.json_response({"ok": False, "error": "切片文件不存在"}, status=404)
+                if action == "play_clip":
+                    await asyncio.to_thread(_play_file_os, fp)
+                else:
+                    await asyncio.to_thread(_reveal_file_os, fp)
+                return web.json_response({"ok": True, "path": str(fp)})
+            return web.json_response({"ok": False, "error": f"不支持的操作: {action}"}, status=400)
+        except web.HTTPException:
+            raise
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
     # ---------- User Recordings Management ----------
 
     async def _handle_list_recordings(self, request: web.Request) -> web.Response:
-        user, _ = self._require_user(request)
-        items = await asyncio.to_thread(self.db.sync_user_recordings, user["id"])
+        user, tenant = self._require_user(request)
+        items = await asyncio.to_thread(self.db.sync_user_recordings, user["id"], self.desktop_mode)
         quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
-        return web.json_response({"ok": True, "recordings": items, "quota": quota})
+        payload: dict[str, Any] = {
+            "ok": True,
+            "recordings": items,
+            "quota": quota,
+            "desktop_mode": self.desktop_mode,
+        }
+        if self.desktop_mode:
+            rec_snap = tenant.config.public_snapshot().get("recorder") or {}
+            payload["storage"] = {
+                "save_dir": rec_snap.get("save_dir", ""),
+                "disk_free_gb": rec_snap.get("disk_free_gb", 0.0),
+                "disk_total_gb": rec_snap.get("disk_total_gb", 0.0),
+                "ask_dir_before_record": bool(rec_snap.get("ask_dir_before_record", False)),
+            }
+        return web.json_response(payload)
 
     def _resolve_user_recording_file(self, user_id: int, rec_id_str: str) -> tuple[dict[str, Any], Path]:
         try:
@@ -1717,9 +1827,15 @@ class LocalAppServer:
         row = self.db.get_user_recording_row(user_id, rec_id)
         if not row:
             raise web.HTTPNotFound(text="录制文件不存在或无权访问")
-        rec_dir = self.db.get_user_recordings_dir(user_id)
         target = Path(row["file_path"]).resolve()
-        if target.parent != rec_dir or not target.is_file():
+        if not target.is_file():
+            raise web.HTTPNotFound(text="磁盘文件已不存在")
+        if self.desktop_mode:
+            if target.suffix.lower() not in (".mp4", ".ts", ".flv", ".mkv"):
+                raise web.HTTPForbidden(text="非有效视频文件")
+            return row, target
+        rec_dir = self.db.get_user_recordings_dir(user_id)
+        if target.parent != rec_dir:
             raise web.HTTPNotFound(text="磁盘文件已不存在")
         return row, target
 
@@ -1865,7 +1981,7 @@ class LocalAppServer:
         except ValueError:
             return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
         try:
-            res = await asyncio.to_thread(self.db.delete_user_recording, user["id"], rec_id)
+            res = await asyncio.to_thread(self.db.delete_user_recording, user["id"], rec_id, self.desktop_mode)
             quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
             return web.json_response({**res, "quota": quota})
         except FileNotFoundError as exc:
@@ -1949,7 +2065,7 @@ class LocalAppServer:
         )
 
     async def _handle_recording_clip(self, request: web.Request) -> web.StreamResponse:
-        user, _ = self._require_user(request)
+        user, tenant = self._require_user(request)
         row, target = self._resolve_user_recording_file(user["id"], request.match_info["rec_id"])
         try:
             body = await request.json()
@@ -1960,15 +2076,30 @@ class LocalAppServer:
             duration_sec = max(3.0, min(600.0, float(body.get("duration_sec") or 45.0)))
         except (TypeError, ValueError):
             return web.json_response({"ok": False, "error": "起止时间参数无效"}, status=400)
-        ff = detect_ffmpeg_binary("")
+        ff_pref = tenant.config.get_recorder_config().get("ffmpeg_path", "") if self.desktop_mode else ""
+        ff = detect_ffmpeg_binary(ff_pref)
         if not ff:
             return web.json_response(
                 {"ok": False, "missing_tool": "ffmpeg", "error": "本机尚未安装 FFmpeg，请点击「一键部署 FFmpeg」后再切片"},
                 status=400,
             )
 
-        fd, tmp_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
-        os.close(fd)
+        save_local = bool(self.desktop_mode and body.get("save_local", False))
+        stem = target.stem[:48]
+        fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
+
+        if save_local:
+            out_dir = target.parent
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / fname
+            idx = 1
+            while out_path.exists() and idx < 100:
+                out_path = out_dir / f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s_{idx}.mp4"
+                idx += 1
+            dest_path = str(out_path)
+        else:
+            fd, dest_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
+            os.close(fd)
 
         def _do_clip() -> int:
             cmd = [
@@ -1979,20 +2110,30 @@ class LocalAppServer:
                 "-c", "copy",
                 "-movflags", "+faststart",
                 "-avoid_negative_ts", "make_zero",
-                tmp_path,
+                dest_path,
             ]
-            proc = subprocess.run(cmd, capture_output=True, timeout=60)
-            if proc.returncode != 0 or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            proc = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=creation_flags)
+            if proc.returncode != 0 or not os.path.isfile(dest_path) or os.path.getsize(dest_path) == 0:
                 err = proc.stderr.decode("utf-8", errors="ignore").strip()
                 raise RuntimeError(err or "FFmpeg 切片失败，请确认起止时间在视频总时长范围内")
-            return os.path.getsize(tmp_path)
+            return os.path.getsize(dest_path)
 
         resp: web.StreamResponse | None = None
         try:
             clip_size = await asyncio.to_thread(_do_clip)
+            if save_local:
+                p_out = Path(dest_path)
+                return web.json_response({
+                    "ok": True,
+                    "saved_local": True,
+                    "filename": p_out.name,
+                    "file_path": str(p_out),
+                    "parent_dir": str(p_out.parent),
+                    "size_bytes": clip_size,
+                    "size_mb": round(clip_size / (1024 * 1024), 2),
+                })
             from urllib.parse import quote
-            stem = target.stem[:40]
-            fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
             disp = f"attachment; filename=\"clip.mp4\"; filename*=UTF-8''{quote(fname)}"
             resp = web.StreamResponse(
                 status=200,
@@ -2004,7 +2145,7 @@ class LocalAppServer:
             )
             await resp.prepare(request)
             # Stream in 256 KB chunks so 10-minute 1080p clips never spike server RAM
-            with open(tmp_path, "rb") as f:
+            with open(dest_path, "rb") as f:
                 while True:
                     chunk = await asyncio.to_thread(f.read, 262144)
                     if not chunk:
@@ -2013,15 +2154,22 @@ class LocalAppServer:
             await resp.write_eof()
             return resp
         except Exception as exc:
+            if save_local:
+                try:
+                    if os.path.exists(dest_path) and os.path.getsize(dest_path) == 0:
+                        os.unlink(dest_path)
+                except Exception:
+                    pass
             if resp is not None and resp.prepared:
                 return resp
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         finally:
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except Exception:
-                pass
+            if not save_local:
+                try:
+                    if os.path.exists(dest_path):
+                        os.unlink(dest_path)
+                except Exception:
+                    pass
 
     # ---------- Short-Video & Audience Portrait Analytics ----------
 

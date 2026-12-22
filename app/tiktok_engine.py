@@ -744,10 +744,20 @@ class TikTokRoomSession:
                 mm, ss = divmod(rem, 60)
                 self._set_status("scheduled", f"定时待命 · {start_s} 开始（距开始 {hh:02d}:{mm:02d}:{ss:02d}）")
 
-    def start_recording(self, quality: str | None = None, fmt: str | None = None) -> dict[str, Any]:
+    def start_recording(
+        self,
+        quality: str | None = None,
+        fmt: str | None = None,
+        save_dir: str | None = None,
+    ) -> dict[str, Any]:
         rec_cfg = self.config.get_recorder_config()
         q = quality or self.task.get("record_quality") or rec_cfg.get("quality") or "FULL_HD1"
         f = fmt or self.task.get("record_format") or rec_cfg.get("format") or "mp4"
+        target_dir = (
+            str(save_dir or "").strip()
+            or str(self.task.get("record_save_dir") or "").strip()
+            or str(rec_cfg.get("save_dir") or "").strip()
+        )
         url, q_label = select_stream_url(self._stream_urls, q)
         if not url:
             return {"ok": False, "error": "当前暂无可用 TikTok 直播流地址（请确认主播正在开播）"}
@@ -761,7 +771,7 @@ class TikTokRoomSession:
             res = self.recorder.start(
                 stream_url=url,
                 anchor_name=self._room_meta.get("anchor_name") or f"@{self.unique_id}",
-                save_dir=rec_cfg.get("save_dir", ""),
+                save_dir=target_dir,
                 ffmpeg_path=rec_cfg.get("ffmpeg_path", ""),
                 fmt=f,
                 quality_label=q_label,

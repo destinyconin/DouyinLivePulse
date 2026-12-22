@@ -230,7 +230,7 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
 
     def open_data_dir(self) -> dict:
-        """Open the writable local data & recordings folder in Windows Explorer."""
+        """Open the writable local data folder in Windows Explorer."""
         try:
             d = get_writable_data_root()
             if sys.platform == "win32":
@@ -242,18 +242,86 @@ class DesktopApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def pick_recordings_folder(self) -> dict:
+    def open_recordings_folder(self, folder: str = "") -> dict:
+        """Open the active local recordings folder in Windows Explorer."""
+        try:
+            target = str(folder or "").strip() or self._tenant().config.get_recorder_config().get("save_dir", "")
+            p = Path(target).expanduser()
+            p.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                import os
+                os.startfile(str(p))
+            else:
+                webbrowser.open(p.as_uri())
+            return {"ok": True, "path": str(p)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def reveal_file(self, file_path: str) -> dict:
+        """Open Windows Explorer and highlight the exact video/clip file."""
+        try:
+            import subprocess
+            p = Path(str(file_path or "")).expanduser().resolve()
+            if not p.exists():
+                return {"ok": False, "error": "磁盘文件不存在"}
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(p)])
+            else:
+                webbrowser.open(p.parent.as_uri())
+            return {"ok": True, "path": str(p)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def open_file_external(self, file_path: str) -> dict:
+        """Play a recorded video using the user's default OS media player (PotPlayer/VLC/Windows Media Player)."""
+        try:
+            p = Path(str(file_path or "")).expanduser().resolve()
+            if not p.is_file():
+                return {"ok": False, "error": "磁盘视频文件不存在"}
+            if sys.platform == "win32":
+                import os
+                os.startfile(str(p))
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", str(p)])
+            else:
+                webbrowser.open(p.as_uri())
+            return {"ok": True, "path": str(p)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_folder_dialog(self, initial_dir: str = "") -> dict:
+        """Open native OS folder picker without modifying global config (used for per-room or pre-record prompt)."""
         if self._window is None:
             return {"ok": False, "error": "window_unavailable"}
         import webview
         try:
             dialog_type = getattr(webview, "FileDialog", None)
             folder_mode = dialog_type.FOLDER if dialog_type else webview.FOLDER_DIALOG
-            target = self._window.create_file_dialog(folder_mode)
+            init_d = str(initial_dir or "").strip()
+            if not init_d or not Path(init_d).is_dir():
+                init_d = self._tenant().config.get_recorder_config().get("save_dir", "")
+            kwargs = {"directory": init_d} if init_d and Path(init_d).is_dir() else {}
+            target = self._window.create_file_dialog(folder_mode, **kwargs)
             if not target:
                 return {"ok": False, "cancelled": True}
             path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
+            return {"ok": True, "path": str(Path(path_str).resolve())}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_recordings_folder(self) -> dict:
+        if self._window is None:
+            return {"ok": False, "error": "window_unavailable"}
+        res = self.pick_folder_dialog()
+        if not res.get("ok"):
+            return res
+        path_str = res["path"]
+        try:
             cfg = self._tenant().config.update({"recorder": {"save_dir": path_str}})
+            self._server.notify_config_updated(cfg)
             return {"ok": True, "path": path_str, "config": cfg}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -273,6 +341,7 @@ class DesktopApi:
                 return {"ok": False, "cancelled": True}
             path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
             cfg = self._tenant().config.update({"recorder": {"ffmpeg_path": path_str}})
+            self._server.notify_config_updated(cfg)
             return {"ok": True, "path": path_str, "config": cfg}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -451,10 +520,41 @@ def main(argv: list[str] | None = None) -> int:
     )
     api.attach_window(window)
 
+    def _on_closing():
+        """Guard against accidental window close while active recordings or live monitors are running."""
+        try:
+            tenant = server.get_desktop_tenant()
+            if tenant is None:
+                return True
+            rooms = tenant.manager.get_all_summaries()
+            rec_cnt = sum(1 for r in rooms if (r.get("recording") or {}).get("recording"))
+            mon_cnt = sum(1 for r in rooms if r.get("running"))
+            if rec_cnt <= 0 and mon_cnt <= 0:
+                return True
+            if sys.platform == "win32":
+                parts = []
+                if rec_cnt > 0:
+                    parts.append(f"{rec_cnt} 个直播间正在录制视频")
+                if mon_cnt > 0:
+                    parts.append(f"{mon_cnt} 个直播间正在实时监控")
+                tip = (
+                    f"当前有 {'、'.join(parts)}。\n\n"
+                    "关闭软件将停止所有后台监控并封装保存正在录制的视频。\n"
+                    "如需继续后台录制，请点击「否」并最小化窗口。\n\n"
+                    "确定要退出软件吗？"
+                )
+                # MB_YESNO (0x4) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_TOPMOST (0x40000)
+                ans = ctypes.windll.user32.MessageBoxW(0, tip, f"{APP_TITLE} · 确认退出", 0x40134)
+                return ans == 6  # IDYES == 6
+        except Exception as exc:
+            logger.debug(f"关闭前状态检查异常: {exc}")
+        return True
+
     def _on_closed():
         logger.info("主窗口已关闭，正在停止所有直播监控与 FFmpeg 录制进程...")
         server.stop()
 
+    window.events.closing += _on_closing
     window.events.closed += _on_closed
 
     icon_path = get_resource_path("assets", "icon.ico")

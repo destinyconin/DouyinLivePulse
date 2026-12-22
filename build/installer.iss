@@ -1,13 +1,13 @@
 ; ============================================================================
 ; Inno Setup 6 Installer Script — 抖韵直播看板 (Douyin Live Pulse)
-; Builds: release\DouyinLivePulse_Setup_v4.8.0.exe
-; Override version from CLI/CI: iscc /DMyAppVersion=4.8.0 build\installer.iss
+; Builds: release\DouyinLivePulse_Setup_v4.9.0.exe
+; Override version from CLI/CI: iscc /DMyAppVersion=4.9.0 build\installer.iss
 ; ============================================================================
 
 #define MyAppName "抖韵直播看板"
 #define MyAppEnName "DouyinLivePulse"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.8.0"
+  #define MyAppVersion "4.9.0"
 #endif
 #define MyAppPublisher "Douyin Live Pulse"
 #define MyAppExeName "DouyinLivePulse.exe"

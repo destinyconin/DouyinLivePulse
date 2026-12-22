@@ -231,14 +231,18 @@ class ToolsManager:
             {
                 "id": "aria2",
                 "name": "Aria2 多线程下载引擎 (aria2c)",
-                "category": "推荐工具",
+                "category": "可选扩展" if desktop_mode else "推荐工具",
                 "required": False,
                 "available": aria_ok,
                 "deployable": can_deploy_aria2,
                 "version": aria_ver[:60] if aria_ok else "未安装",
                 "path": aria_path,
-                "desc": "用于配合云端录像「高速直链」执行 16 线程断点续传高速拉取（浏览器本身也已内置 8 线程下载）。",
-                "impact": "可选组件，不安装不影响录制与浏览器下载",
+                "desc": (
+                    "本地桌面版录制文件已直接保存在本机硬盘，无需使用 Aria2；仅在连接远程云端拉取外部高速直链时按需安装。"
+                    if desktop_mode
+                    else "用于配合云端录像「高速直链」执行 16 线程断点续传高速拉取（浏览器本身也已内置 8 线程下载）。"
+                ),
+                "impact": "纯可选扩展，不安装不影响本地录制、播放与切片",
                 "est_size": "约 2.5 MB",
             },
         ]

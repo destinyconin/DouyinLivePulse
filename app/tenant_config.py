@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import copy
+import shutil
 import threading
+from pathlib import Path
 from typing import Any
 
 from app.config import (
@@ -15,18 +17,45 @@ from app.config import (
     normalize_room_task,
 )
 from app.database import Database
-from app.paths import detect_ffmpeg_binary
+from app.paths import detect_ffmpeg_binary, get_default_recordings_dir
 
 
 class UserConfigManager:
     """Drop-in replacement for ConfigManager isolated strictly to one user_id."""
 
-    def __init__(self, db: Database, user_id: int) -> None:
+    def __init__(self, db: Database, user_id: int, desktop_mode: bool = False) -> None:
         self._db = db
         self.user_id = int(user_id)
+        self.desktop_mode = bool(desktop_mode)
         self._lock = threading.RLock()
         self._data: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self.load()
+
+    def _resolve_save_dir(self, raw_dir: str = "") -> str:
+        """
+        Resolve active recordings directory:
+        - Cloud multi-tenant mode: strictly locked to per-user isolated folder.
+        - Local Windows Desktop mode: user's chosen local folder, defaulting to Videos\\DouyinLivePulse.
+        """
+        if not self.desktop_mode:
+            return str(self._db.get_user_recordings_dir(self.user_id))
+        cand = str(raw_dir or "").strip()
+        if cand:
+            try:
+                p = Path(cand).expanduser()
+                p.mkdir(parents=True, exist_ok=True)
+                return str(p.resolve())
+            except Exception:
+                pass
+        return str(get_default_recordings_dir().resolve())
+
+    @staticmethod
+    def _disk_stats(folder: str) -> tuple[float, float]:
+        try:
+            usage = shutil.disk_usage(folder)
+            return round(usage.free / (1024 ** 3), 2), round(usage.total / (1024 ** 3), 2)
+        except Exception:
+            return 0.0, 0.0
 
     def load(self) -> dict[str, Any]:
         with self._lock:
@@ -34,13 +63,18 @@ class UserConfigManager:
             raw = self._db.get_user_config(self.user_id)
             if isinstance(raw, dict) and raw:
                 ConfigManager._merge_into(self._data, raw)
-            # Always lock save_dir to this user's isolated recordings folder on multi-tenant web
-            self._data["recorder"]["save_dir"] = str(self._db.get_user_recordings_dir(self.user_id))
+            self._data["recorder"]["save_dir"] = self._resolve_save_dir(
+                self._data["recorder"].get("save_dir", "")
+            )
+            if not self.desktop_mode:
+                self._data["recorder"]["ffmpeg_path"] = ""
             return self.snapshot()
 
     def save(self) -> None:
         with self._lock:
-            self._data["recorder"]["save_dir"] = str(self._db.get_user_recordings_dir(self.user_id))
+            self._data["recorder"]["save_dir"] = self._resolve_save_dir(
+                self._data["recorder"].get("save_dir", "")
+            )
             self._db.save_user_config(self.user_id, self._data)
 
     def snapshot(self) -> dict[str, Any]:
@@ -57,21 +91,41 @@ class UserConfigManager:
         snap["has_tiktok_cookie"] = bool(tt_ck)
         snap["tiktok_cookie_length"] = len(tt_ck)
         snap["has_tiktok_login"] = any(k in tt_ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "sid_guard=", "uid_tt=", "uid_tt_ss="))
-        detected_ff = detect_ffmpeg_binary(snap["recorder"].get("ffmpeg_path", ""))
+        ff_pref = snap["recorder"].get("ffmpeg_path", "") if self.desktop_mode else ""
+        detected_ff = detect_ffmpeg_binary(ff_pref)
         snap["recorder"]["resolved_ffmpeg"] = detected_ff
         snap["recorder"]["ffmpeg_available"] = bool(detected_ff)
-        snap["recorder"]["save_dir"] = str(self._db.get_user_recordings_dir(self.user_id))
+        resolved_dir = self._resolve_save_dir(snap["recorder"].get("save_dir", ""))
+        snap["recorder"]["save_dir"] = resolved_dir
+        if self.desktop_mode:
+            free_gb, total_gb = self._disk_stats(resolved_dir)
+            snap["recorder"]["disk_free_gb"] = free_gb
+            snap["recorder"]["disk_total_gb"] = total_gb
+            snap["recorder"]["ask_dir_before_record"] = bool(snap["recorder"].get("ask_dir_before_record", False))
         return snap
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             safe_patch = copy.deepcopy(patch or {})
-            # Do not allow tenants to escape their isolated save_dir or override ffmpeg binary path
             if isinstance(safe_patch.get("recorder"), dict):
-                safe_patch["recorder"].pop("save_dir", None)
-                safe_patch["recorder"].pop("ffmpeg_path", None)
+                if not self.desktop_mode:
+                    # Cloud multi-tenant: do not allow tenants to escape isolated save_dir or override ffmpeg path
+                    safe_patch["recorder"].pop("save_dir", None)
+                    safe_patch["recorder"].pop("ffmpeg_path", None)
+                    safe_patch["recorder"].pop("ask_dir_before_record", None)
+                else:
+                    if "save_dir" in safe_patch["recorder"]:
+                        raw_sd = str(safe_patch["recorder"].get("save_dir") or "").strip()
+                        if raw_sd:
+                            p = Path(raw_sd).expanduser()
+                            p.mkdir(parents=True, exist_ok=True)
+                            safe_patch["recorder"]["save_dir"] = str(p.resolve())
+                        else:
+                            safe_patch["recorder"]["save_dir"] = str(get_default_recordings_dir().resolve())
             ConfigManager._merge_into(self._data, safe_patch)
-            self._data["recorder"]["save_dir"] = str(self._db.get_user_recordings_dir(self.user_id))
+            self._data["recorder"]["save_dir"] = self._resolve_save_dir(
+                self._data["recorder"].get("save_dir", "")
+            )
             self.save()
             return self.public_snapshot()
 
@@ -86,9 +140,10 @@ class UserConfigManager:
     def get_recorder_config(self) -> dict[str, Any]:
         with self._lock:
             rec = dict(self._data["recorder"])
-            rec["save_dir"] = str(self._db.get_user_recordings_dir(self.user_id))
-            rec["resolved_ffmpeg"] = detect_ffmpeg_binary("")
-            rec["ffmpeg_path"] = ""
+            rec["save_dir"] = self._resolve_save_dir(rec.get("save_dir", ""))
+            ff_pref = str(rec.get("ffmpeg_path") or "").strip() if self.desktop_mode else ""
+            rec["ffmpeg_path"] = ff_pref
+            rec["resolved_ffmpeg"] = detect_ffmpeg_binary(ff_pref)
             return rec
 
     def get_cookie(self) -> str:
@@ -107,6 +162,8 @@ class UserConfigManager:
         norm = normalize_room_task(task)
         if not norm["live_id"]:
             return
+        if not self.desktop_mode:
+            norm["record_save_dir"] = ""
         with self._lock:
             # Preserve auto_monitor flag when updating existing room
             prev = next((r for r in self._data["saved_rooms"] if r.get("live_id") == norm["live_id"]), None)
