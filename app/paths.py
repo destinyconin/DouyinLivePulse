@@ -45,6 +45,38 @@ def get_data_dir() -> Path:
     return data_dir
 
 
+def get_writable_data_root() -> Path:
+    """
+    Writable data root for SQLite DB, recordings, and auto-deployed tools:
+    - PyInstaller frozen desktop (.exe): always %LOCALAPPDATA%\\DouyinLivePulse (never Program Files\\_internal!).
+    - Explicit PULSE_DATA_DIR env var: use that directory.
+    - Source / Linux server deployment: use <repo>/data (falling back to get_data_dir() if read-only).
+    """
+    env_dir = (os.environ.get("PULSE_DATA_DIR") or "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    if is_frozen():
+        return get_data_dir()
+    repo_data = get_bundle_root() / "data"
+    try:
+        repo_data.mkdir(parents=True, exist_ok=True)
+        probe = repo_data / ".write_probe"
+        probe.touch(exist_ok=True)
+        probe.unlink(missing_ok=True)
+        return repo_data
+    except OSError:
+        return get_data_dir()
+
+
+def get_tools_dir() -> Path:
+    """Writable directory for one-click auto-deployed external tools (ffmpeg, ffprobe, aria2c, etc.)."""
+    tools_dir = get_writable_data_root() / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    return tools_dir
+
+
 def get_logs_dir() -> Path:
     logs_dir = get_data_dir() / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -60,15 +92,30 @@ def get_default_recordings_dir() -> Path:
     return rec_dir
 
 
+def _exe(name: str) -> str:
+    return f"{name}.exe" if sys.platform == "win32" else name
+
+
 def detect_ffmpeg_binary(preferred: str = "") -> str:
-    """Locate ffmpeg.exe from user config, bundled dir, PATH, or common Windows install locations."""
+    """Locate ffmpeg binary from user config, auto-deployed tools dir, bundle, PATH, or common install dirs."""
+    fname = _exe("ffmpeg")
+    tools = get_tools_dir()
     candidates: list[Path] = []
     if preferred and preferred.strip():
         candidates.append(Path(preferred.strip()))
-    candidates.append(get_resource_path("ffmpeg", "ffmpeg.exe"))
+    candidates.extend([
+        tools / "ffmpeg" / "bin" / fname,
+        tools / "ffmpeg" / fname,
+        get_resource_path("ffmpeg", fname),
+        get_resource_path("tools", "ffmpeg", "bin", fname),
+    ])
     if is_frozen():
-        candidates.append(Path(sys.executable).resolve().parent / "ffmpeg.exe")
-        candidates.append(Path(sys.executable).resolve().parent / "ffmpeg" / "ffmpeg.exe")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([
+            exe_dir / fname,
+            exe_dir / "ffmpeg" / fname,
+            exe_dir / "tools" / "ffmpeg" / "bin" / fname,
+        ])
 
     for c in candidates:
         if c.is_file():
@@ -78,12 +125,55 @@ def detect_ffmpeg_binary(preferred: str = "") -> str:
     if in_path:
         return in_path
 
-    common = [
-        Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
-        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
-        Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
-    ]
-    for c in common:
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or "")
+        common = [
+            Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+            Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+            Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+            Path.home() / "scoop" / "shims" / "ffmpeg.exe",
+        ]
+        if local_app.is_dir():
+            winget_pkgs = local_app / "Microsoft" / "WinGet" / "Packages"
+            if winget_pkgs.is_dir():
+                for found in winget_pkgs.glob("*FFmpeg*/*/bin/ffmpeg.exe"):
+                    common.append(found)
+        for c in common:
+            if c.is_file():
+                return str(c)
+    return ""
+
+
+def detect_ffprobe_binary(ffmpeg_path: str = "") -> str:
+    """Locate ffprobe alongside ffmpeg, in tools dir, or in PATH."""
+    fname = _exe("ffprobe")
+    if ffmpeg_path:
+        sib = Path(ffmpeg_path).with_name(fname)
+        if sib.is_file():
+            return str(sib)
+    tools = get_tools_dir()
+    for c in (tools / "ffmpeg" / "bin" / fname, tools / "ffmpeg" / fname):
         if c.is_file():
             return str(c)
+    in_path = shutil.which("ffprobe")
+    return in_path or ""
+
+
+def detect_aria2_binary() -> str:
+    """Locate aria2c binary from auto-deployed tools dir or system PATH."""
+    fname = _exe("aria2c")
+    tools = get_tools_dir()
+    for c in (tools / "aria2" / fname, tools / "aria2" / "bin" / fname):
+        if c.is_file():
+            return str(c)
+    in_path = shutil.which("aria2c")
+    if in_path:
+        return in_path
+    if sys.platform == "win32":
+        for c in (
+            Path(r"C:\ProgramData\chocolatey\bin\aria2c.exe"),
+            Path.home() / "scoop" / "shims" / "aria2c.exe",
+        ):
+            if c.is_file():
+                return str(c)
     return ""

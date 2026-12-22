@@ -67,6 +67,7 @@ from app.short_video import (
 from app.recorder import check_ffmpeg_status
 from app.tenant_config import UserConfigManager
 from app.tiktok_engine import validate_tiktok_cookie
+from app.tools_manager import ToolsManager
 
 SESSION_COOKIE_NAME = "pulse_session"
 
@@ -174,6 +175,7 @@ class LocalAppServer:
         self._tenants_lock = threading.RLock()
         self._tenants: dict[int, UserTenant] = {}
         self.qr_manager = QRLoginManager()
+        self.tools_manager = ToolsManager(on_progress=self._on_tool_deploy_progress)
         self._site_ecom_scan_task: asyncio.Task[Any] | None = None
 
         # Restore all active users with saved rooms so scheduled & background monitors start on boot!
@@ -345,6 +347,9 @@ class LocalAppServer:
         app.router.add_get("/api/cookie/qr/status/{session_id}", self._handle_qr_status)
         app.router.add_post("/api/cookie/qr/cancel/{session_id}", self._handle_qr_cancel)
         app.router.add_get("/api/ffmpeg/check", self._handle_ffmpeg_check)
+        app.router.add_get("/api/tools/status", self._handle_tools_status)
+        app.router.add_post("/api/tools/deploy", self._handle_tools_deploy)
+        app.router.add_get("/api/tools/jobs", self._handle_tools_jobs)
         app.router.add_get("/api/clipboard", self._handle_clipboard_read)
         app.router.add_post("/api/clipboard", self._handle_clipboard_write)
 
@@ -1638,10 +1643,57 @@ class LocalAppServer:
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
+    def _on_tool_deploy_progress(self, job: dict[str, Any]) -> None:
+        """Broadcast live one-click tool deployment progress to connected UI clients."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        with self._tenants_lock:
+            tenants = list(self._tenants.values())
+        for t in tenants:
+            if not t.ws_clients:
+                continue
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    t.broadcast_json({"kind": "tool_progress", "data": job}),
+                    loop,
+                )
+                if job.get("done") and job.get("ok"):
+                    asyncio.run_coroutine_threadsafe(
+                        t.broadcast_json({"kind": "config", "data": t.config.public_snapshot()}),
+                        loop,
+                    )
+            except Exception:
+                pass
+
     async def _handle_ffmpeg_check(self, request: web.Request) -> web.Response:
         self._require_user(request)
         info = await asyncio.to_thread(check_ffmpeg_status, "")
         return web.json_response({"ok": True, "ffmpeg": info})
+
+    async def _handle_tools_status(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        status = await asyncio.to_thread(self.tools_manager.get_status, self.desktop_mode)
+        return web.json_response({"ok": True, **status})
+
+    async def _handle_tools_deploy(self, request: web.Request) -> web.Response:
+        user, _ = self._require_user(request)
+        if not self.desktop_mode and user.get("role") != "admin":
+            return web.json_response({"ok": False, "error": "云端多租户模式下仅管理员可部署服务器组件"}, status=403)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tool_id = str(body.get("tool") or "").strip()
+        if not tool_id:
+            return web.json_response({"ok": False, "error": "请指定需要部署的工具 ID"}, status=400)
+        res = await asyncio.to_thread(self.tools_manager.start_deploy, tool_id, self.desktop_mode)
+        return web.json_response(res, status=200 if res.get("ok") else 400)
+
+    async def _handle_tools_jobs(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        jobs = self.tools_manager.get_jobs_snapshot()
+        return web.json_response({"ok": True, "jobs": jobs})
 
     async def _handle_clipboard_read(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "browser_clipboard"})
@@ -1910,7 +1962,10 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": "起止时间参数无效"}, status=400)
         ff = detect_ffmpeg_binary("")
         if not ff:
-            return web.json_response({"ok": False, "error": "服务器未安装 FFmpeg，无法切片"}, status=500)
+            return web.json_response(
+                {"ok": False, "missing_tool": "ffmpeg", "error": "本机尚未安装 FFmpeg，请点击「一键部署 FFmpeg」后再切片"},
+                status=400,
+            )
 
         fd, tmp_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
         os.close(fd)

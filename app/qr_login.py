@@ -260,9 +260,9 @@ class QRLoginManager:
         context = None
         try:
             from playwright.async_api import async_playwright
-        except Exception as exc:
+        except Exception:
             sess.status = "error"
-            sess.message = f"服务端未安装 Playwright Chromium：{exc}"
+            sess.message = "当前环境未内置 Playwright 扫码内核；桌面版请直接点击上方「🖥 桌面内置窗口登录」一键自动抓 Cookie，或粘贴 cURL/Cookie。"
             sess.qr_ready_event.set()
             sess.done_event.set()
             return

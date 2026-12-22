@@ -49,10 +49,10 @@ jobs:
           (Get-Content requirements.txt) | Where-Object { $_ -notmatch '^\s*playwright' } | Set-Content requirements-desktop.txt
           pip install -r requirements-desktop.txt tzdata pyinstaller
 
-      - name: Smoke-test Python imports
+      - name: Smoke-test Python imports & frozen data path safety
         shell: pwsh
         run: |
-          python -c "import app.main, app.web_server, app.database, app.pk_tracker, app.ecom_tracker, app.tiktok_engine, app.product_boards, webview; print('IMPORTS_OK')"
+          python -c "import sys, app.main, app.web_server, app.database, app.pk_tracker, app.ecom_tracker, app.tiktok_engine, app.product_boards, app.tools_manager, webview; sys.frozen=True; sys._MEIPASS='C:\\Program Files\\DouyinLivePulse\\_internal'; from app.paths import get_writable_data_root; p=get_writable_data_root(); assert '_internal' not in str(p), f'Bad frozen data path: {p}'; print('IMPORTS_AND_FROZEN_PATH_OK:', p)"
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
@@ -103,7 +103,9 @@ jobs:
             - **`DouyinLivePulse_Setup_v${{ steps.ver.outputs.version }}.exe`**：标准 Windows 安装包（含桌面快捷方式、内置 Edge WebView2 桌面窗口、免密本机自动进入工作台与内置登录自动抓 Cookie）。
             - **`DouyinLivePulse_Portable_v${{ steps.ver.outputs.version }}_win64.zip`**：绿色免安装便携版，解压双击 `DouyinLivePulse.exe` 即可运行。
 
-            > 提示：如需录制直播视频，请确保系统已安装 `ffmpeg` 或在应用内「录制偏好」指定 `ffmpeg.exe` 路径。
+            > 💡 **免配置开箱即用**：
+            > - 修复安装到 `C:\Program Files\DouyinLivePulse` 时的权限报错，所有数据库、录屏与部署工具自动写入当前用户可写目录 `%LOCALAPPDATA%\DouyinLivePulse`；
+            > - 应用内置 **「🧰 工具环境与一键部署中心」**：若本机缺少 **FFmpeg / Aria2 / Edge WebView2** 等组件，顶部与操作入口会自动提示，点击 **「⚡ 一键自动部署」** 即可静默下载配置（内置国内镜像高速源）。
           files: |
             release/DouyinLivePulse_Setup_v*.exe
             release/DouyinLivePulse_Portable_v*.zip

@@ -1,5 +1,21 @@
 # Changelog
 
+## [v4.8.0] - 2026-12-22
+
+### 修复
+- **彻底修复 Windows `.exe` 安装至 `C:\Program Files\DouyinLivePulse` 启动崩溃（`[WinError 5] 拒绝访问`）**：
+  - [app/paths.py](app/paths.py) 新增 `get_writable_data_root()` 与 `get_tools_dir()`：在 PyInstaller 冻结打包环境（`.exe` 安装版 / 便携版）下自动将数据库、录像及工具目录定位至当前用户可写路径 `%LOCALAPPDATA%\DouyinLivePulse`（支持 `PULSE_DATA_DIR` 覆盖），源码服务器部署保持原 `<repo>/data` 路径不变（只读时自动回退）；
+  - [app/database.py](app/database.py) 改用 `get_writable_data_root()`，根除写入 `_internal\data` 导致的 `PermissionError`。
+- **桌面端双平台内置登录窗口 & Edge WebView2 缺失容错（[app/main.py](app/main.py)）**：
+  - `DesktopApi.auto_fetch_cookie_login()` 扩展支持抖音与 TikTok 双平台内置 WebView2 窗口自动捕获完整 HttpOnly Cookie（无需安装 Playwright），新增 `open_data_dir()`；
+  - 若旧版 Windows 10 未安装 Edge WebView2 运行时，启动失败时不再闪退，自动切换默认浏览器打开工作台并引导一键安装 WebView2。
+
+### 新增功能
+- **外部工具智能检测与一键自动部署中心（[app/tools_manager.py](app/tools_manager.py)、[app/web_server.py](app/web_server.py)、[frontend/app.js](frontend/app.js)）**：
+  - 支持自动检测与后台一键静默部署 **FFmpeg + FFprobe**（直播无损录制与高光切片）、**Aria2 (`aria2c`)**（16 线程高速拉取云端录像）、**Microsoft Edge WebView2**（桌面窗体内核）及云端 **Playwright Chromium**，内置 `gh-proxy.com` / `gyan.dev` / GitHub 多源镜像自动切换与实时下载进度、速率 WebSocket 推送；
+  - 新增 `GET /api/tools/status`、`POST /api/tools/deploy`、`GET /api/tools/jobs`；
+  - 前端新增顶部「缺失必需工具」警示横幅、左侧栏 **「🧰 工具环境」** 管理中心（实时进度条 + 单项/全部一键部署 + 打开数据目录）、录制偏好内联一键部署按钮，并在点击 **「开始录制」** 或 **「无损导出切片」** 且缺少 FFmpeg 时自动拦截并弹出引导一键安装。
+
 ## [v4.7.0] - 2026-12-22
 
 ### 新增功能

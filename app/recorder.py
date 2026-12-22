@@ -160,8 +160,8 @@ class FFmpegRecorder:
 
             binary = detect_ffmpeg_binary(ffmpeg_path)
             if not binary:
-                self._last_error = "未找到 ffmpeg.exe，请在录制设置中配置路径"
-                return {"ok": False, "error": self._last_error}
+                self._last_error = "未检测到 FFmpeg，请点击「一键部署 FFmpeg」自动安装后再开始录制"
+                return {"ok": False, "missing_tool": "ffmpeg", "error": self._last_error}
 
             url = str(stream_url or "").strip()
             if not url:

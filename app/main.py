@@ -17,7 +17,7 @@ from loguru import logger
 
 from app import APP_NAME, APP_TITLE, APP_VERSION
 from app.config import ConfigManager
-from app.paths import get_data_dir, get_logs_dir, get_resource_path
+from app.paths import get_data_dir, get_logs_dir, get_resource_path, get_writable_data_root
 from app.web_server import LocalAppServer, win32_set_topmost
 
 
@@ -94,12 +94,25 @@ class DesktopApi:
             raise RuntimeError("本地账号未就绪")
         return t
 
-    def _save_captured_cookie(self, merged: dict[str, str], cookie_str: str, is_logged_in: bool) -> dict:
+    def _save_captured_cookie(
+        self,
+        merged: dict[str, str],
+        cookie_str: str,
+        is_logged_in: bool,
+        platform: str = "douyin",
+    ) -> dict:
         tenant = self._tenant()
-        cfg = tenant.config.update({"cookie": cookie_str})
-        tenant.manager.reload_cookie(cookie_str)
+        plat = "tiktok" if str(platform or "").lower() == "tiktok" else "douyin"
+        if plat == "tiktok":
+            cfg = tenant.config.update({"tiktok_cookie": cookie_str})
+            if hasattr(tenant.manager, "reload_tiktok_cookie"):
+                tenant.manager.reload_tiktok_cookie(cookie_str)
+        else:
+            cfg = tenant.config.update({"cookie": cookie_str})
+            tenant.manager.reload_cookie(cookie_str)
         payload = {
             "status": "captured",
+            "platform": plat,
             "is_logged_in": is_logged_in,
             "token_count": len(merged),
             "has_ttwid": bool(merged.get("ttwid")),
@@ -109,26 +122,45 @@ class DesktopApi:
         self._server.notify_cookie_event(payload)
         return payload
 
-    def auto_fetch_cookie_login(self, live_id: str = "") -> dict:
-        """Open a built-in Edge WebView2 Douyin login window and auto-capture full Cookies."""
+    def auto_fetch_cookie_login(self, live_id: str = "", platform: str = "douyin") -> dict:
+        """Open a built-in Edge WebView2 Douyin/TikTok login window and auto-capture full Cookies."""
         import threading
         import webview
 
+        plat = "tiktok" if str(platform or "").lower() == "tiktok" else "douyin"
         if self._login_win is not None:
+            prev_plat = getattr(self, "_login_platform", "douyin")
+            if prev_plat == plat:
+                try:
+                    self._login_win.restore()
+                except Exception:
+                    pass
+                return {"ok": True, "status": "already_open", "platform": plat}
             try:
-                self._login_win.restore()
+                if self._login_stop:
+                    self._login_stop.set()
+                self._login_win.destroy()
             except Exception:
                 pass
-            return {"ok": True, "status": "already_open"}
+            self._login_win = None
 
         clean_id = str(live_id or "").strip()
-        target_url = f"https://live.douyin.com/{clean_id}" if (clean_id and clean_id.isdigit()) else "https://live.douyin.com/"
+        if plat == "tiktok":
+            target_url = "https://www.tiktok.com/login"
+            win_title = "登录 TikTok · 自动获取 Cookie（登录成功后自动捕获）"
+            login_keys = {"sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss"}
+        else:
+            target_url = f"https://live.douyin.com/{clean_id}" if (clean_id and clean_id.isdigit()) else "https://live.douyin.com/"
+            win_title = "登录抖音 · 自动获取 Cookie（登录成功后自动捕获）"
+            login_keys = self.LOGIN_COOKIE_KEYS
+
         stop_evt = threading.Event()
         self._login_stop = stop_evt
+        self._login_platform = plat
         captured_flag = {"done": False}
 
         login_win = webview.create_window(
-            title="登录抖音 · 自动获取 Cookie（登录成功后自动捕获）",
+            title=win_title,
             url=target_url,
             width=1020,
             height=720,
@@ -141,18 +173,18 @@ class DesktopApi:
             if self._login_win is login_win:
                 self._login_win = None
             if not captured_flag["done"]:
-                self._server.notify_cookie_event({"status": "closed"})
+                self._server.notify_cookie_event({"status": "closed", "platform": plat})
 
         login_win.events.closed += _on_login_closed
 
         def _poll_cookies():
-            self._server.notify_cookie_event({"status": "waiting"})
+            self._server.notify_cookie_event({"status": "waiting", "platform": plat})
             if stop_evt.wait(1.8):
                 return
             while not stop_evt.is_set():
                 try:
                     merged, cookie_str = self._extract_cookies_from_window(login_win)
-                    has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
+                    has_login = any(merged.get(k) for k in login_keys)
                     if has_login and cookie_str:
                         stop_evt.wait(1.2)
                         try:
@@ -162,8 +194,8 @@ class DesktopApi:
                         except Exception:
                             pass
                         captured_flag["done"] = True
-                        self._save_captured_cookie(merged, cookie_str, is_logged_in=True)
-                        logger.info(f"内置登录自动捕获抖音 Cookie 成功（共 {len(merged)} 个字段）")
+                        self._save_captured_cookie(merged, cookie_str, is_logged_in=True, platform=plat)
+                        logger.info(f"内置登录自动捕获 {plat} Cookie 成功（共 {len(merged)} 个字段）")
                         try:
                             login_win.destroy()
                         except Exception:
@@ -174,25 +206,39 @@ class DesktopApi:
                 stop_evt.wait(1.0)
 
         threading.Thread(target=_poll_cookies, name="AutoCookiePoller", daemon=True).start()
-        return {"ok": True, "status": "opened"}
+        return {"ok": True, "status": "opened", "platform": plat}
 
     def capture_login_window_now(self) -> dict:
         win = self._login_win
         if win is None:
             return {"ok": False, "error": "当前未打开内置登录窗口"}
         try:
+            plat = getattr(self, "_login_platform", "douyin")
             merged, cookie_str = self._extract_cookies_from_window(win)
             if not cookie_str:
                 return {"ok": False, "error": "暂未读取到 Cookie，请等待页面加载完成"}
             has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
             if self._login_stop:
                 self._login_stop.set()
-            payload = self._save_captured_cookie(merged, cookie_str, is_logged_in=has_login)
+            payload = self._save_captured_cookie(merged, cookie_str, is_logged_in=has_login, platform=plat)
             try:
                 win.destroy()
             except Exception:
                 pass
             return {"ok": True, **payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def open_data_dir(self) -> dict:
+        """Open the writable local data & recordings folder in Windows Explorer."""
+        try:
+            d = get_writable_data_root()
+            if sys.platform == "win32":
+                import os
+                os.startfile(str(d))
+            else:
+                webbrowser.open(d.as_uri())
+            return {"ok": True, "path": str(d)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -426,6 +472,26 @@ def main(argv: list[str] | None = None) -> int:
             storage_path=str(webview_cache),
             icon=str(icon_path) if icon_path.is_file() else None,
         )
+    except Exception as exc:
+        logger.warning(f"桌面 WebView2 窗口启动失败（可能未安装 Edge WebView2 运行时），已自动切换默认浏览器打开: {exc}")
+        webbrowser.open(url)
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"未检测到 Edge WebView2 桌面内核，已为您在默认浏览器打开工作台：\n{url}\n\n"
+                    "您可在页面左侧「工具环境」中一键部署 WebView2 与 FFmpeg。\n"
+                    "点击「确定」将关闭本地后台服务。",
+                    APP_TITLE,
+                    0x40,
+                )
+            except Exception:
+                import time
+                try:
+                    while True:
+                        time.sleep(1.0)
+                except KeyboardInterrupt:
+                    pass
     finally:
         server.stop()
     return 0

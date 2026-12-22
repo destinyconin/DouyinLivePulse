@@ -117,6 +117,10 @@
     qrRemainSec: 0,
     adminUsers: [],
     adminInvites: [],
+    toolsStatus: null,
+    toolsJobs: {},
+    toolsBannerDismissed: false,
+    toolsPollTimer: null,
   };
 
   // ---------- Helpers ----------
@@ -192,7 +196,10 @@
       throw new Error("登录态已失效，请重新登录");
     }
     if (!res.ok || data.ok === false) {
-      throw new Error(data.error || `请求失败 (${res.status})`);
+      const err = new Error(data.error || `请求失败 (${res.status})`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -234,6 +241,7 @@
     $("appShell").classList.remove("hidden");
     renderUserProfile();
     connectWebSocket();
+    loadToolsStatus(true);
   }
 
   function renderUserProfile() {
@@ -492,6 +500,10 @@
         } else if (msg.kind === "config") {
           state.config = msg.data;
           applyConfigUI();
+        } else if (msg.kind === "tool_progress") {
+          handleToolProgressEvent(msg.data);
+        } else if (msg.kind === "cookie_event") {
+          handleDesktopCookieEvent(msg.data);
         }
       } catch (_) {}
     };
@@ -4160,10 +4172,323 @@
       const res = await apiGet("/api/ffmpeg/check");
       const ff = res.ffmpeg || {};
       $("ffmpegDiagBox").textContent = ff.available
-        ? `✅ 服务端 FFmpeg 可用：${ff.path} (${ff.version})`
-        : `⚠ ${ff.error || "未检测到 FFmpeg"}`;
+        ? `✅ FFmpeg 已就绪：${ff.path} (${ff.version})`
+        : `⚠ ${ff.error || "未检测到 FFmpeg，点击下方「一键自动部署 FFmpeg」即可自动安装。"}`;
+      if ($("recModalDeployFfmpegBtn")) {
+        $("recModalDeployFfmpegBtn").classList.toggle("hidden", Boolean(ff.available));
+      }
+      if (state.config?.recorder) {
+        state.config.recorder.ffmpeg_available = Boolean(ff.available);
+        applyConfigUI();
+      }
     } catch (err) {
       $("ffmpegDiagBox").textContent = err.message;
+    }
+  }
+
+  // ---------- External Tools Detection & One-Click Auto-Deployment ----------
+
+  function isDesktopBridge() {
+    return Boolean(window.pywebview && window.pywebview.api);
+  }
+
+  function hasAnyRunningToolJob() {
+    return Object.values(state.toolsJobs || {}).some((j) => j && j.running);
+  }
+
+  function stopToolsPolling() {
+    if (state.toolsPollTimer) {
+      clearTimeout(state.toolsPollTimer);
+      state.toolsPollTimer = null;
+    }
+  }
+
+  function startToolsPolling() {
+    stopToolsPolling();
+    const poll = async () => {
+      if (!state.user) return;
+      try {
+        const res = await apiGet("/api/tools/jobs");
+        const jobs = res.jobs || {};
+        let finishedAny = false;
+        Object.entries(jobs).forEach(([tid, j]) => {
+          const prev = state.toolsJobs[tid];
+          state.toolsJobs[tid] = j;
+          if (prev && prev.running && !j.running) finishedAny = true;
+        });
+        if ($("toolsModal") && !$("toolsModal").classList.contains("hidden")) {
+          renderToolsModal();
+        }
+        updateToolsIndicators();
+        if (finishedAny) {
+          await loadToolsStatus(true);
+        }
+        if (hasAnyRunningToolJob()) {
+          state.toolsPollTimer = setTimeout(poll, 900);
+        } else {
+          state.toolsPollTimer = null;
+        }
+      } catch (_) {
+        state.toolsPollTimer = null;
+      }
+    };
+    state.toolsPollTimer = setTimeout(poll, 900);
+  }
+
+  function handleToolProgressEvent(job) {
+    if (!job || !job.tool) return;
+    const prev = state.toolsJobs[job.tool];
+    state.toolsJobs[job.tool] = job;
+    if ($("toolsModal") && !$("toolsModal").classList.contains("hidden")) {
+      renderToolsModal();
+    }
+    updateToolsIndicators();
+    if (job.done && (!prev || prev.running)) {
+      if (job.ok) {
+        showToast(job.message || `${job.tool} 部署完成！`, "success");
+      } else if (job.error) {
+        showToast(`${job.tool} 部署失败：${job.error}`, "error");
+      }
+      loadToolsStatus(true);
+      if ($("recorderModal") && !$("recorderModal").classList.contains("hidden")) {
+        checkFfmpegUI();
+      }
+    }
+  }
+
+  function handleDesktopCookieEvent(ev) {
+    if (!ev) return;
+    const stEl = $("desktopLoginStatus");
+    const plat = ev.platform === "tiktok" ? "tiktok" : "douyin";
+    const label = plat === "tiktok" ? "TikTok" : "抖音";
+    if (ev.status === "waiting") {
+      if (stEl) stEl.textContent = `已打开 ${label} 内置登录窗口，请在窗口中完成登录，登录成功后会自动抓取并保存...`;
+    } else if (ev.status === "captured") {
+      if (ev.config) {
+        state.config = ev.config;
+        applyConfigUI();
+      }
+      if (state.cookieModalPlatform === plat && $("cookieTextarea")) {
+        $("cookieTextarea").value = ev.cookie || "";
+      }
+      if (stEl) {
+        stEl.textContent = ev.is_logged_in
+          ? `✅ 已自动捕获【${label}】登录态 Cookie（共 ${ev.token_count || 0} 个字段）并保存生效！`
+          : `已抓取【${label}】Cookie（共 ${ev.token_count || 0} 个字段，未检测到登录态）。`;
+      }
+      showToast(`已自动捕获并保存【${label}】Cookie！`, "success");
+    } else if (ev.status === "closed") {
+      if (stEl) stEl.textContent = `${label} 内置登录窗口已关闭。如未捕获到，可重新打开窗口或在下方粘贴 cURL。`;
+    }
+  }
+
+  async function loadToolsStatus(silent = false) {
+    if (!state.user) return null;
+    try {
+      const res = await apiGet("/api/tools/status");
+      state.toolsStatus = res;
+      if (res.jobs) {
+        state.toolsJobs = { ...state.toolsJobs, ...res.jobs };
+      }
+      if (state.config?.recorder && Array.isArray(res.tools)) {
+        const ff = res.tools.find((t) => t.id === "ffmpeg");
+        if (ff) {
+          state.config.recorder.ffmpeg_available = Boolean(ff.available);
+          applyConfigUI();
+        }
+      }
+      updateToolsIndicators();
+      if ($("toolsModal") && !$("toolsModal").classList.contains("hidden")) {
+        renderToolsModal();
+      }
+      if (hasAnyRunningToolJob() && !state.toolsPollTimer) {
+        startToolsPolling();
+      }
+      return res;
+    } catch (err) {
+      if (!silent) showToast(`检测工具环境失败：${err.message}`, "error");
+      return null;
+    }
+  }
+
+  function updateToolsIndicators() {
+    const st = state.toolsStatus;
+    if (!st) return;
+    const tools = Array.isArray(st.tools) ? st.tools : [];
+    const missingReq = Array.isArray(st.missing_required) ? st.missing_required : [];
+    const missingOpt = Array.isArray(st.missing_optional) ? st.missing_optional : [];
+    const running = hasAnyRunningToolJob();
+
+    const led = $("toolsLed");
+    if (led) {
+      led.classList.toggle("ok", missingReq.length === 0 && !running);
+      led.classList.toggle("warn", missingReq.length > 0 || running);
+    }
+
+    const banner = $("missingToolsBanner");
+    if (banner) {
+      const canDeploy = st.desktop_mode || state.user?.role === "admin";
+      const showBanner = missingReq.length > 0 && !state.toolsBannerDismissed;
+      banner.classList.toggle("hidden", !showBanner);
+      if (showBanner) {
+        const names = missingReq
+          .map((id) => tools.find((t) => t.id === id)?.name || id)
+          .join("、");
+        const runningJob = Object.values(state.toolsJobs || {}).find((j) => j && j.running);
+        $("missingToolsText").textContent = runningJob
+          ? `正在自动部署 ${runningJob.tool.toUpperCase()}（${Math.round(runningJob.percent || 0)}%）：${runningJob.message || ""}`
+          : `缺少必需组件：${names}。直播录制与视频切片功能暂不可用，${canDeploy ? "点击右侧即可一键自动部署。" : "请联系管理员部署。"}`;
+        const deployBtn = $("bannerDeployAllBtn");
+        if (deployBtn) {
+          deployBtn.classList.toggle("hidden", !canDeploy);
+          deployBtn.disabled = running;
+          deployBtn.textContent = running ? "⏳ 正在部署..." : "⚡ 一键自动部署";
+        }
+      }
+    }
+
+    const deployAllBtn = $("deployAllToolsBtn");
+    if (deployAllBtn) {
+      const deployableMissing = tools.filter((t) => !t.available && t.deployable);
+      const canDeploy = st.desktop_mode || state.user?.role === "admin";
+      deployAllBtn.classList.toggle("hidden", !canDeploy || deployableMissing.length === 0);
+      deployAllBtn.disabled = running;
+      deployAllBtn.textContent = running
+        ? "⏳ 正在自动部署..."
+        : `⚡ 一键部署全部缺失 (${deployableMissing.length})`;
+    }
+    if ($("openDataDirBtn")) {
+      $("openDataDirBtn").classList.toggle("hidden", !(isDesktopBridge() && window.pywebview.api.open_data_dir));
+    }
+  }
+
+  function renderToolsModal() {
+    const st = state.toolsStatus;
+    const container = $("toolsListContainer");
+    if (!container) return;
+    if (!st) {
+      container.innerHTML = `<div class="empty-mini">正在检测本机工具运行环境...</div>`;
+      return;
+    }
+    if ($("toolsDataDirText")) $("toolsDataDirText").textContent = st.data_dir || "-";
+    if ($("toolsDirText")) $("toolsDirText").textContent = st.tools_dir || "-";
+
+    const canDeploy = Boolean(st.desktop_mode || state.user?.role === "admin");
+    const tools = Array.isArray(st.tools) ? st.tools : [];
+    container.innerHTML = tools
+      .map((t) => {
+        const job = state.toolsJobs[t.id] || t.job || null;
+        const isRunning = Boolean(job && job.running);
+        const cardCls = t.available ? "tool-ok" : (t.required ? "tool-missing-req" : "");
+        const statusBadge = isRunning
+          ? `<span class="badge badge-warm">部署中 ${Math.round(job.percent || 0)}%</span>`
+          : t.available
+          ? `<span class="badge badge-success">✅ 已就绪</span>`
+          : t.required
+          ? `<span class="badge badge-danger">⚠ 缺失（必需）</span>`
+          : `<span class="badge badge-neutral">未安装（可选）</span>`;
+
+        let actionHtml = "";
+        if (t.deployable && canDeploy) {
+          if (isRunning) {
+            actionHtml = `<button type="button" class="btn btn-secondary btn-xs" disabled>⏳ 正在部署...</button>`;
+          } else if (!t.available) {
+            actionHtml = `<button type="button" class="btn btn-primary btn-xs" data-deploy-tool="${escapeHtml(t.id)}">⚡ 一键部署${t.est_size ? ` (${escapeHtml(t.est_size)})` : ""}</button>`;
+          } else {
+            actionHtml = `<button type="button" class="btn btn-ghost btn-xs" data-deploy-tool="${escapeHtml(t.id)}">🔄 重新部署</button>`;
+          }
+        } else if (!t.available && t.deployable && !canDeploy) {
+          actionHtml = `<span class="sub-text">需管理员操作</span>`;
+        }
+
+        let progHtml = "";
+        if (job && (job.running || job.error || (job.done && job.message))) {
+          const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+          const fillCls = job.running ? "" : (job.ok ? "done-ok" : "done-err");
+          const speedStr = job.running && job.speed_mbs > 0 ? ` · ${Number(job.speed_mbs).toFixed(2)} MB/s` : "";
+          const sizeStr = job.running && job.total_mb > 0
+            ? ` (${Number(job.downloaded_mb || 0).toFixed(1)} / ${Number(job.total_mb).toFixed(1)} MB)`
+            : "";
+          progHtml = `
+            <div class="tool-progress-wrap">
+              <div class="tool-progress-head">
+                <span>${escapeHtml(job.error ? `❌ ${job.error}` : (job.message || ""))}</span>
+                <span class="mono-text">${Math.round(pct)}%${escapeHtml(sizeStr)}${escapeHtml(speedStr)}</span>
+              </div>
+              <div class="tool-progress-track">
+                <div class="tool-progress-fill ${fillCls}" style="width:${pct}%"></div>
+              </div>
+            </div>`;
+        }
+
+        return `
+          <div class="tool-card ${cardCls}">
+            <div class="tool-card-head">
+              <div class="tool-card-title-col">
+                <div class="tool-card-title-row">
+                  <strong>${escapeHtml(t.name)}</strong>
+                  <span class="pill-muted">${escapeHtml(t.category || "")}</span>
+                  ${statusBadge}
+                </div>
+                <div class="tool-card-desc">${escapeHtml(t.desc || "")}</div>
+              </div>
+              <div>${actionHtml}</div>
+            </div>
+            <div class="tool-card-meta">
+              <span>状态：<code>${escapeHtml(t.version || "-")}</code>${t.extra ? ` · ${escapeHtml(t.extra)}` : ""}</span>
+              ${t.path ? `<span>路径：<code>${escapeHtml(t.path)}</code></span>` : ""}
+            </div>
+            ${!t.available && t.impact ? `<div class="tool-impact-warn">影响：${escapeHtml(t.impact)}</div>` : ""}
+            ${progHtml}
+          </div>`;
+      })
+      .join("");
+
+    container.querySelectorAll("[data-deploy-tool]").forEach((btn) => {
+      btn.onclick = () => deployTool(btn.dataset.deployTool);
+    });
+    updateToolsIndicators();
+  }
+
+  function openToolsModal(noticeText = "") {
+    const modal = $("toolsModal");
+    if (!modal) return;
+    const notice = $("toolsModalNotice");
+    if (notice) {
+      if (noticeText) {
+        notice.textContent = noticeText;
+        notice.classList.remove("hidden");
+      } else {
+        notice.classList.add("hidden");
+      }
+    }
+    modal.classList.remove("hidden");
+    closeMobileSidebar();
+    renderToolsModal();
+    loadToolsStatus(false);
+  }
+
+  function closeToolsModal() {
+    if ($("toolsModal")) $("toolsModal").classList.add("hidden");
+  }
+
+  async function deployTool(toolId) {
+    try {
+      const res = await apiPost("/api/tools/deploy", { tool: toolId });
+      if (res.already_ready) {
+        showToast(res.message || "所有可部署工具均已就绪！", "success");
+        await loadToolsStatus(true);
+        return;
+      }
+      if (res.job && res.job.tool) {
+        state.toolsJobs[res.job.tool] = res.job;
+      }
+      showToast(res.message || `已启动一键自动部署：${toolId}`, "info");
+      renderToolsModal();
+      updateToolsIndicators();
+      startToolsPolling();
+    } catch (err) {
+      showToast(err.message || "启动自动部署失败", "error");
     }
   }
 
@@ -4407,6 +4732,10 @@
     $("roomRecordBtn").onclick = async () => {
       if (!state.activeRoomId) return;
       const isRec = Boolean(state.active?.recording?.recording);
+      if (!isRec && state.config?.recorder?.ffmpeg_available === false) {
+        openToolsModal("开始直播录制前需要部署 FFmpeg 音视频引擎，点击下方即可一键自动安装（约 85 MB，国内镜像加速）。");
+        return;
+      }
       try {
         if (isRec) {
           const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/stop`);
@@ -4418,7 +4747,11 @@
           showToast("已开始 FFmpeg 无损录制", "success");
         }
       } catch (err) {
-        showToast(err.message, "error");
+        if (err.data?.missing_tool === "ffmpeg" || String(err.message || "").includes("未检测到 FFmpeg")) {
+          openToolsModal("未检测到 FFmpeg，无法开始录制。点击下方按钮即可一键自动部署，部署完成后立即可用。");
+        } else {
+          showToast(err.message, "error");
+        }
       }
     };
 
@@ -4723,6 +5056,17 @@
       $("cookieDiag").classList.add("hidden");
       $("autoCookieStatus").classList.add("hidden");
 
+      const hasDesktopLogin = Boolean(isDesktopBridge() && window.pywebview.api.auto_fetch_cookie_login);
+      if ($("desktopLoginCard")) {
+        $("desktopLoginCard").classList.toggle("hidden", !hasDesktopLogin);
+        if (hasDesktopLogin) {
+          const lbl = isTT ? "TikTok" : "抖音";
+          $("desktopLoginTitle").textContent = `🖥️ 桌面端内置窗口登录【${lbl}】（推荐 · 自动捕获 Cookie）`;
+          $("desktopOpenLoginBtn").textContent = `打开 ${lbl} 内置登录窗口`;
+          $("desktopLoginStatus").textContent = `点击打开 ${lbl} 官方网页窗口完成登录，系统将自动捕获完整 HttpOnly sessionid 并保存，无需安装 Playwright。`;
+        }
+      }
+
       resetQrBox(target);
       applyConfigUI();
     };
@@ -4898,6 +5242,37 @@
     $("rankUnlockCookieBtn").onclick = () => { $("rankModal").classList.add("hidden"); openCookieModal(isTikTokRoom(state.active) ? "tiktok" : "douyin"); };
     $("cookieBtn").onclick = () => openCookieModal();
     $("closeCookieModalBtn").onclick = closeCookieModal;
+    if ($("desktopOpenLoginBtn")) {
+      $("desktopOpenLoginBtn").onclick = async () => {
+        if (!isDesktopBridge() || !window.pywebview.api.auto_fetch_cookie_login) {
+          showToast("当前非桌面端环境，请使用下方扫码或 cURL 导入", "error");
+          return;
+        }
+        const plat = state.cookieModalPlatform;
+        const lbl = plat === "tiktok" ? "TikTok" : "抖音";
+        $("desktopLoginStatus").textContent = `正在打开 ${lbl} 内置登录窗口...`;
+        try {
+          const res = await window.pywebview.api.auto_fetch_cookie_login(state.activeRoomId || "", plat);
+          if (!res?.ok) throw new Error(res?.error || "打开内置登录窗口失败");
+          $("desktopLoginStatus").textContent = `已打开 ${lbl} 登录窗口，登录成功后将自动抓取保存；如已登录也可点右侧「立即抓取」。`;
+        } catch (err) {
+          $("desktopLoginStatus").textContent = `打开失败：${err.message}`;
+          showToast(err.message, "error");
+        }
+      };
+    }
+    if ($("desktopCaptureNowBtn")) {
+      $("desktopCaptureNowBtn").onclick = async () => {
+        if (!isDesktopBridge() || !window.pywebview.api.capture_login_window_now) return;
+        try {
+          const res = await window.pywebview.api.capture_login_window_now();
+          if (!res?.ok) throw new Error(res?.error || "捕获失败");
+          handleDesktopCookieEvent(res);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    }
     $("openDouyinWebBtn").onclick = () => {
       window.open(state.cookieModalPlatform === "tiktok" ? "https://www.tiktok.com/login" : "https://live.douyin.com/", "_blank");
     };
@@ -4995,6 +5370,13 @@
     };
     $("closeRecorderModalBtn").onclick = () => $("recorderModal").classList.add("hidden");
     $("recheckFfmpegBtn").onclick = checkFfmpegUI;
+    if ($("recModalDeployFfmpegBtn")) {
+      $("recModalDeployFfmpegBtn").onclick = () => {
+        $("recorderModal").classList.add("hidden");
+        openToolsModal("正在一键自动部署 FFmpeg 音视频录制引擎...");
+        deployTool("ffmpeg");
+      };
+    }
     $("saveRecorderBtn").onclick = async () => {
       try {
         const res = await apiPost("/api/config", {
@@ -5006,6 +5388,36 @@
         showToast("录制偏好已保存", "success");
       } catch (err) { showToast(err.message, "error"); }
     };
+
+    // External Tools Auto-Deploy Center controls
+    if ($("toolsBtn")) $("toolsBtn").onclick = () => openToolsModal("");
+    if ($("closeToolsModalBtn")) $("closeToolsModalBtn").onclick = closeToolsModal;
+    if ($("refreshToolsBtn")) $("refreshToolsBtn").onclick = () => loadToolsStatus(false);
+    if ($("deployAllToolsBtn")) $("deployAllToolsBtn").onclick = () => deployTool("all_missing");
+    if ($("bannerOpenToolsBtn")) $("bannerOpenToolsBtn").onclick = () => openToolsModal("");
+    if ($("bannerDeployAllBtn")) {
+      $("bannerDeployAllBtn").onclick = () => {
+        openToolsModal("已启动缺失工具的一键自动部署，请稍候...");
+        deployTool("all_missing");
+      };
+    }
+    if ($("bannerCloseToolsBtn")) {
+      $("bannerCloseToolsBtn").onclick = () => {
+        state.toolsBannerDismissed = true;
+        updateToolsIndicators();
+      };
+    }
+    if ($("openDataDirBtn")) {
+      $("openDataDirBtn").onclick = async () => {
+        if (!isDesktopBridge() || !window.pywebview.api.open_data_dir) return;
+        try {
+          const res = await window.pywebview.api.open_data_dir();
+          if (!res?.ok) throw new Error(res?.error || "打开目录失败");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    }
 
     // History view controls, Hamburger Drawer & Tabbed Analytics
     $("historyDrawerToggle").onclick = () => setHistoryDrawer(!state.historyDrawerOpen);
@@ -5322,6 +5734,10 @@
     };
     $("clipExportBtn").onclick = async () => {
       if (!state.playingRecId) return;
+      if (state.config?.recorder?.ffmpeg_available === false) {
+        openToolsModal("无损切片导出需要 FFmpeg，点击下方即可一键自动部署。");
+        return;
+      }
       const startSec = Math.max(0, Number($("clipStartInput").value || 0));
       const durSec = Math.max(3, Math.min(600, Number($("clipDurInput").value || 45)));
       const btn = $("clipExportBtn");
@@ -5335,6 +5751,10 @@
         });
         if (!resp.ok) {
           const errJ = await resp.json().catch(() => ({}));
+          if (errJ.missing_tool === "ffmpeg") {
+            openToolsModal("未检测到 FFmpeg，无法执行无损切片。点击下方按钮即可一键自动部署。");
+            return;
+          }
           throw new Error(errJ.error || "FFmpeg 切片导出失败");
         }
         const blob = await resp.blob();

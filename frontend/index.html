@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.7.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.8.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -148,6 +148,11 @@
           <span>录制偏好</span>
           <span class="status-dot-sm" id="ffmpegLed"></span>
         </button>
+        <button class="cl-nav-item" id="toolsBtn" title="检测 FFmpeg、Aria2、WebView2 等依赖工具并一键自动部署">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <span>工具环境</span>
+          <span class="status-dot-sm" id="toolsLed"></span>
+        </button>
         <button class="cl-nav-item" id="changePwdBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           <span>修改密码</span>
@@ -221,6 +226,22 @@
           <button class="btn btn-secondary btn-sm" id="scheduleAddBtn">定时 / 录制</button>
         </div>
       </header>
+
+      <!-- Missing External Tools Auto-Deploy Banner -->
+      <div class="missing-tools-banner hidden" id="missingToolsBanner" role="alert">
+        <div class="mtb-left">
+          <span class="mtb-icon">⚠️</span>
+          <div class="mtb-text-wrap">
+            <strong class="mtb-title">检测到本机缺少必需运行工具</strong>
+            <span class="mtb-desc" id="missingToolsText">缺少 FFmpeg 音视频录制引擎，直播录制与视频切片暂不可用，点击右侧即可一键自动部署。</span>
+          </div>
+        </div>
+        <div class="mtb-actions">
+          <button type="button" class="btn btn-primary btn-xs" id="bannerDeployAllBtn">⚡ 一键自动部署</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="bannerOpenToolsBtn">工具管理</button>
+          <button type="button" class="icon-btn mtb-close" id="bannerCloseToolsBtn" title="本次暂不提示">✕</button>
+        </div>
+      </div>
 
       <!-- VIEW 1: Real-Time Monitor -->
       <div class="view-pane" id="viewMonitor">
@@ -1962,6 +1983,19 @@
           <div id="ckBannerDesc">独立存储于抖音槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众分析。</div>
         </div>
 
+        <!-- Desktop Native WebView2 Built-in Login Card (shown automatically in Windows .exe desktop app) -->
+        <div class="desktop-login-card hidden" id="desktopLoginCard">
+          <div class="dlc-head">
+            <strong id="desktopLoginTitle">🖥️ 桌面端内置浏览器一键登录（推荐 · 自动抓取 Cookie）</strong>
+            <span class="badge badge-success">内置免配置</span>
+          </div>
+          <p class="sub-text" id="desktopLoginStatus">点击下方按钮打开内置官方网页，在窗口内完成登录后系统将自动捕获完整 HttpOnly Cookie 并关闭窗口，无需安装 Playwright 或手动复制 cURL。</p>
+          <div class="head-actions" style="margin-top:8px">
+            <button type="button" class="btn btn-primary btn-sm" id="desktopOpenLoginBtn">打开抖音内置登录窗口</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="desktopCaptureNowBtn">立即抓取当前窗口 Cookie</button>
+          </div>
+        </div>
+
         <!-- Mobile QR Scan Login Section -->
         <div class="qr-login-card" id="qrLoginCard">
           <div class="qr-box-wrap">
@@ -2044,6 +2078,7 @@
         </div>
       </div>
       <div class="modal-foot">
+        <button type="button" class="btn btn-primary btn-sm hidden" id="recModalDeployFfmpegBtn">⚡ 一键自动部署 FFmpeg</button>
         <button class="btn btn-secondary btn-sm" id="recheckFfmpegBtn">重新检测 FFmpeg</button>
         <button class="btn btn-primary btn-sm" id="saveRecorderBtn">保存偏好</button>
       </div>
@@ -2235,9 +2270,39 @@
     </div>
   </div>
 
+  <!-- External Tools & One-Click Auto-Deploy Center Modal -->
+  <div class="modal-backdrop hidden" id="toolsModal">
+    <div class="modal-box modal-wide tools-modal-box">
+      <div class="modal-head">
+        <div>
+          <h3>🧰 工具环境与一键部署中心</h3>
+          <p class="sub-text">自动检测 FFmpeg、Aria2、WebView2 等外部组件，缺少工具时一键静默下载并配置（支持国内高速镜像自动切换）。</p>
+        </div>
+        <button class="icon-btn" id="closeToolsModalBtn">✕</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div class="inline-notice hidden" id="toolsModalNotice"></div>
+        <div class="tools-env-bar">
+          <div class="tools-env-paths">
+            <div><span class="sub-text">用户数据目录：</span><code id="toolsDataDirText">-</code></div>
+            <div><span class="sub-text">工具部署目录：</span><code id="toolsDirText">-</code></div>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-ghost btn-xs hidden" id="openDataDirBtn">📂 打开数据目录</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="refreshToolsBtn">🔄 重新检测</button>
+            <button type="button" class="btn btn-primary btn-xs" id="deployAllToolsBtn">⚡ 一键部署全部缺失</button>
+          </div>
+        </div>
+        <div class="tools-list" id="toolsListContainer">
+          <div class="empty-mini">正在检测本机工具运行环境...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=4.7.0"></script>
+  <script src="/static/app.js?v=4.8.0"></script>
 </body>
 </html>

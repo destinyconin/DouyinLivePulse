@@ -35,6 +35,7 @@ hiddenimports = [
     "app.qr_login",
     "app.recorder",
     "app.stats_aggregator",
+    "app.tools_manager",
     "app.web_server",
     "sqlite3",
     "zoneinfo",

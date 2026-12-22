@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
-from app.paths import get_bundle_root
+from app.paths import get_writable_data_root
 
 BJ_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -107,7 +107,7 @@ class Database:
     SESSION_TTL_SEC = 14 * 86400
 
     def __init__(self, db_path: Path | None = None, recordings_root: Path | None = None) -> None:
-        base_data = get_bundle_root() / "data"
+        base_data = get_writable_data_root()
         base_data.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path or (base_data / "pulse.db")
         self.recordings_root = recordings_root or (base_data / "recordings")

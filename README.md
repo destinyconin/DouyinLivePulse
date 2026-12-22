@@ -1,6 +1,21 @@
-# 抖韵直播看板 · Douyin Live Pulse (v4.6.0)
+# 抖韵直播看板 · Douyin Live Pulse (v4.8.0)
 
 多租户云端版 + Windows 桌面版 **抖音 + TikTok 双平台** 直播全维度运营洞察、**抖音多维商品榜单中心（24h热卖榜 / 商品销量榜 / 商品搜索榜 / 实时带货直播间榜 / 官方种草榜）**、**手机扫码一键登录获取双平台隔离 Cookie**、**直播小黄车 & 本地生活团购卖货看板（含 HEIC 自动转码与单价校准）**、**商品链接分析**、**实时 PK 战况与多人团战精准计分**、**短视频与受众画像分析**、**抖音三大实时热度排行榜**、7 天历史数据分析与 24h 后台抗花屏 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体 + 移动端 PWA 优化）。
+
+## v4.8.0 桌面端权限修复与工具一键自动部署中心
+
+- **彻底修复 Windows `.exe` 安装到 `Program Files` 的 `[WinError 5] 拒绝访问` 报错**
+  - 冻结打包版运行数据（SQLite 数据库、录像文件、日志、自动部署工具）自动写入用户可写目录 `%LOCALAPPDATA%\DouyinLivePulse`，不再尝试写入只读安装目录 `_internal\data`；
+  - 若部分旧版 Win10 缺少 Edge WebView2 运行时，自动退回系统默认浏览器打开工作台，不闪退。
+- **内置「🧰 工具环境与一键部署中心」**
+  - 启动自动检测 **FFmpeg + FFprobe**、**Aria2 (`aria2c`)**、**Edge WebView2** 及登录组件；
+  - 缺少必需工具（如本地电脑无 FFmpeg）时，顶部自动弹出警示横幅，点击开始录制或视频切片也会自动拦截引导；用户只需点击 **「⚡ 一键自动部署」**，即可通过国内高速镜像自动下载解压配置并实时展示进度条与网速，无需手动配置环境变量；
+  - 桌面端 Cookie 弹窗内置 **「桌面端内置窗口登录（抖音 / TikTok）」**，无需 Playwright 即可一键捕获 HttpOnly `sessionid`。
+
+## v4.7.0 PK 全量上分明细与多维查询中心
+
+- 新增 `pk_contributors` 数据库表，双源融合记录每场 PK 我方与对方观众上分明细及逐礼物明细；
+- 新增侧边栏 **「⚔ PK 数据查询」** 多维查询工作台（按房间、日期、胜负、对手、观众昵称反查谁上了多少分及跨场次 PK 上分榜）与 **「⚔ 本场 PK 上分明细」** 弹窗（支持导出 CSV）。
 
 ## v4.6.0 全面升级与核心修复
 
@@ -22,7 +37,7 @@
 
 ## Windows 桌面端下载 / 本地打包
 
-- **直接下载安装包**：前往本仓库 [Releases](https://github.com/destinyconin/DouyinLivePulse/releases) 下载最新 `DouyinLivePulse_Setup_v4.6.0.exe` 双击安装即可。
+- **直接下载安装包**：前往本仓库 [Releases](https://github.com/destinyconin/DouyinLivePulse/releases) 下载最新 `DouyinLivePulse_Setup_v4.8.0.exe` 双击安装即可（首次启动若本机缺少 FFmpeg 等工具，应用内点击「⚡ 一键自动部署」即可自动安装）。
 - **Windows 本地自行构建 `.exe`**：
   ```powershell
   pip install -r requirements.txt tzdata pyinstaller
