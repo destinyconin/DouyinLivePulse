@@ -470,7 +470,18 @@ class Database:
         try:
             from app.paths import detect_ffmpeg_binary
             from app.recorder import FFmpegRecorder
-            ff = detect_ffmpeg_binary("")
+            ff_pref = ""
+            try:
+                with self._lock, self._connect() as conn:
+                    u_row = conn.execute(
+                        "SELECT u.config_json FROM recordings r JOIN users u ON u.id=r.user_id WHERE r.id=? LIMIT 1",
+                        (int(rec_id),),
+                    ).fetchone()
+                if u_row and u_row["config_json"]:
+                    ff_pref = str((json.loads(u_row["config_json"]).get("recorder") or {}).get("ffmpeg_path") or "")
+            except Exception:
+                pass
+            ff = detect_ffmpeg_binary(ff_pref)
             if not ff or not ts_path.is_file():
                 return
             if FFmpegRecorder._remux_ts_to_mp4(ff, ts_path, mp4_path) and mp4_path.is_file():
@@ -636,7 +647,7 @@ class Database:
             return self._row_to_user_public(row) if row else None
 
     def get_primary_admin_user(self) -> dict[str, Any] | None:
-        """Return the primary active admin user (used by local single-machine Desktop .exe mode)."""
+        """Return the primary active admin user (used when running standalone without cloud auth)."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM users WHERE role='admin' AND is_active=1 ORDER BY id ASC LIMIT 1"
@@ -644,6 +655,83 @@ class Database:
             if not row:
                 row = conn.execute("SELECT * FROM users WHERE is_active=1 ORDER BY id ASC LIMIT 1").fetchone()
             return self._row_to_user_public(row) if row else None
+
+    def upsert_cloud_user_shadow(self, cloud_user: dict[str, Any]) -> dict[str, Any]:
+        """
+        Mirror a cloud-verified VPS user into local SQLite `users` table while strictly
+        preserving their local `config_json` (Cookie, saved rooms, recorder save_dir, etc.).
+        Handles legacy local username collisions cleanly without raising IntegrityError.
+        """
+        cid = int(cloud_user["id"])
+        uname = str(cloud_user.get("username") or f"user_{cid}").strip()
+        role = str(cloud_user.get("role") or "user").strip()
+        if role not in ("admin", "user"):
+            role = "user"
+        tier = str(cloud_user.get("tier") or "normal").strip()
+        if tier not in TIER_CONFIG:
+            tier = "normal"
+        is_active = 1 if cloud_user.get("is_active", True) else 0
+        now = time.time()
+
+        with self._lock, self._connect() as conn:
+            # Resolve any stale local username collision on a different ID (e.g. legacy local admin id=1)
+            conflict = conn.execute(
+                "SELECT id FROM users WHERE username=? AND id!=? LIMIT 1",
+                (uname, cid),
+            ).fetchone()
+            if conflict:
+                stale_id = int(conflict["id"])
+                conn.execute(
+                    "UPDATE users SET username=? WHERE id=?",
+                    (f"__local_stale_{stale_id}_{int(now)}_{uname}"[:64], stale_id),
+                )
+            existing = conn.execute("SELECT id FROM users WHERE id=? LIMIT 1", (cid,)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE users SET username=?, role=?, tier=?, is_active=?, last_login_at=? WHERE id=?",
+                    (uname, role, tier, is_active, now, cid),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO users(id, username, password_hash, role, tier, is_active, config_json, created_at, last_login_at) "
+                    "VALUES(?, ?, '!cloud-auth!', ?, ?, ?, '{}', ?, ?)",
+                    (cid, uname, role, tier, is_active, now, now),
+                )
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE id=?", (cid,)).fetchone()
+            return self._row_to_user_public(row)
+
+    def set_user_active_local(self, user_id: int, is_active: bool) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE users SET is_active=? WHERE id=?", (1 if is_active else 0, int(user_id)))
+            conn.commit()
+
+    def get_latest_theme(self) -> str:
+        """Read the theme preference of the most recently active user (prevents dark-mode flash on boot)."""
+        try:
+            with self._lock, self._connect() as conn:
+                row = conn.execute(
+                    "SELECT config_json FROM users WHERE is_active=1 ORDER BY last_login_at DESC, id ASC LIMIT 1"
+                ).fetchone()
+            if row and row["config_json"]:
+                t = str(json.loads(row["config_json"]).get("theme") or "light")
+                if t in ("light", "dark"):
+                    return t
+        except Exception:
+            pass
+        return "light"
+
+    def list_user_recording_dirs(self, user_id: int) -> set[Path]:
+        """Return all parent directories of recordings owned by `user_id` (for desktop path-boundary validation)."""
+        dirs: set[Path] = set()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT DISTINCT file_path FROM recordings WHERE user_id=?", (int(user_id),)).fetchall()
+        for r in rows:
+            try:
+                dirs.add(Path(r["file_path"]).resolve().parent)
+            except Exception:
+                pass
+        return dirs
 
     def delete_session(self, token: str) -> None:
         if not token:
@@ -686,12 +774,16 @@ class Database:
             rows = conn.execute("SELECT id FROM users WHERE is_active=1 ORDER BY id ASC").fetchall()
             return [int(r["id"]) for r in rows]
 
-    def get_admin_douyin_cookie(self) -> str:
-        """Return the first active admin account's logged-in Douyin cookie (for shared public site-wide board scans)."""
+    def get_admin_douyin_cookie(self, fallback_any_user: bool = False) -> str:
+        """Return the first active admin account's logged-in Douyin cookie (optional local-user fallback on desktop)."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT config_json FROM users WHERE is_active=1 AND role='admin' ORDER BY id ASC"
             ).fetchall()
+            if fallback_any_user and not rows:
+                rows = conn.execute(
+                    "SELECT config_json FROM users WHERE is_active=1 ORDER BY last_login_at DESC, id ASC"
+                ).fetchall()
         for r in rows:
             try:
                 cfg = json.loads(r["config_json"] or "{}")
@@ -700,12 +792,30 @@ class Database:
             ck = str(cfg.get("cookie") or "").strip()
             if ck and any(tok in ck for tok in ("sessionid=", "sessionid_ss=", "sid_tt=")):
                 return ck
+        if fallback_any_user:
+            with self._lock, self._connect() as conn:
+                rows2 = conn.execute(
+                    "SELECT config_json FROM users WHERE is_active=1 ORDER BY last_login_at DESC, id ASC"
+                ).fetchall()
+            for r in rows2:
+                try:
+                    cfg = json.loads(r["config_json"] or "{}")
+                except Exception:
+                    continue
+                ck = str(cfg.get("cookie") or "").strip()
+                if ck and any(tok in ck for tok in ("sessionid=", "sessionid_ss=", "sid_tt=")):
+                    return ck
         return ""
 
     # ---------- Recording Quota & Management ----------
 
-    def sync_user_recordings(self, user_id: int, include_paths: bool = False) -> list[dict[str, Any]]:
-        """Return user's recordings list, keeping live sizes updated & pruning vanished files."""
+    def sync_user_recordings(
+        self,
+        user_id: int,
+        include_paths: bool = False,
+        desktop_mode: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return user's recordings list, keeping live sizes updated & safely handling offline drives."""
         uid = int(user_id)
         now = time.time()
         with self._lock, self._connect() as conn:
@@ -720,17 +830,38 @@ class Database:
                 status = r["status"]
                 size_bytes = int(r["size_bytes"] or 0)
                 dur = int(r["duration_sec"] or 0)
-                if status == "recording":
-                    if p.is_file():
-                        size_bytes = p.stat().st_size
-                    dur = max(0, int(now - float(r["started_at"] or now)))
-                else:
-                    if not p.is_file() or p.stat().st_size <= 0:
-                        removed_ids.append(int(r["id"]))
+                missing = False
+                active_path = p
+                try:
+                    if status == "recording":
+                        # MP4 recordings write to `.recording.ts` staging file until stop/remux
+                        if p.is_file():
+                            size_bytes = p.stat().st_size
+                        else:
+                            staging = p.with_suffix(".recording.ts")
+                            if staging.is_file():
+                                size_bytes = staging.stat().st_size
+                                active_path = staging
+                        dur = max(0, int(now - float(r["started_at"] or now)))
+                    else:
+                        if not p.is_file() or p.stat().st_size <= 0:
+                            if desktop_mode:
+                                # Never auto-delete DB rows on desktop (e.g. external USB drive temporarily unplugged!)
+                                missing = True
+                                status = "offline"
+                            else:
+                                removed_ids.append(int(r["id"]))
+                                continue
+                        else:
+                            size_bytes = p.stat().st_size
+                            if size_bytes != int(r["size_bytes"] or 0):
+                                conn.execute("UPDATE recordings SET size_bytes=? WHERE id=?", (size_bytes, r["id"]))
+                except OSError:
+                    if desktop_mode:
+                        missing = True
+                        status = "offline"
+                    else:
                         continue
-                    size_bytes = p.stat().st_size
-                    if size_bytes != int(r["size_bytes"] or 0):
-                        conn.execute("UPDATE recordings SET size_bytes=? WHERE id=?", (size_bytes, r["id"]))
                 item = {
                     "id": int(r["id"]),
                     "user_id": uid,
@@ -743,6 +874,7 @@ class Database:
                     "size_mb": round(size_bytes / (1024 * 1024), 2),
                     "duration_sec": dur,
                     "status": status,
+                    "missing": missing,
                     "started_at": datetime.fromtimestamp(r["started_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"),
                     "ended_at": (
                         datetime.fromtimestamp(r["ended_at"], BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -751,21 +883,21 @@ class Database:
                     ),
                 }
                 if include_paths:
-                    item["file_path"] = str(p)
-                    item["parent_dir"] = str(p.parent)
+                    item["file_path"] = str(active_path)
+                    item["parent_dir"] = str(active_path.parent)
                 result.append(item)
             if removed_ids:
                 conn.executemany("DELETE FROM recordings WHERE id=?", [(i,) for i in removed_ids])
             conn.commit()
             return result
 
-    def get_user_recording_quota(self, user_id: int) -> dict[str, Any]:
+    def get_user_recording_quota(self, user_id: int, unlimited_local: bool = False) -> dict[str, Any]:
         user = self.get_user_by_id(user_id)
         if not user:
             return {"allowed": False, "used": 0, "limit": 0, "tier_label": "未知", "error": "用户不存在"}
-        recs = self.sync_user_recordings(user_id)
+        recs = self.sync_user_recordings(user_id, desktop_mode=unlimited_local)
         used = len(recs)
-        limit = int(user["tier_limits"]["max_recordings"])
+        limit = -1 if unlimited_local else int(user["tier_limits"]["max_recordings"])
         allowed = (limit < 0) or (used < limit)
         err = ""
         if not allowed:
@@ -813,10 +945,19 @@ class Database:
             if size_bytes <= 0:
                 conn.execute("DELETE FROM recordings WHERE id=?", (int(rec_id),))
             else:
-                conn.execute(
-                    "UPDATE recordings SET status='completed', size_bytes=?, duration_sec=?, ended_at=? WHERE id=?",
-                    (int(size_bytes), max(1, int(duration_sec or 0)), now, int(rec_id)),
-                )
+                fp_str = str(file_path or "").strip()
+                if fp_str:
+                    p = Path(fp_str)
+                    ext = p.suffix.lstrip(".").lower() or "mp4"
+                    conn.execute(
+                        "UPDATE recordings SET status='completed', file_path=?, filename=?, fmt=?, size_bytes=?, duration_sec=?, ended_at=? WHERE id=?",
+                        (str(p), p.name, ext, int(size_bytes), max(1, int(duration_sec or 0)), now, int(rec_id)),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE recordings SET status='completed', size_bytes=?, duration_sec=?, ended_at=? WHERE id=?",
+                        (int(size_bytes), max(1, int(duration_sec or 0)), now, int(rec_id)),
+                    )
             conn.commit()
 
     def get_user_recording_row(self, user_id: int, rec_id: int) -> dict[str, Any] | None:

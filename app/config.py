@@ -55,6 +55,7 @@ DEFAULT_ROOM_TASK: dict[str, Any] = {
     "record_quality": "FULL_HD1",  # 本房间画质
     "record_format": "mp4",        # 本房间封装格式
     "record_save_dir": "",         # 桌面端：本房间独立录制保存文件夹（留空使用全局默认）
+    "auto_monitor": False,         # 启动时是否自动恢复实时监控
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -93,6 +94,7 @@ def normalize_room_task(raw: dict[str, Any]) -> dict[str, Any]:
     fmt = str(raw.get("record_format") or "mp4").lower()
     task["record_format"] = fmt if fmt in ("mp4", "ts", "flv") else "mp4"
     task["record_save_dir"] = str(raw.get("record_save_dir") or "").strip()
+    task["auto_monitor"] = bool(raw.get("auto_monitor", False))
     return task
 
 
@@ -162,7 +164,7 @@ class ConfigManager:
         if isinstance(incoming.get("saved_rooms"), list):
             rooms = []
             seen = set()
-            for r in incoming["saved_rooms"][:20]:
+            for r in incoming["saved_rooms"][:50]:
                 norm = normalize_room_task(r)
                 if norm["live_id"] and norm["live_id"] not in seen:
                     seen.add(norm["live_id"])

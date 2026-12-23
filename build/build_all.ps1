@@ -12,7 +12,7 @@ $InitContent = Get-Content "$Root\app\__init__.py" -Raw
 if ($InitContent -match 'APP_VERSION\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
 } else {
-    $Version = "4.6.0"
+    throw "Could not extract APP_VERSION from app/__init__.py!"
 }
 Write-Host "Building DouyinLivePulse v$Version for Windows x64..." -ForegroundColor Cyan
 
@@ -20,6 +20,7 @@ Write-Host "[1/4] Cleaning previous build artifacts..." -ForegroundColor Cyan
 if (Test-Path "$Root\dist\DouyinLivePulse") { Remove-Item -Recurse -Force "$Root\dist\DouyinLivePulse" }
 if (Test-Path "$Root\build\douyin_live") { Remove-Item -Recurse -Force "$Root\build\douyin_live" }
 New-Item -ItemType Directory -Force -Path "$Root\release" | Out-Null
+Get-ChildItem "$Root\release\DouyinLivePulse_*" -ErrorAction SilentlyContinue | Remove-Item -Force
 
 Write-Host "[2/4] Building DouyinLivePulse.exe via PyInstaller..." -ForegroundColor Cyan
 pyinstaller --clean --noconfirm "$Root\build\douyin_live.spec"
@@ -36,7 +37,7 @@ Write-Host "    Built executable: $ExePath" -ForegroundColor Green
 Write-Host "[3/4] Packaging Portable ZIP archive..." -ForegroundColor Cyan
 $PortableZip = "$Root\release\DouyinLivePulse_Portable_v${Version}_win64.zip"
 if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
-Compress-Archive -Path "$Root\dist\DouyinLivePulse\*" -DestinationPath $PortableZip -CompressionLevel Optimal
+Compress-Archive -Path "$Root\dist\DouyinLivePulse" -DestinationPath $PortableZip -CompressionLevel Optimal
 Write-Host "    Built portable archive: $PortableZip" -ForegroundColor Green
 
 Write-Host "[4/4] Compiling Windows Installer Setup.exe via Inno Setup 6..." -ForegroundColor Cyan

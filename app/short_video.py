@@ -43,10 +43,9 @@ from app.analytics_engine import (
 
 BJ_TZ = ZoneInfo("Asia/Shanghai")
 
-# Ensure vendor douyin_spider is importable
-_VENDOR_DIR = str(Path(__file__).resolve().parent.parent / "vendor" / "douyin_spider")
-if _VENDOR_DIR not in sys.path:
-    sys.path.insert(0, _VENDOR_DIR)
+# Ensure vendor douyin_spider is importable (works in both source & PyInstaller frozen builds)
+from app.paths import ensure_vendor_on_path
+ensure_vendor_on_path()
 
 from builder.auth import DouyinAuth  # noqa: E402
 from builder.header import HeaderBuilder, HeaderType  # noqa: E402

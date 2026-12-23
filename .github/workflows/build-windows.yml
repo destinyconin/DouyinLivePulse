@@ -52,7 +52,7 @@ jobs:
       - name: Smoke-test Python imports & frozen data path safety
         shell: pwsh
         run: |
-          python -c "import sys, app.main, app.web_server, app.database, app.pk_tracker, app.ecom_tracker, app.tiktok_engine, app.product_boards, app.tools_manager, webview; sys.frozen=True; sys._MEIPASS='C:\\Program Files\\DouyinLivePulse\\_internal'; from app.paths import get_writable_data_root; p=get_writable_data_root(); assert '_internal' not in str(p), f'Bad frozen data path: {p}'; print('IMPORTS_AND_FROZEN_PATH_OK:', p)"
+          python -c "import sys, app.main, app.cloud_auth, app.web_server, app.database, app.pk_tracker, app.ecom_tracker, app.tiktok_engine, app.product_boards, app.tools_manager, certifi, webview; sys.frozen=True; sys._MEIPASS='C:\\Program Files\\DouyinLivePulse\\_internal'; from app.paths import get_writable_data_root; p=get_writable_data_root(); assert '_internal' not in str(p), f'Bad frozen data path: {p}'; print('IMPORTS_AND_FROZEN_PATH_OK:', p)"
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
@@ -72,12 +72,37 @@ jobs:
           powershell -ExecutionPolicy Bypass -File .\build\build_all.ps1
           Get-ChildItem release\ | Format-Table Name, Length
 
-      - name: Verify Setup .exe exists
+      - name: Verify Setup .exe exists & smoke-test frozen DouyinLivePulse.exe runtime
         shell: pwsh
         run: |
           $exe = Get-ChildItem "release\DouyinLivePulse_Setup_v*.exe" | Select-Object -First 1
           if (-not $exe) { throw "Setup .exe was not generated!" }
           echo "Installer ready: $($exe.FullName) ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
+          $bin = "$PWD\dist\DouyinLivePulse\DouyinLivePulse.exe"
+          $p = Start-Process -FilePath $bin -ArgumentList "--server-only --port 18999 --cloud-auth-url https://wuliao.xxbot.org" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18999/api/auth/me" -UseBasicParsing -TimeoutSec 3
+                if ($r.StatusCode -eq 200) {
+                  $j = $r.Content | ConvertFrom-Json
+                  if ($j.ok -eq $true -and $j.cloud_auth -eq $true -and $j.authenticated -eq $false) {
+                    $idx = Invoke-WebRequest -Uri "http://127.0.0.1:18999/" -UseBasicParsing -TimeoutSec 3
+                    if ($idx.Content -match "Douyin Live Pulse") {
+                      Write-Host "FROZEN_EXE_RUNTIME_OK: cloud_auth=$($j.cloud_auth), authenticated=$($j.authenticated)" -ForegroundColor Green
+                      $ok = $true
+                      break
+                    }
+                  }
+                }
+              } catch {}
+            }
+            if (-not $ok) { throw "Frozen DouyinLivePulse.exe failed runtime smoke test!" }
+          } finally {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
 
       - name: Upload Windows Installer & Portable Artifacts
         uses: actions/upload-artifact@v4
@@ -89,7 +114,7 @@ jobs:
           retention-days: 90
 
       - name: Publish Windows .exe Installer to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           name: "抖韵直播看板 DouyinLivePulse ${{ github.ref_name }}"
@@ -100,14 +125,13 @@ jobs:
             ## 抖韵直播看板 (Douyin Live Pulse) ${{ github.ref_name }}
 
             ### Windows 桌面端安装包下载
-            - **`DouyinLivePulse_Setup_v${{ steps.ver.outputs.version }}.exe`**：标准 Windows 安装包（含桌面快捷方式、内置 Edge WebView2 桌面窗口、免密本机自动进入工作台与内置登录自动抓 Cookie）。
-            - **`DouyinLivePulse_Portable_v${{ steps.ver.outputs.version }}_win64.zip`**：绿色免安装便携版，解压双击 `DouyinLivePulse.exe` 即可运行。
+            - **`DouyinLivePulse_Setup_v${{ steps.ver.outputs.version }}.exe`**：标准 Windows 安装包（含桌面快捷方式、内置 Edge WebView2 桌面窗口与内置抖音/TikTok 登录自动抓 Cookie）。
+            - **`DouyinLivePulse_Portable_v${{ steps.ver.outputs.version }}_win64.zip`**：绿色免安装便携版，解压进入文件夹双击 `DouyinLivePulse.exe` 即可运行。
 
-            > 💡 **Windows 本地原生体验（v4.9.0）**：
-            > - **自由选择本地录像文件夹**：默认保存至 `视频\DouyinLivePulse`，支持在「我的录制」「录制偏好」与「定时任务」随时更改保存目录（含磁盘剩余空间预警）及勾选「每次开录前询问文件夹」；
-            > - **告别云端下载套壳**：录制列表改为 **「▶ 预览/切片」「🎬 本地播放器打开」「📂 资源管理器定位文件」**，高光无损切片直接落盘本地目录并支持一键定位；
-            > - **防误关保护 & 桌面便捷项**：录制或监控中误点右上角 `✕` 自动弹窗二次确认；侧边栏精简去除云端多租户管理/改密/退出，新增 **「📌 窗口置顶」** 与 **「📂 录像目录」**；
-            > - **开箱即用一键部署**：安装到 `C:\Program Files` 无权限报错，内置 **「🧰 工具环境一键部署中心」** 自动检测并一键安装 FFmpeg / Edge WebView2。
+            > 💡 **混合架构 · 云端账号验证 + 全量数据本地化（v5.0.0）**：
+            > - **云端统一用户系统**：桌面版启动后需登录或使用**管理员发放的邀请码**注册（直连云端账号验证服务器，同步支持修改密码、账号切换/退出、管理员远程启停控制及管理员控制台）；
+            > - **全量业务数据保存在本机**：实时监控、多房总览、近一周数据、PK 数据查询、短视频分析、抖音实时榜单、商品榜单、商品链接分析、我的录制、Cookie、录制偏好、工具环境全部按账号隔离保存在本机；
+            > - **本地自由选录像目录 & 一键部署工具**：默认保存至 `视频\DouyinLivePulse`（支持全局/单房间/开录前选文件夹、本地播放、资源管理器精准定位、无损切片本地直存），缺失 FFmpeg / WebView2 点击「⚡ 一键自动部署」即可免配置安装。
           files: |
             release/DouyinLivePulse_Setup_v*.exe
             release/DouyinLivePulse_Portable_v*.zip

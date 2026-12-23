@@ -1,5 +1,27 @@
 # Changelog
 
+## [v5.0.0] - 2026-12-23
+
+### 架构升级：桌面端「云端账号验证 + 全量业务数据本地存储」
+- **接入 VPS 云端用户认证与邀请码体系（[app/cloud_auth.py](app/cloud_auth.py)、[app/web_server.py](app/web_server.py)、[app/database.py](app/database.py)）**：
+  - 本地安装 `.exe` 启动后不再免密进入，而是展示与网页端一致的 **登录 / 管理员邀请码注册** 界面，直连本 VPS (`https://wuliao.xxbot.org`) 完成账号验证、邀请码校验、密码修改、登出与管理员后台代理（管理员可在桌面端直接管理云端用户与生成邀请码）；
+  - 实时监控、多房总览、近一周数据、PK 数据查询、短视频分析、抖音实时榜单、商品榜单、商品链接分析、我的录制（自由选本地文件夹 + 本地播放 + 定位文件 + 本地切片）、Cookie、录制偏好、工具环境等**所有业务数据均按云端账号 ID 严格隔离保存在用户本机**，且本地录制不限云端磁盘配额；
+  - 后台每 60 秒向 VPS 同步账号状态，管理员停用/删除账号后自动停止本地监控与录制并踢回登录页，同时在 VPS 滚动重启（5xx/429/瞬时断网）时提供安全宽限不误踢正在录制的桌面端。
+
+### 挑剔师全项目深度审计与全面修复（P0 + P1 + P2）
+- **安全加固（CSWSH / CSRF / 路径越权 / 任意程序执行防御）**：
+  - 仅 `/api/auth/me` 允许读取 `.cloud_session` 换发 HttpOnly Cookie，其余全部 `/api/*` 与 `/ws` 强制要求自带会话 Cookie；新增桌面端 `Host` / `Origin` / `Content-Type: application/json` 中间件拦截跨站劫持与跨站 WebSocket；
+  - `DesktopApi` 全方法强制鉴权，限制 `open_file_external` / `reveal_file` / `/api/desktop/open_path` 仅可访问当前账号录制目录内的合法视频文件（拦截 UNC 路径与非视频可执行文件），并校验自定义 `ffmpeg_path` 必须指向 `ffmpeg.exe`；
+  - 彻底修复 A 登出 → B 登录切换账号时残留弹窗、管理页 DOM、旧 Token 缓存、内置登录窗口 Cookie 与后台采品跨用户读取 Cookie 的串号风险。
+- **稳定性、录制、工具部署与 Windows 原生体验修复**：
+  - 认证中间件全异步化（`asyncio.to_thread`），消除阻塞事件循环与每请求写 SQLite；
+  - 修复外接移动硬盘拔出导致 `sync_user_recordings` 误删录像记录的问题（改为标为「⚠ 磁盘未挂载」，重插即恢复），并修复只读/无效目录引发的异常与自动录制死循环；
+  - 修复 `normalize_room_task` 丢失 `auto_monitor` 及 `_merge_into` 截断 20 间房的缺陷；修复自定义 `ffmpeg_path` 被 `ToolsManager` 忽略导致横幅常驻锁死录制的问题；
+  - 修复 MP4 录制中体积显示 `0.00 MB`、打开位置 404 及封装失败回退 `.ts` 后记录丢失的问题；修复 `ffprobe` 闪黑框、停录封装竞态、窗口关闭未保护封装中视频的问题；
+  - Windows 文件定位改用原生 `SHOpenFolderAndSelectItems` API（100% 兼容空格/逗号/中文）；增加 Windows 单实例互斥锁防重复启动、暗色主题无闪白启动；
+  - 升级 `ToolsManager` 原子并发锁、镜像 `certifi` + `Content-Length` + 文件头魔数校验与故障回退；补全 `pywebviewready` 监听、历史小黄车点击委托、无空白弹窗 CSV 导出、侧边栏「系统代理」开关与 `@keyframes pulseRec`；
+  - 修复 `build/douyin_live.spec` 子模块收集路径、Inno Setup 覆盖升级 `[InstallDelete]` 与卸载清理凭据、`build_all.ps1` 便携 ZIP 顶层目录，并在 GitHub Actions 增加冻结版 `DouyinLivePulse.exe` 真实启动冒烟测试。
+
 ## [v4.9.0] - 2026-12-22
 
 ### 新增与桌面本地版全面重构

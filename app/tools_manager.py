@@ -199,8 +199,8 @@ class ToolsManager:
         with self._lock:
             return {k: dict(v) for k, v in self._jobs.items()}
 
-    def get_status(self, desktop_mode: bool = False) -> dict[str, Any]:
-        ff_path = detect_ffmpeg_binary("")
+    def get_status(self, desktop_mode: bool = False, preferred_ffmpeg: str = "") -> dict[str, Any]:
+        ff_path = detect_ffmpeg_binary(preferred_ffmpeg)
         ff_ok, ff_ver = _run_version(ff_path, "-version")
         fp_path = detect_ffprobe_binary(ff_path)
         fp_ok, _ = _run_version(fp_path, "-version")
@@ -285,16 +285,21 @@ class ToolsManager:
             "jobs": jobs,
         }
 
-    def start_deploy(self, tool_id: str, desktop_mode: bool = False) -> dict[str, Any]:
+    def start_deploy(
+        self,
+        tool_id: str,
+        desktop_mode: bool = False,
+        preferred_ffmpeg: str = "",
+    ) -> dict[str, Any]:
         tid = str(tool_id or "").strip().lower()
         if tid == "all_missing":
-            st = self.get_status(desktop_mode=desktop_mode)
+            st = self.get_status(desktop_mode=desktop_mode, preferred_ffmpeg=preferred_ffmpeg)
             queue = [t["id"] for t in st["tools"] if (not t["available"]) and t.get("deployable")]
             if not queue:
                 return {"ok": True, "already_ready": True, "message": "所有可部署工具均已就绪！"}
             started = []
             for item_id in queue:
-                res = self.start_deploy(item_id, desktop_mode=desktop_mode)
+                res = self.start_deploy(item_id, desktop_mode=desktop_mode, preferred_ffmpeg=preferred_ffmpeg)
                 if res.get("ok"):
                     started.append(item_id)
             return {"ok": True, "started": started, "message": f"已启动一键部署：{', '.join(started)}"}
@@ -306,31 +311,65 @@ class ToolsManager:
             existing = self._jobs.get(tid)
             if existing and existing.get("running"):
                 return {"ok": True, "already_running": True, "job": dict(existing)}
-
-        job = self._emit_job(
-            tid,
-            running=True,
-            done=False,
-            ok=False,
-            stage="connecting",
-            percent=1.0,
-            downloaded_mb=0.0,
-            total_mb=0.0,
-            speed_mbs=0.0,
-            message="正在连接下载源...",
-            error="",
-        )
+            job = {
+                "tool": tid,
+                "running": True,
+                "done": False,
+                "ok": False,
+                "stage": "connecting",
+                "percent": 1.0,
+                "downloaded_mb": 0.0,
+                "total_mb": 0.0,
+                "speed_mbs": 0.0,
+                "message": "正在连接下载源...",
+                "error": "",
+                "updated_at": time.time(),
+            }
+            self._jobs[tid] = job
+            snap = dict(job)
+        if self._on_progress:
+            try:
+                self._on_progress(snap)
+            except Exception:
+                pass
         threading.Thread(
             target=self._run_deploy_worker,
             args=(tid,),
             name=f"ToolDeploy-{tid}",
             daemon=True,
         ).start()
-        return {"ok": True, "job": job}
+        return {"ok": True, "job": snap}
 
-    def _download_with_mirrors(self, tool_id: str, urls: tuple[str, ...], dest_path: Path, label: str) -> None:
+    @staticmethod
+    def _build_ssl_context() -> ssl.SSLContext:
+        try:
+            import certifi
+            return ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            return ssl.create_default_context()
+
+    def _download_with_mirrors(
+        self,
+        tool_id: str,
+        urls: tuple[str, ...],
+        dest_path: Path,
+        label: str,
+        magic_bytes: bytes = b"",
+    ) -> None:
         last_err = ""
-        ctx = ssl.create_default_context()
+        ctx = self._build_ssl_context()
+        openers = [
+            urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            ),
+        ]
+        if urllib.request.getproxies():
+            openers.append(
+                urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=ctx),
+                )
+            )
         for idx, url in enumerate(urls, 1):
             host_hint = url.split("/")[2] if "://" in url else url
             self._emit_job(
@@ -338,48 +377,56 @@ class ToolsManager:
                 stage="connecting",
                 message=f"正在连接下载源 ({idx}/{len(urls)})：{host_hint}...",
             )
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    total_mb = round(total / 1048576.0, 1) if total > 0 else 0.0
-                    downloaded = 0
-                    t0 = time.time()
-                    last_emit = 0.0
-                    with open(dest_path, "wb") as f:
-                        while True:
-                            chunk = resp.read(262144)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            now = time.time()
-                            if (now - last_emit) >= 0.35 or (total > 0 and downloaded >= total):
-                                last_emit = now
-                                elapsed = max(0.1, now - t0)
-                                speed = downloaded / 1048576.0 / elapsed
-                                dl_mb = downloaded / 1048576.0
-                                pct = min(88.0, (downloaded / total) * 85.0) if total > 0 else min(80.0, dl_mb * 0.9)
-                                size_txt = f"{dl_mb:.1f} / {total_mb:.1f} MB" if total_mb > 0 else f"{dl_mb:.1f} MB"
-                                self._emit_job(
-                                    tool_id,
-                                    stage="downloading",
-                                    percent=round(pct, 1),
-                                    downloaded_mb=round(dl_mb, 2),
-                                    total_mb=total_mb,
-                                    speed_mbs=round(speed, 2),
-                                    message=f"正在下载 {label}：{size_txt} ({speed:.2f} MB/s)",
-                                )
-                if dest_path.is_file() and dest_path.stat().st_size > 100_000:
-                    return
-                last_err = "下载文件体积异常"
-            except Exception as exc:
-                last_err = f"{host_hint}: {exc}"
-                logger.warning(f"[ToolsManager] {tool_id} 下载源 {idx} 失败: {last_err}")
+            for opener in openers:
                 try:
-                    dest_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                    with opener.open(req, timeout=25) as resp:
+                        total = int(resp.headers.get("Content-Length") or 0)
+                        total_mb = round(total / 1048576.0, 1) if total > 0 else 0.0
+                        downloaded = 0
+                        t0 = time.time()
+                        last_emit = 0.0
+                        with open(dest_path, "wb") as f:
+                            while True:
+                                chunk = resp.read(262144)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.time()
+                                if (now - last_emit) >= 0.35 or (total > 0 and downloaded >= total):
+                                    last_emit = now
+                                    elapsed = max(0.1, now - t0)
+                                    speed = downloaded / 1048576.0 / elapsed
+                                    dl_mb = downloaded / 1048576.0
+                                    pct = min(88.0, (downloaded / total) * 85.0) if total > 0 else min(80.0, dl_mb * 0.9)
+                                    size_txt = f"{dl_mb:.1f} / {total_mb:.1f} MB" if total_mb > 0 else f"{dl_mb:.1f} MB"
+                                    self._emit_job(
+                                        tool_id,
+                                        stage="downloading",
+                                        percent=round(pct, 1),
+                                        downloaded_mb=round(dl_mb, 2),
+                                        total_mb=total_mb,
+                                        speed_mbs=round(speed, 2),
+                                        message=f"正在下载 {label}：{size_txt} ({speed:.2f} MB/s)",
+                                    )
+                    if not dest_path.is_file() or dest_path.stat().st_size <= 100_000:
+                        raise RuntimeError("下载文件体积过小")
+                    if total > 0 and downloaded < total:
+                        raise RuntimeError(f"下载流被中途截断 ({downloaded}/{total} bytes)")
+                    if magic_bytes:
+                        with open(dest_path, "rb") as chk_f:
+                            head = chk_f.read(len(magic_bytes))
+                        if head != magic_bytes:
+                            raise RuntimeError("镜像返回内容不是有效压缩/安装包（可能为错误页）")
+                    return
+                except Exception as exc:
+                    last_err = f"{host_hint}: {exc}"
+                    logger.warning(f"[ToolsManager] {tool_id} 下载源 {idx} 失败: {last_err}")
+                    try:
+                        dest_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
         raise RuntimeError(f"所有下载源均失败（{last_err}），请检查网络连接或代理设置后重试")
 
     def _deploy_ffmpeg(self) -> str:
@@ -392,7 +439,7 @@ class ToolsManager:
             os.close(fd)
             tmp_path = Path(tmp_zip)
             try:
-                self._download_with_mirrors("ffmpeg", FFMPEG_WIN64_MIRRORS, tmp_path, "FFmpeg Windows x64")
+                self._download_with_mirrors("ffmpeg", FFMPEG_WIN64_MIRRORS, tmp_path, "FFmpeg Windows x64", magic_bytes=b"PK")
                 self._emit_job("ffmpeg", stage="extracting", percent=90.0, message="正在解压 ffmpeg.exe 与 ffprobe.exe...")
                 extracted: list[str] = []
                 with zipfile.ZipFile(tmp_path, "r") as zf:
@@ -401,15 +448,25 @@ class ToolsManager:
                         if base in ("ffmpeg.exe", "ffprobe.exe"):
                             out_p = target_bin_dir / base
                             tmp_out = out_p.with_suffix(".tmp.exe")
-                            with zf.open(info, "r") as src, open(tmp_out, "wb") as dst:
-                                shutil.copyfileobj(src, dst)
-                            os.replace(str(tmp_out), str(out_p))
+                            try:
+                                with zf.open(info, "r") as src, open(tmp_out, "wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                os.replace(str(tmp_out), str(out_p))
+                            except PermissionError as exc:
+                                tmp_out.unlink(missing_ok=True)
+                                raise RuntimeError("当前 FFmpeg 正在录制中无法替换文件，请先停止录制后再重新部署") from exc
+                            except Exception:
+                                tmp_out.unlink(missing_ok=True)
+                                raise
                             extracted.append(base)
                 if "ffmpeg.exe" not in extracted:
                     raise RuntimeError("压缩包内未找到 ffmpeg.exe")
                 ff_exe = str(target_bin_dir / "ffmpeg.exe")
             finally:
-                tmp_path.unlink(missing_ok=True)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
         elif sys.platform.startswith("linux"):
             arch = platform.machine().lower()
             mirrors = FFMPEG_LINUX_ARM64_MIRRORS if arch in ("aarch64", "arm64") else FFMPEG_LINUX_X64_MIRRORS
@@ -417,7 +474,7 @@ class ToolsManager:
             os.close(fd)
             tmp_path = Path(tmp_tar)
             try:
-                self._download_with_mirrors("ffmpeg", mirrors, tmp_path, "FFmpeg Linux 静态版")
+                self._download_with_mirrors("ffmpeg", mirrors, tmp_path, "FFmpeg Linux 静态版", magic_bytes=b"\xfd7zXZ\x00")
                 self._emit_job("ffmpeg", stage="extracting", percent=90.0, message="正在解压 ffmpeg 与 ffprobe...")
                 extracted = []
                 with tarfile.open(tmp_path, "r:xz") as tf:
@@ -459,7 +516,7 @@ class ToolsManager:
         os.close(fd)
         tmp_path = Path(tmp_zip)
         try:
-            self._download_with_mirrors("aria2", ARIA2_WIN64_MIRRORS, tmp_path, "Aria2 16线程引擎")
+            self._download_with_mirrors("aria2", ARIA2_WIN64_MIRRORS, tmp_path, "Aria2 16线程引擎", magic_bytes=b"PK")
             self._emit_job("aria2", stage="extracting", percent=90.0, message="正在解压 aria2c.exe...")
             found = False
             with zipfile.ZipFile(tmp_path, "r") as zf:
@@ -467,16 +524,23 @@ class ToolsManager:
                     if Path(info.filename).name.lower() == "aria2c.exe":
                         out_p = target_dir / "aria2c.exe"
                         tmp_out = out_p.with_suffix(".tmp.exe")
-                        with zf.open(info, "r") as src, open(tmp_out, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        os.replace(str(tmp_out), str(out_p))
+                        try:
+                            with zf.open(info, "r") as src, open(tmp_out, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            os.replace(str(tmp_out), str(out_p))
+                        except Exception:
+                            tmp_out.unlink(missing_ok=True)
+                            raise
                         found = True
                         break
             if not found:
                 raise RuntimeError("压缩包内未找到 aria2c.exe")
             exe_p = str(target_dir / "aria2c.exe")
         finally:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         self._emit_job("aria2", stage="verifying", percent=96.0, message="正在校验 aria2c.exe...")
         ok, ver = _run_version(exe_p, "--version")
         if not ok:
@@ -490,7 +554,7 @@ class ToolsManager:
         os.close(fd)
         tmp_path = Path(tmp_exe)
         try:
-            self._download_with_mirrors("webview2", (WEBVIEW2_BOOTSTRAPPER_URL,), tmp_path, "Edge WebView2 官方引导程序")
+            self._download_with_mirrors("webview2", (WEBVIEW2_BOOTSTRAPPER_URL,), tmp_path, "Edge WebView2 官方引导程序", magic_bytes=b"MZ")
             self._emit_job("webview2", stage="extracting", percent=88.0, message="正在静默安装 Microsoft Edge WebView2 运行时（约 30~60 秒）...")
             proc = subprocess.run(
                 [str(tmp_path), "/silent", "/install"],
@@ -503,7 +567,10 @@ class ToolsManager:
                 raise RuntimeError(f"WebView2 安装程序返回码 {proc.returncode}，请尝试右键以管理员身份运行")
             return f"WebView2 部署成功：{ver or '重启桌面端即可生效'}"
         finally:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _deploy_playwright(self) -> str:
         if is_frozen():

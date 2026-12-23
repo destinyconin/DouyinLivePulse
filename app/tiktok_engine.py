@@ -765,7 +765,8 @@ class TikTokRoomSession:
             if self.recorder.is_recording():
                 return {"ok": True, "already_recording": True, "status": self.recorder.status()}
             if self._db and self._user_id is not None:
-                quota = self._db.get_user_recording_quota(self._user_id)
+                is_desk = bool(getattr(self.config, "desktop_mode", False))
+                quota = self._db.get_user_recording_quota(self._user_id, unlimited_local=is_desk)
                 if not quota.get("allowed"):
                     return {"ok": False, "quota_exceeded": True, "quota": quota, "error": quota.get("error") or "录制数量已达上限"}
             res = self.recorder.start(
@@ -775,7 +776,7 @@ class TikTokRoomSession:
                 ffmpeg_path=rec_cfg.get("ffmpeg_path", ""),
                 fmt=f,
                 quality_label=q_label,
-                use_system_proxy=False,
+                use_system_proxy=bool(self.config.get_options().get("use_system_proxy", False)),
                 referer="https://www.tiktok.com/",
             )
         self._set_status(self._status, self._status_message)

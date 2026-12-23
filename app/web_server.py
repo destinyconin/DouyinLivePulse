@@ -37,6 +37,7 @@ from aiohttp import WSMsgType, web
 from loguru import logger
 
 from app import APP_TITLE, APP_VERSION
+from app.cloud_auth import CloudAuthClient, DEFAULT_CLOUD_AUTH_URL
 from app.database import TIER_CONFIG, Database
 from app.live_engine import (
     DIRECT_PROXIES,
@@ -47,7 +48,7 @@ from app.live_engine import (
     normalize_cookie_input,
     validate_cookie_string,
 )
-from app.paths import detect_ffmpeg_binary, get_resource_path
+from app.paths import detect_ffmpeg_binary, get_logs_dir, get_resource_path, get_writable_data_root, win32_reveal_file
 from app.product_analyzer import analyze_product_link
 from app.product_boards import (
     fetch_live_ecom_rooms_board,
@@ -160,12 +161,36 @@ class LocalAppServer:
         window_title: str = APP_TITLE,
         db: Database | None = None,
         desktop_mode: bool = False,
+        cloud_auth_url: str | None = None,
     ) -> None:
         self.db = db or Database()
-        self.bootstrap_info = self.db.ensure_default_admin()
         self.port = port or _find_free_port()
         self.window_title = window_title
         self.desktop_mode = bool(desktop_mode)
+
+        # Hybrid Desktop Mode: authenticate users & invite codes against VPS (`wuliao.xxbot.org`),
+        # while keeping ALL monitoring, history, PK, recordings, Cookies, & tools strictly local!
+        if cloud_auth_url is None:
+            resolved_cloud_url = (
+                os.environ.get("PULSE_CLOUD_AUTH_URL", DEFAULT_CLOUD_AUTH_URL).strip()
+                if self.desktop_mode
+                else ""
+            )
+        else:
+            resolved_cloud_url = str(cloud_auth_url or "").strip()
+
+        self.cloud_auth_url = resolved_cloud_url.rstrip("/")
+        self.cloud_auth: CloudAuthClient | None = (
+            CloudAuthClient(self.cloud_auth_url) if self.cloud_auth_url else None
+        )
+        self._active_desktop_user_id: int | None = None
+        self._active_desktop_token: str = ""
+        self._desktop_logout_hook: Any = None
+        self._stop_lock = threading.Lock()
+        self._stopped_once = False
+
+        # Only bootstrap a local admin account when NOT delegating auth to cloud VPS
+        self.bootstrap_info = None if self.cloud_auth is not None else self.db.ensure_default_admin()
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -179,8 +204,10 @@ class LocalAppServer:
         self.tools_manager = ToolsManager(on_progress=self._on_tool_deploy_progress)
         self._site_ecom_scan_task: asyncio.Task[Any] | None = None
 
-        # Restore all active users with saved rooms so scheduled & background monitors start on boot!
-        self._restore_background_tenants()
+        # Restore background tenants on server boot ONLY when running authoritative server mode;
+        # in cloud-auth desktop mode, restore user's rooms AFTER cloud account verification succeeds!
+        if self.cloud_auth is None:
+            self._restore_background_tenants()
 
     @property
     def url(self) -> str:
@@ -201,8 +228,16 @@ class LocalAppServer:
                 self._tenants[uid] = tenant
             return tenant
 
+    def _get_quota(self, user_id: int) -> dict[str, Any]:
+        return self.db.get_user_recording_quota(user_id, unlimited_local=self.desktop_mode)
+
     def get_desktop_tenant(self) -> UserTenant | None:
-        """Return the local admin UserTenant when running in Windows/macOS Desktop (.exe) mode."""
+        """Return the currently authenticated desktop UserTenant (never bypasses cloud auth!)."""
+        if self.cloud_auth is not None:
+            uid = self._active_desktop_user_id
+            if uid is None:
+                return None
+            return self.get_tenant(uid)
         admin = self.db.get_primary_admin_user()
         if not admin:
             return None
@@ -259,8 +294,50 @@ class LocalAppServer:
             raise RuntimeError("Web 服务启动超时")
         return self.url
 
+    def set_on_desktop_logout_hook(self, hook: Any) -> None:
+        self._desktop_logout_hook = hook
+
+    def _run_desktop_logout_hook(self) -> None:
+        hook = self._desktop_logout_hook
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                pass
+
+    async def _revoke_desktop_session(self, expected_token: str = "", reason: str = "") -> None:
+        """Unified revocation handler: clears active desktop identity, closes login window, broadcasts & tears down tenant."""
+        if expected_token and self._active_desktop_token and self._active_desktop_token != expected_token:
+            return
+        uid_snap = self._active_desktop_user_id
+        tok_snap = self._active_desktop_token
+        self._active_desktop_user_id = None
+        self._active_desktop_token = ""
+        if self.cloud_auth is not None and tok_snap:
+            self.cloud_auth.evict_token(tok_snap)
+            self.cloud_auth.clear_saved_token(expected_token=tok_snap)
+        self._run_desktop_logout_hook()
+        if uid_snap is not None:
+            try:
+                await asyncio.to_thread(self.db.set_user_active_local, uid_snap, False)
+            except Exception:
+                pass
+            with self._tenants_lock:
+                t_rev = self._tenants.get(uid_snap)
+            if t_rev is not None:
+                await t_rev.broadcast_json({
+                    "kind": "auth_revoked",
+                    "error": reason or "账号登录态已失效或已被管理员停用，请重新登录",
+                })
+            await self.teardown_tenant(uid_snap)
+
     def stop(self) -> None:
+        with self._stop_lock:
+            if self._stopped_once:
+                return
+            self._stopped_once = True
         self._stop_requested.set()
+        self._run_desktop_logout_hook()
         with self._tenants_lock:
             tenants = list(self._tenants.values())
         for t in tenants:
@@ -303,8 +380,53 @@ class LocalAppServer:
         finally:
             loop.close()
 
+    @web.middleware
+    async def _security_and_auth_middleware(self, request: web.Request, handler):
+        # 1) Desktop CSWSH / CSRF / DNS-Rebinding defense on local loopback server
+        if self.desktop_mode:
+            allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}", "127.0.0.1", "localhost"}
+            host_hdr = (request.host or "").strip().lower()
+            if host_hdr and host_hdr not in allowed_hosts:
+                return web.json_response({"ok": False, "error": "非法 Host 请求"}, status=403)
+            origin = (request.headers.get("Origin") or "").strip().lower().rstrip("/")
+            allowed_origins = {f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"}
+            if request.path == "/ws":
+                if not origin or origin not in allowed_origins:
+                    return web.json_response({"ok": False, "error": "拒绝跨站 WebSocket 连接"}, status=403)
+            elif request.method not in ("GET", "HEAD", "OPTIONS"):
+                if origin and origin not in allowed_origins:
+                    return web.json_response({"ok": False, "error": "拒绝跨站请求"}, status=403)
+                if request.path.startswith("/api/") and (request.content_length or 0) > 0:
+                    ct = (request.headers.get("Content-Type") or "").lower()
+                    if "application/json" not in ct:
+                        return web.json_response({"ok": False, "error": "仅接受 application/json 请求体"}, status=415)
+
+        # 2) Non-blocking async cloud session resolution for all non-auth API/WS routes
+        # (Strictly NO `.cloud_session` fallback here — prevents SameSite bypass!)
+        if (
+            self.cloud_auth is not None
+            and (request.path.startswith("/api/") or request.path == "/ws")
+            and request.path not in ("/api/auth/me", "/api/auth/login", "/api/auth/register", "/api/auth/logout")
+        ):
+            tok = self._extract_request_token(request, allow_saved_fallback=False)
+            if tok:
+                cached = self.cloud_auth.get_cached_user(tok)
+                if cached is not None:
+                    request["_cloud_user"] = cached
+                    request["_cloud_token"] = tok
+                else:
+                    chk = await asyncio.to_thread(self.cloud_auth.verify_session, tok, False, True)
+                    if chk.get("authenticated") and isinstance(chk.get("user"), dict):
+                        user = await asyncio.to_thread(self._activate_cloud_user, chk["user"], tok)
+                        request["_cloud_user"] = user
+                        request["_cloud_token"] = tok
+                    elif chk.get("revoked"):
+                        await self._revoke_desktop_session(tok, "账号登录态已失效或已被管理员停用，请重新登录")
+
+        return await handler(request)
+
     async def _start_aiohttp(self) -> None:
-        app = web.Application()
+        app = web.Application(middlewares=[self._security_and_auth_middleware])
 
         # Public pages, PWA manifest & Auth
         app.router.add_get("/", self._handle_index)
@@ -456,7 +578,16 @@ class LocalAppServer:
     async def _run_bg_site_ecom_scan(self) -> None:
         """Periodically refresh public Douyin site-wide product boards off the event loop."""
         try:
-            cookie = await asyncio.to_thread(self.db.get_admin_douyin_cookie)
+            if self.cloud_auth is not None:
+                uid = self._active_desktop_user_id
+                if uid is None:
+                    return
+                # Strictly use ONLY the currently logged-in desktop user's own Cookie (never steal another account's Cookie!)
+                cfg = await asyncio.to_thread(self.db.get_user_config, uid)
+                ck = str(cfg.get("cookie") or "").strip()
+                cookie = ck if (ck and any(tok in ck for tok in ("sessionid=", "sessionid_ss=", "sid_tt="))) else ""
+            else:
+                cookie = await asyncio.to_thread(self.db.get_admin_douyin_cookie, self.desktop_mode)
             if not cookie:
                 return
             await asyncio.to_thread(
@@ -475,12 +606,34 @@ class LocalAppServer:
     async def _broadcast_loop(self) -> None:
         last_tick_ts = 0.0
         last_cleanup_ts = time.time()
+        last_cloud_recheck_ts = time.time()
         # Trigger first site-wide catalog warm-up ~15s after boot (if empty/stale), then every 10 minutes
         last_site_ecom_ts = time.time() - 585.0
         while not self._stop_requested.is_set():
             await asyncio.sleep(0.25)
             try:
                 now = time.time()
+                # Periodically force-recheck active desktop cloud session against VPS every 60s
+                # (enforces disable/delete/tier updates promptly, while tolerating transient VPS restarts!)
+                if (
+                    self.cloud_auth is not None
+                    and self._active_desktop_token
+                    and (now - last_cloud_recheck_ts) >= 60.0
+                ):
+                    last_cloud_recheck_ts = now
+                    tok_snap = self._active_desktop_token
+                    chk = await asyncio.to_thread(self.cloud_auth.verify_session, tok_snap, True, True)
+                    # Guard against account switch race while verify_session was in flight
+                    if self._active_desktop_token != tok_snap:
+                        continue
+                    if chk.get("revoked"):
+                        logger.warning("云端账号登录态已失效或已被管理员停用，已自动停止本地监控并退回登录页")
+                        await self._revoke_desktop_session(
+                            tok_snap,
+                            "账号登录态已失效或已被管理员停用，请重新登录",
+                        )
+                    elif chk.get("authenticated") and isinstance(chk.get("user"), dict):
+                        await asyncio.to_thread(self.db.upsert_cloud_user_shadow, chk["user"])
                 # Daily retention cleanup (keep 30 days of snapshots; 7 days of site_ecom_products)
                 if now - last_cleanup_ts >= 6 * 3600:
                     last_cleanup_ts = now
@@ -579,17 +732,47 @@ class LocalAppServer:
 
     # ---------- Auth Helpers ----------
 
-    def _get_current_user(self, request: web.Request) -> dict[str, Any] | None:
-        token = request.cookies.get(SESSION_COOKIE_NAME) or ""
+    def _extract_request_token(self, request: web.Request, allow_saved_fallback: bool = True) -> str:
+        token = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
         if not token:
             auth_h = request.headers.get("Authorization", "")
             if auth_h.startswith("Bearer "):
                 token = auth_h[7:].strip()
+        if (
+            not token
+            and allow_saved_fallback
+            and self.cloud_auth is not None
+            and request.remote in ("127.0.0.1", "::1", "localhost")
+        ):
+            token = self.cloud_auth.load_saved_token()
+        return token
+
+    def _activate_cloud_user(self, cloud_user: dict[str, Any], token: str) -> dict[str, Any]:
+        """Mirror verified VPS user into local SQLite shadow row & bind active desktop identity."""
+        local_user = self.db.upsert_cloud_user_shadow(cloud_user)
+        merged = dict(local_user)
+        for k in ("username", "role", "tier", "tier_label", "tier_limits", "is_active", "created_at", "last_login_at"):
+            if k in cloud_user:
+                merged[k] = cloud_user[k]
+        if self.desktop_mode:
+            self._active_desktop_user_id = int(merged["id"])
+            self._active_desktop_token = token
+        return merged
+
+    def _get_current_user(self, request: web.Request) -> dict[str, Any] | None:
+        if self.cloud_auth is not None:
+            # Resolved asynchronously in `_security_and_auth_middleware` (non-blocking O(1), no SameSite fallback!)
+            pre = request.get("_cloud_user")
+            if isinstance(pre, dict):
+                return pre
+            return None
+
+        token = self._extract_request_token(request, allow_saved_fallback=False)
         if token:
             user = self.db.get_session_user(token)
             if user:
                 return user
-        # Desktop .exe single-machine mode: auto-authenticate strictly loopback clients as local admin
+        # Standalone desktop mode without cloud auth (testing/offline fallback only)
         if self.desktop_mode and request.remote in ("127.0.0.1", "::1", "localhost"):
             return self.db.get_primary_admin_user()
         return None
@@ -650,15 +833,70 @@ class LocalAppServer:
         raise web.HTTPNotFound()
 
     async def _handle_auth_me(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            token = self._extract_request_token(request, allow_saved_fallback=True)
+            if not token:
+                return web.json_response({
+                    "ok": True,
+                    "authenticated": False,
+                    "desktop_mode": self.desktop_mode,
+                    "cloud_auth": True,
+                    "cloud_auth_url": self.cloud_auth_url,
+                    "user": None,
+                    "tiers": TIER_CONFIG,
+                })
+            chk = await asyncio.to_thread(self.cloud_auth.verify_session, token, True, False)
+            if not chk.get("authenticated") or not isinstance(chk.get("user"), dict):
+                if chk.get("revoked"):
+                    await self._revoke_desktop_session(token, "账号登录态已失效或已被管理员停用，请重新登录")
+                resp = web.json_response({
+                    "ok": True,
+                    "authenticated": False,
+                    "desktop_mode": self.desktop_mode,
+                    "cloud_auth": True,
+                    "cloud_auth_url": self.cloud_auth_url,
+                    "cloud_error": chk.get("network_error") or "",
+                    "user": None,
+                    "tiers": TIER_CONFIG,
+                })
+                if chk.get("revoked"):
+                    resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+                return resp
+
+            user = await asyncio.to_thread(self._activate_cloud_user, chk["user"], token)
+            self.get_tenant(user["id"])
+            quota = await asyncio.to_thread(self._get_quota, user["id"])
+            resp = web.json_response({
+                "ok": True,
+                "authenticated": True,
+                "desktop_mode": self.desktop_mode,
+                "cloud_auth": True,
+                "cloud_auth_url": self.cloud_auth_url,
+                "user": user,
+                "quota": quota,
+                "tiers": chk.get("tiers") or TIER_CONFIG,
+            })
+            if request.cookies.get(SESSION_COOKIE_NAME) != token:
+                self._set_session_cookie(resp, request, token)
+            return resp
+
         user = self._get_current_user(request)
         if not user:
-            return web.json_response({"ok": True, "authenticated": False, "user": None, "tiers": TIER_CONFIG})
+            return web.json_response({
+                "ok": True,
+                "authenticated": False,
+                "desktop_mode": self.desktop_mode,
+                "cloud_auth": False,
+                "user": None,
+                "tiers": TIER_CONFIG,
+            })
         self.get_tenant(user["id"])
-        quota = self.db.get_user_recording_quota(user["id"])
+        quota = self._get_quota(user["id"])
         resp = web.json_response({
             "ok": True,
             "authenticated": True,
             "desktop_mode": self.desktop_mode,
+            "cloud_auth": False,
             "user": user,
             "quota": quota,
             "tiers": TIER_CONFIG,
@@ -675,6 +913,31 @@ class LocalAppServer:
             body = {}
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
+
+        if self.cloud_auth is not None:
+            prev_uid = self._active_desktop_user_id
+            prev_tok = self._active_desktop_token
+            status, data, token = await asyncio.to_thread(self.cloud_auth.login, username, password)
+            if status != 200 or not data.get("ok") or not isinstance(data.get("user"), dict):
+                return web.json_response(data, status=status if status >= 400 else 401)
+            if prev_tok and prev_tok != token:
+                self.cloud_auth.evict_token(prev_tok)
+            user = await asyncio.to_thread(self._activate_cloud_user, data["user"], token)
+            if prev_uid is not None and prev_uid != int(user["id"]):
+                self._run_desktop_logout_hook()
+                await self.teardown_tenant(prev_uid)
+            self.get_tenant(user["id"])
+            quota = await asyncio.to_thread(self._get_quota, user["id"])
+            resp = web.json_response({
+                "ok": True,
+                "desktop_mode": self.desktop_mode,
+                "cloud_auth": True,
+                "user": user,
+                "quota": quota,
+            })
+            self._set_session_cookie(resp, request, token)
+            return resp
+
         try:
             user = await asyncio.to_thread(self.db.authenticate, username, password)
         except PermissionError as exc:
@@ -683,7 +946,7 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": "用户名或密码错误"}, status=401)
         token = self.db.create_session(user["id"])
         self.get_tenant(user["id"])
-        quota = self.db.get_user_recording_quota(user["id"])
+        quota = self._get_quota(user["id"])
         resp = web.json_response({"ok": True, "user": user, "quota": quota})
         self._set_session_cookie(resp, request, token)
         return resp
@@ -696,18 +959,58 @@ class LocalAppServer:
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
         invite_code = str(body.get("invite_code") or "").strip()
+
+        if self.cloud_auth is not None:
+            prev_uid = self._active_desktop_user_id
+            prev_tok = self._active_desktop_token
+            status, data, token = await asyncio.to_thread(
+                self.cloud_auth.register, username, password, invite_code
+            )
+            if status != 200 or not data.get("ok") or not isinstance(data.get("user"), dict):
+                return web.json_response(data, status=status if status >= 400 else 400)
+            if prev_tok and prev_tok != token:
+                self.cloud_auth.evict_token(prev_tok)
+            user = await asyncio.to_thread(self._activate_cloud_user, data["user"], token)
+            if prev_uid is not None and prev_uid != int(user["id"]):
+                self._run_desktop_logout_hook()
+                await self.teardown_tenant(prev_uid)
+            self.get_tenant(user["id"])
+            quota = await asyncio.to_thread(self._get_quota, user["id"])
+            resp = web.json_response({
+                "ok": True,
+                "desktop_mode": self.desktop_mode,
+                "cloud_auth": True,
+                "user": user,
+                "quota": quota,
+            })
+            self._set_session_cookie(resp, request, token)
+            return resp
+
         try:
             user = await asyncio.to_thread(self.db.register_with_invite, username, password, invite_code)
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         token = self.db.create_session(user["id"])
         self.get_tenant(user["id"])
-        quota = self.db.get_user_recording_quota(user["id"])
+        quota = self._get_quota(user["id"])
         resp = web.json_response({"ok": True, "user": user, "quota": quota})
         self._set_session_cookie(resp, request, token)
         return resp
 
     async def _handle_auth_logout(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            token = self._extract_request_token(request, allow_saved_fallback=True)
+            uid_to_stop = self._active_desktop_user_id
+            self._active_desktop_user_id = None
+            self._active_desktop_token = ""
+            self._run_desktop_logout_hook()
+            await asyncio.to_thread(self.cloud_auth.logout, token)
+            if uid_to_stop is not None:
+                await self.teardown_tenant(uid_to_stop)
+            resp = web.json_response({"ok": True})
+            resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+            return resp
+
         token = request.cookies.get(SESSION_COOKIE_NAME) or ""
         if token:
             self.db.delete_session(token)
@@ -721,6 +1024,15 @@ class LocalAppServer:
             body = await request.json()
         except Exception:
             body = {}
+        if self.cloud_auth is not None:
+            token = self._extract_request_token(request, allow_saved_fallback=False)
+            status, data = await asyncio.to_thread(
+                self.cloud_auth.change_password,
+                token,
+                str(body.get("old_password") or ""),
+                str(body.get("new_password") or ""),
+            )
+            return web.json_response(data, status=status)
         try:
             await asyncio.to_thread(
                 self.db.change_password,
@@ -754,9 +1066,15 @@ class LocalAppServer:
                 return {
                     "kind": "init",
                     "data": {
-                        "app": {"title": APP_TITLE, "version": APP_VERSION, "desktop_mode": self.desktop_mode},
+                        "app": {
+                            "title": APP_TITLE,
+                            "version": APP_VERSION,
+                            "desktop_mode": self.desktop_mode,
+                            "cloud_auth": self.cloud_auth is not None,
+                            "cloud_auth_url": self.cloud_auth_url,
+                        },
                         "user": user,
-                        "quota": self.db.get_user_recording_quota(user["id"]),
+                        "quota": self._get_quota(user["id"]),
                         "config": tenant.config.public_snapshot(),
                         "rooms": tenant.manager.get_all_summaries(),
                         "active_room_id": active_rid,
@@ -805,7 +1123,7 @@ class LocalAppServer:
             "ok": True,
             "app": {"title": APP_TITLE, "version": APP_VERSION},
             "user": user,
-            "quota": self.db.get_user_recording_quota(user["id"]),
+            "quota": self._get_quota(user["id"]),
             "config": tenant.config.public_snapshot(),
             "rooms": tenant.manager.get_all_summaries(),
             "active_room_id": rid,
@@ -946,7 +1264,7 @@ class LocalAppServer:
         rooms = tenant.manager.get_all_summaries()
         next_room_id = tenant.manager.get_first_room_id()
         cfg = tenant.config.public_snapshot()
-        quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+        quota = await asyncio.to_thread(self._get_quota, user["id"])
 
         await tenant.broadcast_json({"kind": "config", "data": cfg})
         await tenant.broadcast_json({
@@ -996,7 +1314,7 @@ class LocalAppServer:
             body.get("format"),
             custom_save_dir or None,
         )
-        res["quota"] = self.db.get_user_recording_quota(user["id"])
+        res["quota"] = self._get_quota(user["id"])
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_record_stop(self, request: web.Request) -> web.Response:
@@ -1006,7 +1324,7 @@ class LocalAppServer:
         if not sess:
             return web.json_response({"ok": False, "error": f"未找到直播间 {lid}"}, status=404)
         res = await asyncio.to_thread(sess.stop_recording)
-        res["quota"] = self.db.get_user_recording_quota(user["id"])
+        res["quota"] = self._get_quota(user["id"])
         return web.json_response(res)
 
     async def _handle_room_ranklist(self, request: web.Request) -> web.Response:
@@ -1575,7 +1893,10 @@ class LocalAppServer:
                 body["tiktok_cookie"] = ""
                 tiktok_cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空 TikTok Cookie"}
 
-        cfg = tenant.config.update(body)
+        try:
+            cfg = tenant.config.update(body)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
         if "cookie" in body:
             tenant.manager.reload_cookie(cfg.get("cookie") or "")
         if "tiktok_cookie" in body:
@@ -1696,12 +2017,13 @@ class LocalAppServer:
         return web.json_response({"ok": True, "ffmpeg": info})
 
     async def _handle_tools_status(self, request: web.Request) -> web.Response:
-        self._require_user(request)
-        status = await asyncio.to_thread(self.tools_manager.get_status, self.desktop_mode)
+        _, tenant = self._require_user(request)
+        ff_pref = tenant.config.get_recorder_config().get("ffmpeg_path", "") if self.desktop_mode else ""
+        status = await asyncio.to_thread(self.tools_manager.get_status, self.desktop_mode, ff_pref)
         return web.json_response({"ok": True, **status})
 
     async def _handle_tools_deploy(self, request: web.Request) -> web.Response:
-        user, _ = self._require_user(request)
+        user, tenant = self._require_user(request)
         if not self.desktop_mode and user.get("role") != "admin":
             return web.json_response({"ok": False, "error": "云端多租户模式下仅管理员可部署服务器组件"}, status=403)
         try:
@@ -1711,7 +2033,8 @@ class LocalAppServer:
         tool_id = str(body.get("tool") or "").strip()
         if not tool_id:
             return web.json_response({"ok": False, "error": "请指定需要部署的工具 ID"}, status=400)
-        res = await asyncio.to_thread(self.tools_manager.start_deploy, tool_id, self.desktop_mode)
+        ff_pref = tenant.config.get_recorder_config().get("ffmpeg_path", "") if self.desktop_mode else ""
+        res = await asyncio.to_thread(self.tools_manager.start_deploy, tool_id, self.desktop_mode, ff_pref)
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     async def _handle_tools_jobs(self, request: web.Request) -> web.Response:
@@ -1746,12 +2069,7 @@ class LocalAppServer:
                 subprocess.Popen(["xdg-open", str(folder)])
 
         def _reveal_file_os(f: Path) -> None:
-            if sys.platform == "win32":
-                subprocess.Popen(["explorer", "/select,", str(f)])
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R", str(f)])
-            else:
-                subprocess.Popen(["xdg-open", str(f.parent)])
+            win32_reveal_file(f)
 
         def _play_file_os(f: Path) -> None:
             if sys.platform == "win32":
@@ -1767,8 +2085,11 @@ class LocalAppServer:
                 await asyncio.to_thread(_open_folder_os, sd)
                 return web.json_response({"ok": True, "path": str(sd)})
             if action == "open_data_dir":
-                from app.paths import get_writable_data_root
-                dd = get_writable_data_root().resolve()
+                dd = (
+                    get_logs_dir().resolve()
+                    if (self.cloud_auth is not None and user.get("role") != "admin")
+                    else get_writable_data_root().resolve()
+                )
                 await asyncio.to_thread(_open_folder_os, dd)
                 return web.json_response({"ok": True, "path": str(dd)})
             if action in ("reveal_recording", "play_recording"):
@@ -1781,11 +2102,17 @@ class LocalAppServer:
                 return web.json_response({"ok": True, "path": str(target)})
             if action in ("reveal_clip", "play_clip"):
                 raw_fp = str(body.get("file_path") or "").strip()
-                if not raw_fp:
-                    return web.json_response({"ok": False, "error": "缺少文件路径"}, status=400)
+                if not raw_fp or raw_fp.startswith("\\\\") or raw_fp.startswith("//"):
+                    return web.json_response({"ok": False, "error": "无效的文件路径"}, status=400)
                 fp = Path(raw_fp).resolve()
                 if not fp.is_file() or fp.suffix.lower() not in (".mp4", ".ts", ".flv", ".mkv"):
                     return web.json_response({"ok": False, "error": "切片文件不存在"}, status=404)
+                allowed_dirs = set(await asyncio.to_thread(self.db.list_user_recording_dirs, user["id"]))
+                sd_str = str(tenant.config.get_recorder_config().get("save_dir") or "").strip()
+                if sd_str:
+                    allowed_dirs.add(Path(sd_str).resolve())
+                if not any(fp.parent == d or d in fp.parents for d in allowed_dirs):
+                    return web.json_response({"ok": False, "error": "拒绝访问非当前账号录制目录中的文件"}, status=403)
                 if action == "play_clip":
                     await asyncio.to_thread(_play_file_os, fp)
                 else:
@@ -1801,8 +2128,10 @@ class LocalAppServer:
 
     async def _handle_list_recordings(self, request: web.Request) -> web.Response:
         user, tenant = self._require_user(request)
-        items = await asyncio.to_thread(self.db.sync_user_recordings, user["id"], self.desktop_mode)
-        quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+        items = await asyncio.to_thread(
+            self.db.sync_user_recordings, user["id"], self.desktop_mode, self.desktop_mode
+        )
+        quota = await asyncio.to_thread(self._get_quota, user["id"])
         payload: dict[str, Any] = {
             "ok": True,
             "recordings": items,
@@ -1828,8 +2157,12 @@ class LocalAppServer:
         if not row:
             raise web.HTTPNotFound(text="录制文件不存在或无权访问")
         target = Path(row["file_path"]).resolve()
+        if not target.is_file() and row.get("status") == "recording":
+            staging = target.with_suffix(".recording.ts")
+            if staging.is_file():
+                target = staging
         if not target.is_file():
-            raise web.HTTPNotFound(text="磁盘文件已不存在")
+            raise web.HTTPNotFound(text="磁盘文件已不存在（若保存在外接硬盘，请检查硬盘是否已连接）")
         if self.desktop_mode:
             if target.suffix.lower() not in (".mp4", ".ts", ".flv", ".mkv"):
                 raise web.HTTPForbidden(text="非有效视频文件")
@@ -1895,6 +2228,8 @@ class LocalAppServer:
         if exp < time.time():
             return None
         if not _hmac.compare_digest(sig, self._sign_download(uid, rid, exp)):
+            return None
+        if self.cloud_auth is not None and uid != self._active_desktop_user_id:
             return None
         user = self.db.get_user_by_id(uid)
         if not user or not user.get("is_active", True):
@@ -1982,7 +2317,7 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": "无效的录制 ID"}, status=400)
         try:
             res = await asyncio.to_thread(self.db.delete_user_recording, user["id"], rec_id, self.desktop_mode)
-            quota = await asyncio.to_thread(self.db.get_user_recording_quota, user["id"])
+            quota = await asyncio.to_thread(self._get_quota, user["id"])
             return web.json_response({**res, "quota": quota})
         except FileNotFoundError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=404)
@@ -2087,19 +2422,24 @@ class LocalAppServer:
         save_local = bool(self.desktop_mode and body.get("save_local", False))
         stem = target.stem[:48]
         fname = f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s.mp4"
+        final_local_path: Path | None = None
 
-        if save_local:
-            out_dir = target.parent
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / fname
-            idx = 1
-            while out_path.exists() and idx < 100:
-                out_path = out_dir / f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s_{idx}.mp4"
-                idx += 1
-            dest_path = str(out_path)
-        else:
-            fd, dest_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
-            os.close(fd)
+        try:
+            if save_local:
+                out_dir = target.parent
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / fname
+                idx = 1
+                while out_path.exists() and idx < 100:
+                    out_path = out_dir / f"{stem}_clip_{int(start_sec)}s_{int(duration_sec)}s_{idx}.mp4"
+                    idx += 1
+                final_local_path = out_path
+                dest_path = str(out_path.with_suffix(".tmp.mp4"))
+            else:
+                fd, dest_path = tempfile.mkstemp(prefix="dlp_clip_", suffix=".mp4")
+                os.close(fd)
+        except OSError as exc:
+            return web.json_response({"ok": False, "error": f"目标目录不可写或磁盘未就绪：{exc}"}, status=400)
 
         def _do_clip() -> int:
             cmd = [
@@ -2113,17 +2453,21 @@ class LocalAppServer:
                 dest_path,
             ]
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-            proc = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=creation_flags)
+            clip_timeout = int(max(60, 45 + duration_sec * 0.5))
+            proc = subprocess.run(cmd, capture_output=True, timeout=clip_timeout, creationflags=creation_flags)
             if proc.returncode != 0 or not os.path.isfile(dest_path) or os.path.getsize(dest_path) == 0:
                 err = proc.stderr.decode("utf-8", errors="ignore").strip()
                 raise RuntimeError(err or "FFmpeg 切片失败，请确认起止时间在视频总时长范围内")
+            if save_local and final_local_path is not None:
+                os.replace(dest_path, str(final_local_path))
+                return final_local_path.stat().st_size
             return os.path.getsize(dest_path)
 
         resp: web.StreamResponse | None = None
         try:
             clip_size = await asyncio.to_thread(_do_clip)
-            if save_local:
-                p_out = Path(dest_path)
+            if save_local and final_local_path is not None:
+                p_out = final_local_path
                 return web.json_response({
                     "ok": True,
                     "saved_local": True,
@@ -2144,7 +2488,6 @@ class LocalAppServer:
                 },
             )
             await resp.prepare(request)
-            # Stream in 256 KB chunks so 10-minute 1080p clips never spike server RAM
             with open(dest_path, "rb") as f:
                 while True:
                     chunk = await asyncio.to_thread(f.read, 262144)
@@ -2154,12 +2497,11 @@ class LocalAppServer:
             await resp.write_eof()
             return resp
         except Exception as exc:
-            if save_local:
-                try:
-                    if os.path.exists(dest_path) and os.path.getsize(dest_path) == 0:
-                        os.unlink(dest_path)
-                except Exception:
-                    pass
+            try:
+                if os.path.exists(dest_path):
+                    os.unlink(dest_path)
+            except Exception:
+                pass
             if resp is not None and resp.prepared:
                 return resp
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -2637,7 +2979,9 @@ class LocalAppServer:
         deleted = await asyncio.to_thread(self.db.delete_room_history, user["id"], lid, days_arg)
         deleted_recordings = {"recordings": 0, "freed_bytes": 0}
         if days_arg is None and delete_recs_flag:
-            deleted_recordings = await asyncio.to_thread(self.db.delete_room_recordings, user["id"], lid)
+            deleted_recordings = await asyncio.to_thread(
+                self.db.delete_room_recordings, user["id"], lid, self.desktop_mode
+            )
 
         removed_recent = False
         if days_arg is None and remove_recent:
@@ -2757,7 +3101,28 @@ class LocalAppServer:
 
     # ---------- Admin Management Handlers ----------
 
+    async def _proxy_cloud_admin(self, request: web.Request) -> web.Response:
+        assert self.cloud_auth is not None
+        self._require_admin(request)
+        token = self._extract_request_token(request, allow_saved_fallback=False)
+        raw_body = await request.read() if request.can_read_body else None
+        status, data = await asyncio.to_thread(
+            self.cloud_auth.proxy_request,
+            request.method,
+            request.path,
+            token,
+            raw_body if raw_body else None,
+            request.query_string,
+        )
+        resp = web.json_response(data, status=status)
+        if status == 401:
+            await self._revoke_desktop_session(token, "管理员登录态已失效，请重新登录")
+            resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+        return resp
+
     async def _handle_admin_overview(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         stats = await asyncio.to_thread(self.db.get_admin_stats)
         with self._tenants_lock:
@@ -2780,6 +3145,8 @@ class LocalAppServer:
         return web.json_response({"ok": True, "stats": stats, "tiers": TIER_CONFIG})
 
     async def _handle_admin_list_users(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         users = await asyncio.to_thread(self.db.list_users_admin)
         with self._tenants_lock:
@@ -2803,6 +3170,8 @@ class LocalAppServer:
         return web.json_response({"ok": True, "users": users, "tiers": TIER_CONFIG})
 
     async def _handle_admin_update_user(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         admin = self._require_admin(request)
         try:
             target_uid = int(request.match_info["user_id"])
@@ -2825,6 +3194,8 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_admin_reset_password(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         try:
             target_uid = int(request.match_info["user_id"])
@@ -2838,6 +3209,8 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_admin_delete_user(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         admin = self._require_admin(request)
         try:
             target_uid = int(request.match_info["user_id"])
@@ -2851,11 +3224,15 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_admin_list_invites(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         codes = await asyncio.to_thread(self.db.list_invite_codes)
         return web.json_response({"ok": True, "invites": codes})
 
     async def _handle_admin_create_invites(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         admin = self._require_admin(request)
         try:
             body = await request.json()
@@ -2873,6 +3250,8 @@ class LocalAppServer:
         return web.json_response({"ok": True, "created": codes, "invites": self.db.list_invite_codes()})
 
     async def _handle_admin_toggle_invite(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         try:
             cid = int(request.match_info["code_id"])
@@ -2883,6 +3262,8 @@ class LocalAppServer:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_admin_delete_invite(self, request: web.Request) -> web.Response:
+        if self.cloud_auth is not None:
+            return await self._proxy_cloud_admin(request)
         self._require_admin(request)
         try:
             cid = int(request.match_info["code_id"])

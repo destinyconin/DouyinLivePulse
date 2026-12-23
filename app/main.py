@@ -16,9 +16,40 @@ from pathlib import Path
 from loguru import logger
 
 from app import APP_NAME, APP_TITLE, APP_VERSION
-from app.config import ConfigManager
-from app.paths import get_data_dir, get_logs_dir, get_resource_path, get_writable_data_root
+from app.paths import (
+    get_data_dir,
+    get_logs_dir,
+    get_resource_path,
+    get_writable_data_root,
+    is_valid_ffmpeg_path,
+    win32_reveal_file,
+)
 from app.web_server import LocalAppServer, win32_set_topmost
+
+ALLOWED_VIDEO_EXTS = {".mp4", ".ts", ".flv", ".mkv"}
+
+
+def _acquire_single_instance_mutex(window_title: str):
+    """Prevent launching duplicate desktop instances on Windows; focus existing window if already open."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\DouyinLivePulse_Desktop_Mutex_v5")
+        if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.FindWindowW(None, window_title)
+                if hwnd:
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            kernel32.CloseHandle(handle)
+            return False
+        return handle
+    except Exception:
+        return None
 
 
 def _configure_logging(verbose: bool = False) -> None:
@@ -51,13 +82,58 @@ def _set_windows_app_id() -> None:
 class DesktopApi:
     """Bridge exposed to window.pywebview.api inside WebView2."""
 
-    LOGIN_COOKIE_KEYS = {"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "uid_tt_ss"}
+    LOGIN_COOKIE_KEYS = {"sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss"}
 
     def __init__(self, server: LocalAppServer) -> None:
         self._server = server
         self._window = None
         self._login_win = None
         self._login_stop = None
+        self._login_platform = "douyin"
+        self._login_bound_uid: int | None = None
+        self._login_captured = False
+
+    def close_login_window(self) -> None:
+        """Forcibly close any active built-in login window (called on logout / account switch / revocation)."""
+        if self._login_stop is not None:
+            try:
+                self._login_stop.set()
+            except Exception:
+                pass
+        win = self._login_win
+        self._login_win = None
+        self._login_bound_uid = None
+        self._login_captured = False
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _validate_user_video_path(self, tenant, raw_path: str) -> Path:
+        raw = str(raw_path or "").strip()
+        if not raw or raw.startswith("\\\\") or raw.startswith("//"):
+            raise ValueError("文件路径无效或不允许访问网络共享路径")
+        p = Path(raw).expanduser().resolve()
+        if not p.is_file():
+            # Live MP4 recording staging file fallback
+            staging = p.with_suffix(".recording.ts")
+            if staging.is_file():
+                p = staging
+            else:
+                raise FileNotFoundError("磁盘视频文件不存在")
+        if p.suffix.lower() not in ALLOWED_VIDEO_EXTS:
+            raise PermissionError("出于安全限制，仅允许打开本地录制视频文件 (.mp4/.ts/.flv/.mkv)")
+        allowed_dirs = set(self._server.db.list_user_recording_dirs(tenant.user_id))
+        save_dir = str(tenant.config.get_recorder_config().get("save_dir") or "").strip()
+        if save_dir:
+            try:
+                allowed_dirs.add(Path(save_dir).resolve())
+            except Exception:
+                pass
+        if not any(p.parent == d or d in p.parents for d in allowed_dirs):
+            raise PermissionError("该文件不属于当前账号的录制目录，拒绝访问")
+        return p
 
     def attach_window(self, window) -> None:
         self._window = window
@@ -91,7 +167,7 @@ class DesktopApi:
     def _tenant(self):
         t = self._server.get_desktop_tenant()
         if t is None:
-            raise RuntimeError("本地账号未就绪")
+            raise RuntimeError("请先登录账号后再使用此功能")
         return t
 
     def _save_captured_cookie(
@@ -123,41 +199,39 @@ class DesktopApi:
         return payload
 
     def auto_fetch_cookie_login(self, live_id: str = "", platform: str = "douyin") -> dict:
-        """Open a built-in Edge WebView2 Douyin/TikTok login window and auto-capture full Cookies."""
+        """Open a built-in isolated WebView2 Douyin/TikTok login window and auto-capture full Cookies."""
         import threading
         import webview
 
+        try:
+            tenant = self._tenant()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        bound_uid = int(tenant.user_id)
+
         plat = "tiktok" if str(platform or "").lower() == "tiktok" else "douyin"
         if self._login_win is not None:
-            prev_plat = getattr(self, "_login_platform", "douyin")
-            if prev_plat == plat:
+            if self._login_platform == plat and self._login_bound_uid == bound_uid:
                 try:
                     self._login_win.restore()
                 except Exception:
                     pass
                 return {"ok": True, "status": "already_open", "platform": plat}
-            try:
-                if self._login_stop:
-                    self._login_stop.set()
-                self._login_win.destroy()
-            except Exception:
-                pass
-            self._login_win = None
+            self.close_login_window()
 
         clean_id = str(live_id or "").strip()
         if plat == "tiktok":
             target_url = "https://www.tiktok.com/login"
             win_title = "登录 TikTok · 自动获取 Cookie（登录成功后自动捕获）"
-            login_keys = {"sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss"}
         else:
             target_url = f"https://live.douyin.com/{clean_id}" if (clean_id and clean_id.isdigit()) else "https://live.douyin.com/"
             win_title = "登录抖音 · 自动获取 Cookie（登录成功后自动捕获）"
-            login_keys = self.LOGIN_COOKIE_KEYS
 
         stop_evt = threading.Event()
         self._login_stop = stop_evt
         self._login_platform = plat
-        captured_flag = {"done": False}
+        self._login_bound_uid = bound_uid
+        self._login_captured = False
 
         login_win = webview.create_window(
             title=win_title,
@@ -172,7 +246,8 @@ class DesktopApi:
             stop_evt.set()
             if self._login_win is login_win:
                 self._login_win = None
-            if not captured_flag["done"]:
+                self._login_bound_uid = None
+            if not self._login_captured:
                 self._server.notify_cookie_event({"status": "closed", "platform": plat})
 
         login_win.events.closed += _on_login_closed
@@ -183,8 +258,13 @@ class DesktopApi:
                 return
             while not stop_evt.is_set():
                 try:
+                    cur_t = self._server.get_desktop_tenant()
+                    if cur_t is None or int(cur_t.user_id) != bound_uid:
+                        # Account logged out or switched -> abort immediately without leaking Cookie!
+                        self.close_login_window()
+                        return
                     merged, cookie_str = self._extract_cookies_from_window(login_win)
-                    has_login = any(merged.get(k) for k in login_keys)
+                    has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
                     if has_login and cookie_str:
                         stop_evt.wait(1.2)
                         try:
@@ -193,9 +273,13 @@ class DesktopApi:
                                 merged, cookie_str = merged2, cookie_str2
                         except Exception:
                             pass
-                        captured_flag["done"] = True
+                        cur_t2 = self._server.get_desktop_tenant()
+                        if cur_t2 is None or int(cur_t2.user_id) != bound_uid:
+                            self.close_login_window()
+                            return
                         self._save_captured_cookie(merged, cookie_str, is_logged_in=True, platform=plat)
-                        logger.info(f"内置登录自动捕获 {plat} Cookie 成功（共 {len(merged)} 个字段）")
+                        self._login_captured = True
+                        logger.info(f"内置登录自动捕获 {plat} Cookie 成功（uid={bound_uid}，共 {len(merged)} 个字段）")
                         try:
                             login_win.destroy()
                         except Exception:
@@ -213,7 +297,11 @@ class DesktopApi:
         if win is None:
             return {"ok": False, "error": "当前未打开内置登录窗口"}
         try:
-            plat = getattr(self, "_login_platform", "douyin")
+            tenant = self._tenant()
+            if self._login_bound_uid is not None and int(tenant.user_id) != int(self._login_bound_uid):
+                self.close_login_window()
+                return {"ok": False, "error": "账号已切换，请重新打开内置登录窗口"}
+            plat = self._login_platform
             merged, cookie_str = self._extract_cookies_from_window(win)
             if not cookie_str:
                 return {"ok": False, "error": "暂未读取到 Cookie，请等待页面加载完成"}
@@ -221,6 +309,7 @@ class DesktopApi:
             if self._login_stop:
                 self._login_stop.set()
             payload = self._save_captured_cookie(merged, cookie_str, is_logged_in=has_login, platform=plat)
+            self._login_captured = True
             try:
                 win.destroy()
             except Exception:
@@ -230,9 +319,15 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
 
     def open_data_dir(self) -> dict:
-        """Open the writable local data folder in Windows Explorer."""
+        """Open local recordings/logs folder safely (requires active login)."""
         try:
-            d = get_writable_data_root()
+            tenant = self._tenant()
+            user = self._server.db.get_user_by_id(tenant.user_id) or {}
+            # In cloud-auth mode, open logs dir for non-admins so .cloud_session / full DB stay out of sight
+            if self._server.cloud_auth is not None and user.get("role") != "admin":
+                d = get_logs_dir()
+            else:
+                d = get_writable_data_root()
             if sys.platform == "win32":
                 import os
                 os.startfile(str(d))
@@ -243,10 +338,19 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
 
     def open_recordings_folder(self, folder: str = "") -> dict:
-        """Open the active local recordings folder in Windows Explorer."""
+        """Open the authenticated user's local recordings folder in Windows Explorer."""
         try:
-            target = str(folder or "").strip() or self._tenant().config.get_recorder_config().get("save_dir", "")
-            p = Path(target).expanduser()
+            tenant = self._tenant()
+            default_dir = tenant.config.get_recorder_config().get("save_dir", "")
+            cand = str(folder or "").strip()
+            if cand:
+                if cand.startswith("\\\\") or cand.startswith("//"):
+                    return {"ok": False, "error": "不支持打开网络共享 UNC 路径"}
+                p = Path(cand).expanduser().resolve()
+                if not p.is_dir():
+                    p = Path(default_dir).expanduser().resolve()
+            else:
+                p = Path(default_dir).expanduser().resolve()
             p.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
                 import os
@@ -258,28 +362,20 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
 
     def reveal_file(self, file_path: str) -> dict:
-        """Open Windows Explorer and highlight the exact video/clip file."""
+        """Open OS file manager and highlight the exact video/clip file (strictly scoped to user recordings)."""
         try:
-            import subprocess
-            p = Path(str(file_path or "")).expanduser().resolve()
-            if not p.exists():
-                return {"ok": False, "error": "磁盘文件不存在"}
-            if sys.platform == "win32":
-                subprocess.Popen(["explorer", "/select,", str(p)])
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R", str(p)])
-            else:
-                webbrowser.open(p.parent.as_uri())
+            tenant = self._tenant()
+            p = self._validate_user_video_path(tenant, file_path)
+            win32_reveal_file(p)
             return {"ok": True, "path": str(p)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def open_file_external(self, file_path: str) -> dict:
-        """Play a recorded video using the user's default OS media player (PotPlayer/VLC/Windows Media Player)."""
+        """Play a recorded video using default OS media player (strictly video files inside user recording dirs)."""
         try:
-            p = Path(str(file_path or "")).expanduser().resolve()
-            if not p.is_file():
-                return {"ok": False, "error": "磁盘视频文件不存在"}
+            tenant = self._tenant()
+            p = self._validate_user_video_path(tenant, file_path)
             if sys.platform == "win32":
                 import os
                 os.startfile(str(p))
@@ -293,16 +389,17 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
 
     def pick_folder_dialog(self, initial_dir: str = "") -> dict:
-        """Open native OS folder picker without modifying global config (used for per-room or pre-record prompt)."""
+        """Open native OS folder picker without modifying global config (requires active login)."""
         if self._window is None:
             return {"ok": False, "error": "window_unavailable"}
         import webview
         try:
+            tenant = self._tenant()
             dialog_type = getattr(webview, "FileDialog", None)
             folder_mode = dialog_type.FOLDER if dialog_type else webview.FOLDER_DIALOG
             init_d = str(initial_dir or "").strip()
             if not init_d or not Path(init_d).is_dir():
-                init_d = self._tenant().config.get_recorder_config().get("save_dir", "")
+                init_d = tenant.config.get_recorder_config().get("save_dir", "")
             kwargs = {"directory": init_d} if init_d and Path(init_d).is_dir() else {}
             target = self._window.create_file_dialog(folder_mode, **kwargs)
             if not target:
@@ -331,16 +428,19 @@ class DesktopApi:
             return {"ok": False, "error": "window_unavailable"}
         import webview
         try:
+            tenant = self._tenant()
             dialog_type = getattr(webview, "FileDialog", None)
             open_mode = dialog_type.OPEN if dialog_type else webview.OPEN_DIALOG
             target = self._window.create_file_dialog(
                 open_mode,
-                file_types=("FFmpeg 可执行程序 (ffmpeg.exe;*.exe)", "All files (*.*)"),
+                file_types=("FFmpeg 可执行程序 (ffmpeg.exe)", "All files (*.*)"),
             )
             if not target:
                 return {"ok": False, "cancelled": True}
             path_str = target[0] if isinstance(target, (list, tuple)) else str(target)
-            cfg = self._tenant().config.update({"recorder": {"ffmpeg_path": path_str}})
+            if not is_valid_ffmpeg_path(path_str):
+                return {"ok": False, "error": "请选择有效的 ffmpeg.exe 可执行文件"}
+            cfg = tenant.config.update({"recorder": {"ffmpeg_path": path_str}})
             self._server.notify_config_updated(cfg)
             return {"ok": True, "path": path_str, "config": cfg}
         except Exception as exc:
@@ -439,20 +539,26 @@ class DesktopApi:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=APP_TITLE)
-    parser.add_argument("--server-only", action="store_true", help="仅启动本地 Web 服务（用于浏览器调试）")
+    parser.add_argument("--server-only", action="store_true", help="仅启动本地 Web 服务（用于浏览器调试或 VPS 服务端）")
     parser.add_argument("--port", type=int, default=0, help="指定本地服务端口（默认自动分配）")
+    parser.add_argument("--cloud-auth-url", type=str, default=None, help="桌面版云端用户认证服务器地址（默认 https://wuliao.xxbot.org）")
     parser.add_argument("--debug", action="store_true", help="开启 WebView DevTools 与详细日志")
     args = parser.parse_args(argv)
 
     _configure_logging(verbose=args.debug)
     _set_windows_app_id()
 
-    config = ConfigManager()
+    mutex_handle = None
+    if not args.server_only:
+        mutex_handle = _acquire_single_instance_mutex(APP_TITLE)
+        if mutex_handle is False:
+            return 0
+
     server = LocalAppServer(
-        config=config,
         port=args.port,
         window_title=APP_TITLE,
         desktop_mode=not args.server_only,
+        cloud_auth_url=args.cloud_auth_url,
     )
     url = server.start()
 
@@ -496,7 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     import webview
 
     api = DesktopApi(server)
-    bg_color = "#1E222B" if config.snapshot().get("theme") == "dark" else "#E6ECF4"
+    server.set_on_desktop_logout_hook(api.close_login_window)
+    bg_color = "#1E222B" if server.db.get_latest_theme() == "dark" else "#FAF9F5"
     win_w, win_h = 1400, 900
     if sys.platform == "win32":
         try:
@@ -527,7 +634,10 @@ def main(argv: list[str] | None = None) -> int:
             if tenant is None:
                 return True
             rooms = tenant.manager.get_all_summaries()
-            rec_cnt = sum(1 for r in rooms if (r.get("recording") or {}).get("recording"))
+            rec_cnt = sum(
+                1 for r in rooms
+                if (r.get("recording") or {}).get("recording") or (r.get("recording") or {}).get("finalizing")
+            )
             mon_cnt = sum(1 for r in rooms if r.get("running"))
             if rec_cnt <= 0 and mon_cnt <= 0:
                 return True

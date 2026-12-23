@@ -1125,7 +1125,8 @@ class RoomMonitorSession:
             if self.recorder.is_recording():
                 return {"ok": True, "already_recording": True, "status": self.recorder.status()}
             if self._db and self._user_id is not None:
-                quota = self._db.get_user_recording_quota(self._user_id)
+                is_desk = bool(getattr(self.config, "desktop_mode", False))
+                quota = self._db.get_user_recording_quota(self._user_id, unlimited_local=is_desk)
                 if not quota.get("allowed"):
                     return {
                         "ok": False,

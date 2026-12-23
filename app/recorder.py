@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from app.paths import detect_ffmpeg_binary, get_default_recordings_dir
+from app.paths import detect_ffmpeg_binary, detect_ffprobe_binary, get_default_recordings_dir
 
 QUALITY_PRIORITY: dict[str, tuple[str, ...]] = {
     "FULL_HD1": ("FULL_HD1", "ORIGIN", "HD1", "SD1", "SD2"),
@@ -35,7 +35,7 @@ USER_AGENT = (
 
 
 def _sanitize_filename(text: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(text or "")).strip(" ._")
+    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|\r\n\t]+', "_", str(text or "")).strip(" ._")
     return cleaned[:40] or "douyin_live"
 
 
@@ -157,6 +157,9 @@ class FFmpegRecorder:
         with self._lock:
             if self.is_recording():
                 return {"ok": True, "already_recording": True, "status": self.status()}
+            if self.is_finalizing():
+                self._last_error = "上一场录制正在无损封装为 MP4，请稍候片刻再开启新录制"
+                return {"ok": False, "error": self._last_error}
 
             binary = detect_ffmpeg_binary(ffmpeg_path)
             if not binary:
@@ -169,7 +172,15 @@ class FFmpegRecorder:
                 return {"ok": False, "error": self._last_error}
 
             out_dir = Path(save_dir.strip()) if (save_dir and save_dir.strip()) else get_default_recordings_dir()
-            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                probe = out_dir / ".dlp_rec_probe"
+                probe.touch(exist_ok=True)
+                probe.unlink(missing_ok=True)
+            except OSError as exc:
+                self._last_error = f"录制保存文件夹不可写或磁盘未就绪（{out_dir}）：{exc}"
+                logger.error(f"[{self.live_id}] {self._last_error}")
+                return {"ok": False, "error": self._last_error}
 
             ext = fmt.lower() if fmt and fmt.lower() in ("mp4", "ts", "flv") else "mp4"
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -266,16 +277,18 @@ class FFmpegRecorder:
 
     @staticmethod
     def _detect_video_codec(binary: str, media_path: Path) -> str:
-        """Detect primary video codec (h264 / hevc) via ffprobe next to ffmpeg."""
-        ffprobe = str(Path(binary).with_name("ffprobe.exe" if sys.platform == "win32" else "ffprobe"))
-        if not Path(ffprobe).is_file():
-            ffprobe = "ffprobe"
+        """Detect primary video codec (h264 / hevc) via ffprobe without flashing a console window on Windows."""
+        ffprobe = detect_ffprobe_binary(binary)
+        if not ffprobe:
+            return "h264"
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         try:
             proc = subprocess.run(
                 [ffprobe, "-v", "quiet", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", str(media_path)],
                 capture_output=True,
                 text=True,
                 timeout=10,
+                creationflags=creation_flags,
             )
             return (proc.stdout or "").strip().lower()
         except Exception:
@@ -389,8 +402,9 @@ class FFmpegRecorder:
             if self._proc is proc:
                 self._proc = None
                 self._active_rec_id = None
-            self._recording_path = None
-            self._output_path = final_file
+            if self._output_path == out_file:
+                self._recording_path = None
+                self._output_path = final_file
             size = final_file.stat().st_size if final_file.is_file() else 0
             dur_sec = max(1, int(time.time() - started_ts)) if started_ts else 0
             if size > 0:
@@ -485,6 +499,7 @@ class FFmpegRecorder:
             dur = int(time.time() - self._started_at) if (active and self._started_at) else 0
             return {
                 "recording": active,
+                "finalizing": (not active) and self.is_finalizing(),
                 "rec_id": self._active_rec_id if active else None,
                 "duration_sec": dur,
                 "size_bytes": size,

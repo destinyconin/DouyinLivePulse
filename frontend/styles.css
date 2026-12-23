@@ -1406,6 +1406,10 @@ textarea { resize: vertical; }
   background: rgba(255, 255, 255, 0.24);
   color: #FFFFFF;
 }
+@keyframes pulseRec {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.65; transform: scale(1.06); }
+}
 .mwb-badge.live-pulse {
   background: var(--danger);
   color: #FFFFFF;

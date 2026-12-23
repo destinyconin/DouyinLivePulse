@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.9.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.0.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -24,7 +24,7 @@
           <img src="/assets/logo.svg" alt="logo" />
         </div>
         <h1>抖韵直播看板</h1>
-        <p class="auth-subtitle">多房间抖音直播实时监控 · 精准音浪与送礼统计 · 24h 后台定时录制</p>
+        <p class="auth-subtitle" id="authSubtitle">多房间抖音直播实时监控 · 精准音浪与送礼统计 · 24h 后台定时录制</p>
       </div>
 
       <div class="auth-tabs">
@@ -67,7 +67,7 @@
       </form>
 
       <div class="auth-foot">
-        <span>数据独立隔离 · 关掉网页后台依然定时监控与录制</span>
+        <span id="authFootNote">数据独立隔离 · 关掉网页后台依然定时监控与录制</span>
       </div>
     </div>
   </div>
@@ -83,7 +83,7 @@
           <img src="/assets/logo.svg" alt="logo" class="cl-brand-icon" />
           <div class="cl-brand-text">
             <span class="cl-brand-title">抖韵看板</span>
-            <span class="cl-brand-ver" id="appVersion">v2.0</span>
+            <span class="cl-brand-ver" id="appVersion">v5.0.0</span>
           </div>
         </div>
         <button class="icon-btn mobile-close-btn" id="closeSidebarBtn" aria-label="关闭导航">✕</button>
@@ -185,6 +185,7 @@
             <label class="opt-row"><span>自动重连</span><input type="checkbox" data-option="auto_reconnect" checked /></label>
             <label class="opt-row"><span>底层省流</span><input type="checkbox" data-option="deep_mute" /></label>
             <label class="opt-row"><span>紧凑行距</span><input type="checkbox" data-option="compact_rows" /></label>
+            <label class="opt-row" title="抖音默认直连不走系统代理；如访问 TikTok 或需要代理请开启"><span>系统代理</span><input type="checkbox" data-option="use_system_proxy" /></label>
           </div>
         </div>
       </nav>
@@ -1761,7 +1762,7 @@
         <div class="page-head">
           <div>
             <h2>管理员控制台</h2>
-            <p class="sub-text">管理平台用户、会员等级配额、账号启停、密码重置与邀请码发放。</p>
+            <p class="sub-text" id="adminPageSub">管理平台用户、会员等级配额、账号启停、密码重置与邀请码发放。</p>
           </div>
           <button class="btn btn-secondary btn-sm" id="adminRefreshBtn">刷新全部数据</button>
         </div>
@@ -1995,7 +1996,7 @@
       <div class="modal-head">
         <div>
           <h3>双平台账号登录 &amp; Cookie 配置</h3>
-          <p class="sub-text">抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。</p>
+          <p class="sub-text" id="cookieModalSub">抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。</p>
         </div>
         <button class="icon-btn" id="closeCookieModalBtn">✕</button>
       </div>
@@ -2369,6 +2370,6 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=4.9.0"></script>
+  <script src="/static/app.js?v=5.0.0"></script>
 </body>
 </html>

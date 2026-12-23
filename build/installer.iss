@@ -1,13 +1,13 @@
 ; ============================================================================
 ; Inno Setup 6 Installer Script — 抖韵直播看板 (Douyin Live Pulse)
-; Builds: release\DouyinLivePulse_Setup_v4.9.0.exe
-; Override version from CLI/CI: iscc /DMyAppVersion=4.9.0 build\installer.iss
+; Builds: release\DouyinLivePulse_Setup_v5.0.0.exe
+; Override version from CLI/CI: iscc /DMyAppVersion=5.0.0 build\installer.iss
 ; ============================================================================
 
 #define MyAppName "抖韵直播看板"
 #define MyAppEnName "DouyinLivePulse"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.9.0"
+  #define MyAppVersion "5.0.0"
 #endif
 #define MyAppPublisher "Douyin Live Pulse"
 #define MyAppExeName "DouyinLivePulse.exe"
@@ -41,6 +41,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式 / Create a desktop shortcut"; GroupDescription: "附加任务 / Additional tasks:"
 
+[InstallDelete]
+; Clean stale PyInstaller _internal binaries/DLLs on upgrade over an older installation
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\dist\DouyinLivePulse\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -54,3 +58,5 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName} / Lau
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\{#MyAppEnName}\webview_cache"
+Type: filesandordirs; Name: "{localappdata}\{#MyAppEnName}\logs"
+Type: files; Name: "{localappdata}\{#MyAppEnName}\.cloud_session"

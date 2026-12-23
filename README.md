@@ -1,6 +1,15 @@
-# 抖韵直播看板 · Douyin Live Pulse (v4.9.0)
+# 抖韵直播看板 · Douyin Live Pulse (v5.0.0)
 
 多租户云端版 + Windows 桌面版 **抖音 + TikTok 双平台** 直播全维度运营洞察、**抖音多维商品榜单中心（24h热卖榜 / 商品销量榜 / 商品搜索榜 / 实时带货直播间榜 / 官方种草榜）**、**手机扫码一键登录获取双平台隔离 Cookie**、**直播小黄车 & 本地生活团购卖货看板（含 HEIC 自动转码与单价校准）**、**商品链接分析**、**实时 PK 战况与多人团战精准计分**、**短视频与受众画像分析**、**抖音三大实时热度排行榜**、7 天历史数据分析与 24h 后台抗花屏 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体 + 移动端 PWA 优化）。
+
+## v5.0.0 桌面端「云端账号验证 + 本地全量数据」混合架构与全项目安全加固
+
+- **云端统一用户体系 + 本地数据独享**
+  - 本地安装 Windows `.exe` 后启动自动呈现登录 / 邀请码注册门禁，直连本 VPS (`https://wuliao.xxbot.org`) 完成账号验证、邀请码注册、修改密码、退出切号及管理员用户/邀请码管理；
+  - 实时监控、多房总览、近一周数据、PK 数据查询、短视频分析、抖音实时榜单、商品榜单、商品链接分析、我的录制、Cookie、录制偏好、工具环境等全部业务数据严格按账号隔离保存在本机，本地录屏不限云端存储配额。
+- **全项目深度审计修复（安全 / 稳定性 / 录制 / 打包）**
+  - 新增本地 `Host`/`Origin`/`Content-Type` CSRF & CSWSH 防护中间件、`DesktopApi` 全方法鉴权与视频目录越权校验、跨账号切换彻底状态清空与 VPS 5xx 宽限防误踢；
+  - 修复外接盘拔出误删录像记录、自定义 `ffmpeg_path` 联动失效、重启不恢复监控与 20 间截断、MP4 录制中定位/体积显示、`ffprobe` 闪黑框、Windows 空格/逗号路径定位、单实例防多开与冻结 `.exe` CI 真实运行冒烟测试。
 
 ## v4.9.0 Windows 本地桌面版原生体验全面重构
 
@@ -46,7 +55,7 @@
 
 ## Windows 桌面端下载 / 本地打包
 
-- **直接下载安装包**：前往本仓库 [Releases](https://github.com/destinyconin/DouyinLivePulse/releases) 下载最新 `DouyinLivePulse_Setup_v4.9.0.exe` 双击安装即可（支持自由选择本地录像保存文件夹、内置一键自动部署 FFmpeg 与防误关保护）。
+- **直接下载安装包**：前往本仓库 [Releases](https://github.com/destinyconin/DouyinLivePulse/releases) 下载最新 `DouyinLivePulse_Setup_v5.0.0.exe` 双击安装即可（云端邀请码注册/登录，业务数据与录像全部本地保存，内置一键部署 FFmpeg）。
 - **Windows 本地自行构建 `.exe`**：
   ```powershell
   pip install -r requirements.txt tzdata pyinstaller

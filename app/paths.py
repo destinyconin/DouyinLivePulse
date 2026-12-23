@@ -96,13 +96,66 @@ def _exe(name: str) -> str:
     return f"{name}.exe" if sys.platform == "win32" else name
 
 
+def is_valid_ffmpeg_path(raw: str) -> bool:
+    """Validate custom ffmpeg_path so arbitrary executables cannot be injected."""
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    p = Path(s)
+    fname = _exe("ffmpeg").lower()
+    if p.is_dir():
+        return (p / fname).is_file() or (p / "bin" / fname).is_file()
+    return p.name.lower() in ("ffmpeg", "ffmpeg.exe") and p.is_file()
+
+
+def win32_reveal_file(path: Path) -> None:
+    """Open OS file manager and highlight the exact file (handles spaces, commas & CJK on Windows)."""
+    import subprocess
+    p = Path(path).resolve()
+    if sys.platform == "win32":
+        norm = os.path.normpath(str(p))
+        try:
+            import ctypes
+            shell32 = ctypes.windll.shell32
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitialize(None)
+            try:
+                shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+                shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+                shell32.SHOpenFolderAndSelectItems.argtypes = [
+                    ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong,
+                ]
+                shell32.ILFree.argtypes = [ctypes.c_void_p]
+                pidl = shell32.ILCreateFromPathW(norm)
+                if pidl:
+                    try:
+                        hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                        if hr == 0:
+                            return
+                    finally:
+                        shell32.ILFree(pidl)
+            finally:
+                ole32.CoUninitialize()
+        except Exception:
+            pass
+        subprocess.Popen(f'explorer.exe /select,"{norm}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(p)])
+    else:
+        subprocess.Popen(["xdg-open", str(p.parent)])
+
+
 def detect_ffmpeg_binary(preferred: str = "") -> str:
     """Locate ffmpeg binary from user config, auto-deployed tools dir, bundle, PATH, or common install dirs."""
     fname = _exe("ffmpeg")
     tools = get_tools_dir()
     candidates: list[Path] = []
     if preferred and preferred.strip():
-        candidates.append(Path(preferred.strip()))
+        pref_p = Path(preferred.strip())
+        if pref_p.is_dir():
+            candidates.extend([pref_p / fname, pref_p / "bin" / fname])
+        elif pref_p.name.lower() in ("ffmpeg", "ffmpeg.exe"):
+            candidates.append(pref_p)
     candidates.extend([
         tools / "ffmpeg" / "bin" / fname,
         tools / "ffmpeg" / fname,

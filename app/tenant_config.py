@@ -17,7 +17,7 @@ from app.config import (
     normalize_room_task,
 )
 from app.database import Database
-from app.paths import detect_ffmpeg_binary, get_default_recordings_dir
+from app.paths import detect_ffmpeg_binary, get_default_recordings_dir, is_valid_ffmpeg_path
 
 
 class UserConfigManager:
@@ -114,12 +114,25 @@ class UserConfigManager:
                     safe_patch["recorder"].pop("ffmpeg_path", None)
                     safe_patch["recorder"].pop("ask_dir_before_record", None)
                 else:
+                    if "ffmpeg_path" in safe_patch["recorder"]:
+                        raw_ff = str(safe_patch["recorder"].get("ffmpeg_path") or "").strip()
+                        if raw_ff and not is_valid_ffmpeg_path(raw_ff):
+                            raise ValueError("自定义 FFmpeg 路径无效：必须指向存在的 ffmpeg.exe 文件或包含它的目录")
+                        safe_patch["recorder"]["ffmpeg_path"] = raw_ff
                     if "save_dir" in safe_patch["recorder"]:
                         raw_sd = str(safe_patch["recorder"].get("save_dir") or "").strip()
                         if raw_sd:
-                            p = Path(raw_sd).expanduser()
-                            p.mkdir(parents=True, exist_ok=True)
-                            safe_patch["recorder"]["save_dir"] = str(p.resolve())
+                            if raw_sd.startswith("\\\\") or raw_sd.startswith("//"):
+                                raise ValueError("暂不支持网络共享 UNC 路径作为默认录制目录，请选择本地磁盘文件夹")
+                            try:
+                                p = Path(raw_sd).expanduser()
+                                p.mkdir(parents=True, exist_ok=True)
+                                probe = p / ".dlp_write_probe"
+                                probe.touch(exist_ok=True)
+                                probe.unlink(missing_ok=True)
+                                safe_patch["recorder"]["save_dir"] = str(p.resolve())
+                            except OSError as exc:
+                                raise ValueError(f"所选录制保存目录不可写或磁盘未就绪（{exc}），请重新选择本地文件夹") from exc
                         else:
                             safe_patch["recorder"]["save_dir"] = str(get_default_recordings_dir().resolve())
             ConfigManager._merge_into(self._data, safe_patch)

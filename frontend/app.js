@@ -122,6 +122,8 @@
     toolsBannerDismissed: false,
     toolsPollTimer: null,
     desktopMode: false,
+    cloudAuth: false,
+    cloudAuthUrl: "",
     desktopStorage: null,
     onTop: false,
     lastSavedClipPath: "",
@@ -192,6 +194,16 @@
     setTimeout(() => el.remove(), 3400);
   }
 
+  function triggerDownloadUrl(url) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
   async function apiReq(url, opts = {}) {
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
@@ -233,9 +245,71 @@
       clearTimeout(state.wsRetryTimer);
       state.wsRetryTimer = null;
     }
+    stopToolsPolling();
+    if (state.qrPollTimer) { clearTimeout(state.qrPollTimer); state.qrPollTimer = null; }
+    if (state.qrCountdownTimer) { clearInterval(state.qrCountdownTimer); state.qrCountdownTimer = null; }
+    state.qrSessionId = "";
+    state.qrPlatform = "";
+    if (state.fastDlAbort) {
+      try { state.fastDlAbort.abort(); } catch (_) {}
+      state.fastDlAbort = null;
+    }
+    // Close all open modals & stop any playing video so nothing bleeds across account switches
+    document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    const vEl = $("videoPlayerEl");
+    if (vEl) {
+      try { vEl.pause(); vEl.removeAttribute("src"); vEl.load(); } catch (_) {}
+    }
+    state.playingRecId = null;
+    state.lastSavedClipPath = "";
     state.user = null;
+    state.quota = null;
+    state.rooms = [];
+    state.activeRoomId = "";
+    state.active = null;
+    state.events = [];
+    state.pendingEvents = [];
+    state.toolsStatus = null;
+    state.toolsJobs = {};
+    state.desktopStorage = null;
+    state.historyRooms = [];
+    state.historyData = null;
+    state.pkqData = null;
+    state.pkDetailData = null;
+    state.svReport = null;
+    state.svReports = [];
+    state.prodReport = null;
+    state.prodReports = [];
+    state.adminUsers = [];
+    state.adminInvites = [];
+    state._lastRecState = undefined;
+    saveRoomId("");
+    resetRenderSigs();
+    // Reset back to monitor view & clear sensitive tables / password fields
+    switchView("monitor");
+    if ($("adminUsersBody")) $("adminUsersBody").innerHTML = "";
+    if ($("adminInvitesBody")) $("adminInvitesBody").innerHTML = "";
+    if ($("recordingsTableBody")) $("recordingsTableBody").innerHTML = `<tr><td colspan="8" class="empty-mini">暂无录制视频</td></tr>`;
+    if ($("loginPassword")) $("loginPassword").value = "";
+    if ($("regPassword")) $("regPassword").value = "";
+    if ($("regPassword2")) $("regPassword2").value = "";
     $("appShell").classList.add("hidden");
     $("authOverlay").classList.remove("hidden");
+    applyDesktopAuthOverlayCopy();
+  }
+
+  function applyDesktopAuthOverlayCopy() {
+    const hybrid = Boolean(isDesktopMode() && state.cloudAuth);
+    if ($("authSubtitle")) {
+      $("authSubtitle").textContent = hybrid
+        ? "桌面客户端 · 账号登录与邀请码注册由云端统一验证，监控、录制与配置数据全部保存在本机"
+        : "多房间抖音直播实时监控 · 精准音浪与送礼统计 · 24h 后台定时录制";
+    }
+    if ($("authFootNote")) {
+      $("authFootNote").textContent = hybrid
+        ? "☁ 账号验证连接云端（需管理员邀请码注册）· 💾 所有监控历史、录像与 Cookie 均本地独立保存"
+        : "数据独立隔离 · 关掉网页后台依然定时监控与录制";
+    }
   }
 
   function isDesktopMode() {
@@ -244,10 +318,16 @@
 
   function applyDesktopModeUI() {
     const desk = isDesktopMode();
-    // Hide cloud multi-tenant controls in single-machine Desktop Edition
-    if ($("navAdminBtn")) $("navAdminBtn").classList.toggle("hidden", desk || state.user?.role !== "admin");
-    if ($("changePwdBtn")) $("changePwdBtn").classList.toggle("hidden", desk);
-    if ($("logoutBtn")) $("logoutBtn").classList.toggle("hidden", desk);
+    const hybrid = Boolean(desk && state.cloudAuth);
+    applyDesktopAuthOverlayCopy();
+
+    // In Hybrid Cloud-Auth Desktop mode: KEEP real user account controls (admin panel for admins,
+    // change password, logout/switch account) while keeping ALL local desktop storage & window features!
+    if ($("navAdminBtn")) {
+      $("navAdminBtn").classList.toggle("hidden", state.user?.role !== "admin" || (desk && !hybrid));
+    }
+    if ($("changePwdBtn")) $("changePwdBtn").classList.toggle("hidden", desk && !hybrid);
+    if ($("logoutBtn")) $("logoutBtn").classList.toggle("hidden", desk && !hybrid);
     if ($("desktopPinBtn")) $("desktopPinBtn").classList.toggle("hidden", !(desk && window.pywebview?.api?.toggle_on_top));
     if ($("desktopOpenRecFootBtn")) $("desktopOpenRecFootBtn").classList.toggle("hidden", !desk);
 
@@ -280,6 +360,21 @@
     }
     if ($("clipExportBtn")) {
       $("clipExportBtn").textContent = desk ? "无损切片保存到本地 MP4" : "无损导出切片 MP4";
+    }
+    if ($("cookieModalSub")) {
+      $("cookieModalSub").textContent = desk
+        ? "抖音 (国内版) 与 TikTok (国际版) 完全独立存储在本机，支持内置浏览器窗口一键登录抓 Cookie，互不混淆覆盖。"
+        : "抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。";
+    }
+    if ($("delRoomRecHint")) {
+      $("delRoomRecHint").textContent = desk
+        ? "默认保留已录制的本地视频，勾选后将一并删除本地磁盘文件"
+        : "默认保留已录制视频，勾选后将一并删除磁盘文件并释放配额";
+    }
+    if ($("adminPageSub")) {
+      $("adminPageSub").textContent = hybrid
+        ? `直连云端用户系统 (${state.cloudAuthUrl || "VPS"}) · 管理全局账号、会员等级、启停、重置密码与发放邀请码。`
+        : "管理平台用户、会员等级配额、账号启停、密码重置与邀请码发放。";
     }
     renderDesktopStorageBanner();
   }
@@ -401,7 +496,7 @@
   function renderUserProfile() {
     const u = state.user;
     if (!u) return;
-    if (isDesktopMode()) {
+    if (isDesktopMode() && !state.cloudAuth) {
       $("userAvatar").textContent = "💻";
       $("userNameDisplay").textContent = "本地桌面版";
       const badge = $("userTierBadge");
@@ -434,13 +529,17 @@
     try {
       const res = await fetch("/api/auth/me");
       const data = await res.json();
-      if (typeof data.desktop_mode === "boolean") {
-        state.desktopMode = data.desktop_mode;
-      }
+      if (typeof data.desktop_mode === "boolean") state.desktopMode = data.desktop_mode;
+      if (typeof data.cloud_auth === "boolean") state.cloudAuth = data.cloud_auth;
+      if (data.cloud_auth_url) state.cloudAuthUrl = data.cloud_auth_url;
       if (data.authenticated && data.user) {
         enterAppShell(data.user, data.quota);
       } else {
         enterAuthScreen();
+        if (data.cloud_error) {
+          $("loginError").textContent = data.cloud_error;
+          $("loginError").classList.remove("hidden");
+        }
       }
     } catch (_) {
       enterAuthScreen();
@@ -588,9 +687,9 @@
         if (msg.kind === "init") {
           const d = msg.data;
           if (d.app?.version) $("appVersion").textContent = `v${d.app.version}`;
-          if (typeof d.app?.desktop_mode === "boolean") {
-            state.desktopMode = d.app.desktop_mode;
-          }
+          if (typeof d.app?.desktop_mode === "boolean") state.desktopMode = d.app.desktop_mode;
+          if (typeof d.app?.cloud_auth === "boolean") state.cloudAuth = d.app.cloud_auth;
+          if (d.app?.cloud_auth_url) state.cloudAuthUrl = d.app.cloud_auth_url;
           if (d.user) { state.user = d.user; renderUserProfile(); }
           if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); }
           if (d.config) state.config = d.config;
@@ -680,6 +779,12 @@
           handleToolProgressEvent(msg.data);
         } else if (msg.kind === "cookie_event") {
           handleDesktopCookieEvent(msg.data);
+        } else if (msg.kind === "auth_revoked") {
+          enterAuthScreen();
+          const errMsg = msg.error || "账号登录态已失效或已被管理员停用，请重新登录";
+          $("loginError").textContent = errMsg;
+          $("loginError").classList.remove("hidden");
+          showToast(errMsg, "error");
         }
       } catch (_) {}
     };
@@ -1096,12 +1201,13 @@
 
     const recBtn = $("roomRecordBtn");
     const isRec = Boolean(a.recording?.recording);
-    if (state._lastRecState !== undefined && state._lastRecState !== isRec) {
-      apiGet("/api/auth/me").then((d) => { if (d.quota) { state.quota = d.quota; updateQuotaNavBadge(); } }).catch(() => {});
+    const isFin = Boolean(a.recording?.finalizing);
+    if (state._lastRecState !== undefined && state._lastRecState !== isRec && state.activeView === "recordings") {
+      loadRecordings();
     }
     state._lastRecState = isRec;
-    recBtn.disabled = !isRec && !a.has_stream;
-    recBtn.textContent = isRec ? "停止录制" : "开始录制";
+    recBtn.disabled = isFin || (!isRec && !a.has_stream);
+    recBtn.textContent = isFin ? "封装中..." : (isRec ? "停止录制" : "开始录制");
     recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
 
     $("roomEditTaskBtn").disabled = false;
@@ -2216,12 +2322,7 @@
     grid.querySelectorAll("[data-ov-rec]").forEach((btn) => {
       btn.onclick = async (e) => {
         e.stopPropagation();
-        const lid = btn.dataset.ovRec;
-        const isRec = btn.dataset.rec === "1";
-        try {
-          if (isRec) { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/stop`); showToast(`已保存录制 ${lid}`, "success"); }
-          else { await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/start`); showToast(`已开始录制 ${lid}`, "success"); }
-        } catch (err) { showToast(err.message, "error"); }
+        await toggleRoomRecording(btn.dataset.ovRec, btn.dataset.rec === "1");
       };
     });
   }
@@ -2793,16 +2894,21 @@
     tbody.innerHTML = items
       .map((r) => {
         const isRec = r.status === "recording";
+        const isOffline = Boolean(r.missing || r.status === "offline");
         const stBadge = isRec
           ? `<span class="badge badge-danger">● 录制中</span>`
+          : isOffline
+          ? `<span class="badge badge-warm" title="目标磁盘可能已拔出或文件被移动，重新连接硬盘后刷新即可恢复">⚠ 磁盘未挂载</span>`
           : `<span class="badge badge-success">已完成</span>`;
         const playBtn =
-          !isRec && r.format === "mp4"
+          !isRec && !isOffline && r.format === "mp4"
             ? `<button class="btn btn-secondary btn-xs" data-play="${r.id}" data-title="${escapeHtml(r.anchor_name)}" data-file="${escapeHtml(r.filename)}">${desk ? "▶ 预览/切片" : "播放"}</button>`
             : "";
         let actionBtns = "";
         if (desk) {
-          actionBtns = !isRec
+          actionBtns = isOffline
+            ? `<span class="sub-text" style="font-size:11px">重连硬盘可恢复</span>`
+            : !isRec
             ? `<button class="btn btn-primary btn-xs" data-ext-play="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="使用本机默认播放器（PotPlayer / VLC / 系统播放器）直接播放">🎬 本地播放</button>
                <button class="btn btn-secondary btn-xs" data-reveal="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="打开所在文件夹并高亮选中该视频文件">📂 定位文件</button>`
             : `<button class="btn btn-secondary btn-xs" data-reveal="${r.id}" data-fpath="${escapeHtml(r.file_path || "")}" title="打开正在写入的本地文件夹">📂 打开位置</button>`;
@@ -4709,6 +4815,42 @@
     }
   }
 
+  async function toggleRoomRecording(roomId, currentlyRecording) {
+    const lid = String(roomId || "").trim();
+    if (!lid) return;
+    if (!currentlyRecording && state.config?.recorder?.ffmpeg_available === false) {
+      openToolsModal("开始直播录制前需要部署 FFmpeg 音视频引擎，点击下方即可一键自动安装（约 85 MB，国内镜像加速）。");
+      return;
+    }
+    try {
+      if (currentlyRecording) {
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/stop`);
+        if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
+        showToast("已停止并保存录制视频", "success");
+      } else {
+        const recBody = {};
+        const askDir = Boolean(isDesktopMode() && state.config?.recorder?.ask_dir_before_record);
+        if (askDir) {
+          const roomObj = state.rooms.find((r) => r.live_id === lid) || state.active;
+          const initDir = roomObj?.task?.record_save_dir || state.config?.recorder?.save_dir || "";
+          const chosen = await pickLocalFolder(false, initDir);
+          if (chosen === null) return;
+          if (chosen) recBody.save_dir = chosen;
+        }
+        const res = await apiPost(`/api/rooms/${encodeURIComponent(lid)}/record/start`, recBody);
+        if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
+        const savedTo = res.file ? `（保存至 ${res.file}）` : "";
+        showToast(`已开始 FFmpeg 无损录制${savedTo}`, "success");
+      }
+    } catch (err) {
+      if (err.data?.missing_tool === "ffmpeg" || String(err.message || "").includes("未检测到 FFmpeg")) {
+        openToolsModal("未检测到 FFmpeg，无法开始录制。点击下方按钮即可一键自动部署，部署完成后立即可用。");
+      } else {
+        showToast(err.message, "error");
+      }
+    }
+  }
+
   function wireEvents() {
     // Auth tabs & forms
     document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
@@ -4731,6 +4873,8 @@
           username: $("loginUsername").value.trim(),
           password: $("loginPassword").value,
         });
+        if (typeof res.desktop_mode === "boolean") state.desktopMode = res.desktop_mode;
+        if (typeof res.cloud_auth === "boolean") state.cloudAuth = res.cloud_auth;
         enterAppShell(res.user, res.quota);
         showToast(`欢迎回来，${res.user.username}`, "success");
       } catch (err) {
@@ -4755,6 +4899,8 @@
           username: $("regUsername").value.trim(),
           password: p1,
         });
+        if (typeof res.desktop_mode === "boolean") state.desktopMode = res.desktop_mode;
+        if (typeof res.cloud_auth === "boolean") state.cloudAuth = res.cloud_auth;
         enterAppShell(res.user, res.quota);
         showToast(`注册成功！当前等级：${res.user.tier_label}`, "success");
       } catch (err) {
@@ -4800,58 +4946,74 @@
         renderRoomTabs();
       };
     }
-    // Delegated clicks on live Ecom table rows (inline price edit + jump to Product Link Analyzer)
-    $("ecomProductsBody").onclick = async (e) => {
-      const editBtn = e.target.closest("[data-edit-price-pid]");
-      if (editBtn) {
-        e.stopPropagation();
-        if (!state.activeRoomId) return;
-        const pid = editBtn.dataset.editPricePid || "";
-        const cur = Number(editBtn.dataset.editPriceCur || 0);
-        const reg = Number(editBtn.dataset.editPriceReg || 0);
-        const title = editBtn.dataset.editPriceTitle || pid;
-        const defVal = cur > 0 ? (reg > cur ? `${cur}/${reg}` : String(cur)) : "";
-        const raw = prompt(`请输入「${title.slice(0, 26)}」的真实单价（元）：\n支持格式：29.9 或 29.9/38（现价/原价），填 0 清除`, defVal);
-        if (raw === null) return;
-        const parts = raw.trim().replace("¥", "").replace("￥", "").split(/[\/／,，\s]+/).filter(Boolean);
-        const newPrice = parts[0] ? Number(parts[0]) : 0;
-        const newReg = parts[1] ? Number(parts[1]) : 0;
-        if (Number.isNaN(newPrice) || newPrice < 0 || Number.isNaN(newReg) || newReg < 0) {
-          showToast("请输入有效的数字价格（例如 29.9）", "error");
+    // Delegated clicks on BOTH live & 7-day history Ecom table rows (inline price edit + jump to Product Link Analyzer)
+    const bindEcomTableHandler = (tbodyEl, getTargetRoomId, onUpdated) => {
+      if (!tbodyEl) return;
+      tbodyEl.onclick = async (e) => {
+        const editBtn = e.target.closest("[data-edit-price-pid]");
+        if (editBtn) {
+          e.stopPropagation();
+          const lid = getTargetRoomId();
+          if (!lid) return;
+          const pid = editBtn.dataset.editPricePid || "";
+          const cur = Number(editBtn.dataset.editPriceCur || 0);
+          const reg = Number(editBtn.dataset.editPriceReg || 0);
+          const title = editBtn.dataset.editPriceTitle || pid;
+          const defVal = cur > 0 ? (reg > cur ? `${cur}/${reg}` : String(cur)) : "";
+          const raw = prompt(`请输入「${title.slice(0, 26)}」的真实单价（元）：\n支持格式：29.9 或 29.9/38（现价/原价），填 0 清除`, defVal);
+          if (raw === null) return;
+          const parts = raw.trim().replace("¥", "").replace("￥", "").split(/[\/／,，\s]+/).filter(Boolean);
+          const newPrice = parts[0] ? Number(parts[0]) : 0;
+          const newReg = parts[1] ? Number(parts[1]) : 0;
+          if (Number.isNaN(newPrice) || newPrice < 0 || Number.isNaN(newReg) || newReg < 0) {
+            showToast("请输入有效的数字价格（例如 29.9）", "error");
+            return;
+          }
+          try {
+            const res = await apiPost(`/api/rooms/${encodeURIComponent(lid)}/ecom/${encodeURIComponent(pid)}/price`, {
+              price: newPrice,
+              regular_price: newReg,
+            });
+            await onUpdated(res);
+            showToast(newPrice > 0 ? `已保存单价 ¥${newPrice.toFixed(2)}，GMV 已自动重算` : "已清除单价", "success");
+          } catch (err) { showToast(err.message, "error"); }
           return;
         }
-        try {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/ecom/${encodeURIComponent(pid)}/price`, {
-            price: newPrice,
-            regular_price: newReg,
-          });
-          if (res.ecom && state.active) {
-            state.active.ecom = res.ecom;
-            state._sigs.ecom = "";
-            renderEcomDashboard(res.ecom);
-          }
-          showToast(newPrice > 0 ? `已保存单价 ¥${newPrice.toFixed(2)}，GMV 已自动重算` : "已清除单价", "success");
-        } catch (err) { showToast(err.message, "error"); }
-        return;
-      }
-      const btn = e.target.closest("[data-prod-analyze]");
-      if (!btn) return;
-      const inp = btn.dataset.prodAnalyze || "";
-      switchView("product");
-      $("prodQueryInput").value = inp;
-      runProductAnalysis({
-        input: inp,
-        product_meta: {
-          product_id: btn.dataset.prodPid || "",
-          promotion_id: btn.dataset.prodPid || "",
-          title: btn.dataset.prodTitle || "",
-          price: Number(btn.dataset.prodPrice || 0),
-          regular_price: Number(btn.dataset.prodReg || 0),
-          sales_total: Number(btn.dataset.prodSales || 0),
-          cover: btn.dataset.prodCover || "",
-        },
-      });
+        const btn = e.target.closest("[data-prod-analyze]");
+        if (!btn) return;
+        const inp = btn.dataset.prodAnalyze || "";
+        switchView("product");
+        $("prodQueryInput").value = inp;
+        runProductAnalysis({
+          input: inp,
+          product_meta: {
+            product_id: btn.dataset.prodPid || "",
+            promotion_id: btn.dataset.prodPid || "",
+            title: btn.dataset.prodTitle || "",
+            price: Number(btn.dataset.prodPrice || 0),
+            regular_price: Number(btn.dataset.prodReg || 0),
+            sales_total: Number(btn.dataset.prodSales || 0),
+            cover: btn.dataset.prodCover || "",
+          },
+        });
+      };
     };
+    bindEcomTableHandler(
+      $("ecomProductsBody"),
+      () => state.activeRoomId,
+      async (res) => {
+        if (res.ecom && state.active) {
+          state.active.ecom = res.ecom;
+          state._sigs.ecom = "";
+          renderEcomDashboard(res.ecom);
+        }
+      }
+    );
+    bindEcomTableHandler(
+      $("historyEcomBody"),
+      () => $("historyRoomSelect")?.value || "",
+      async () => { await loadHistoryDetail(); }
+    );
     $("backToMonitorBtn").onclick = () => switchView("monitor");
     $("openSidebarBtn").onclick = () => { $("clSidebar").classList.add("open"); $("sidebarBackdrop").classList.remove("hidden"); };
     $("closeSidebarBtn").onclick = closeMobileSidebar;
@@ -4894,6 +5056,7 @@
         $("roomInput").value = "";
         state.rooms = res.rooms || [];
         state.activeRoomId = res.room.live_id;
+        saveRoomId(state.activeRoomId);
         state.active = res.room;
         state.events = [];
         resetRenderSigs();
@@ -4948,37 +5111,7 @@
 
     $("roomRecordBtn").onclick = async () => {
       if (!state.activeRoomId) return;
-      const isRec = Boolean(state.active?.recording?.recording);
-      if (!isRec && state.config?.recorder?.ffmpeg_available === false) {
-        openToolsModal("开始直播录制前需要部署 FFmpeg 音视频引擎，点击下方即可一键自动安装（约 85 MB，国内镜像加速）。");
-        return;
-      }
-      try {
-        if (isRec) {
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/stop`);
-          if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
-          showToast("已停止并保存录制视频", "success");
-        } else {
-          const recBody = {};
-          const askDir = Boolean(isDesktopMode() && state.config?.recorder?.ask_dir_before_record);
-          if (askDir) {
-            const initDir = state.active?.task?.record_save_dir || state.config?.recorder?.save_dir || "";
-            const chosen = await pickLocalFolder(false, initDir);
-            if (chosen === null) return; // User cancelled folder picker
-            if (chosen) recBody.save_dir = chosen;
-          }
-          const res = await apiPost(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/record/start`, recBody);
-          if (res.quota) { state.quota = res.quota; updateQuotaNavBadge(); }
-          const savedTo = res.file ? `（保存至 ${res.file}）` : "";
-          showToast(`已开始 FFmpeg 无损录制${savedTo}`, "success");
-        }
-      } catch (err) {
-        if (err.data?.missing_tool === "ffmpeg" || String(err.message || "").includes("未检测到 FFmpeg")) {
-          openToolsModal("未检测到 FFmpeg，无法开始录制。点击下方按钮即可一键自动部署，部署完成后立即可用。");
-        } else {
-          showToast(err.message, "error");
-        }
-      }
+      await toggleRoomRecording(state.activeRoomId, Boolean(state.active?.recording?.recording));
     };
 
     // Room Task Modal
@@ -5078,7 +5211,7 @@
     };
     $("exportPkBtn").onclick = () => {
       if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
-      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_pk.csv`, "_blank");
+      triggerDownloadUrl(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_pk.csv`);
     };
     $("clearPkBtn").onclick = async () => {
       if (!state.activeRoomId) return;
@@ -5092,7 +5225,7 @@
     };
     $("historyExportPkBtn").onclick = () => {
       const lid = $("historyRoomSelect").value;
-      if (lid) window.open(`/api/rooms/${encodeURIComponent(lid)}/export_pk.csv`, "_blank");
+      if (lid) triggerDownloadUrl(`/api/rooms/${encodeURIComponent(lid)}/export_pk.csv`);
     };
     $("historyResolvePkBtn").onclick = async () => {
       const lid = $("historyRoomSelect").value;
@@ -5121,7 +5254,7 @@
     };
     $("exportEcomBtn").onclick = () => {
       if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
-      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ecom.csv`, "_blank");
+      triggerDownloadUrl(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ecom.csv`);
     };
     $("clearEcomBtn").onclick = async () => {
       if (!state.activeRoomId) return;
@@ -5135,7 +5268,7 @@
     };
     $("historyExportEcomBtn").onclick = () => {
       const lid = $("historyRoomSelect").value;
-      if (lid) window.open(`/api/rooms/${encodeURIComponent(lid)}/export_ecom.csv`, "_blank");
+      if (lid) triggerDownloadUrl(`/api/rooms/${encodeURIComponent(lid)}/export_ecom.csv`);
     };
     document.querySelectorAll("#ecomFilterTabs .sub-pill").forEach((btn) => {
       btn.onclick = () => {
@@ -5165,9 +5298,17 @@
       $("jumpBottomBtn").classList.add("hidden");
       $("mainFeed").scrollTop = $("mainFeed").scrollHeight;
     };
-    $("exportBtn").onclick = () => {
+    $("exportBtn").onclick = async () => {
       if (!state.activeRoomId) return;
-      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export.csv`, "_blank");
+      if (isDesktopBridge() && window.pywebview.api.save_csv_dialog) {
+        try {
+          const r = await window.pywebview.api.save_csv_dialog(state.activeRoomId);
+          if (r?.ok) showToast(`已导出 ${r.count || 0} 条记录至 ${r.path}`, "success");
+          else if (!r?.cancelled) showToast(r?.error || "导出失败", "error");
+        } catch (err) { showToast(err.message, "error"); }
+        return;
+      }
+      triggerDownloadUrl(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export.csv`);
     };
     $("clearBtn").onclick = async () => {
       if (!state.activeRoomId) return;
@@ -5212,8 +5353,17 @@
     $("rankModalRefreshBtn").onclick = () => loadFullRanklist(true);
     $("closeRankModalBtn").onclick = () => $("rankModal").classList.add("hidden");
     $("rankSearchInput").oninput = () => { state.rankSearch = $("rankSearchInput").value; renderRankModalTable(); };
-    $("exportRankCsvBtn").onclick = () => {
-      if (state.activeRoomId) window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ranklist.csv`, "_blank");
+    $("exportRankCsvBtn").onclick = async () => {
+      if (!state.activeRoomId) return;
+      if (isDesktopBridge() && window.pywebview.api.save_ranklist_csv_dialog) {
+        try {
+          const r = await window.pywebview.api.save_ranklist_csv_dialog(state.activeRoomId);
+          if (r?.ok) showToast(`已导出 ${r.count || 0} 位榜单明细至 ${r.path}`, "success");
+          else if (!r?.cancelled) showToast(r?.error || "导出失败", "error");
+        } catch (err) { showToast(err.message, "error"); }
+        return;
+      }
+      triggerDownloadUrl(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_ranklist.csv`);
     };
     // Dual-Platform Isolated Cookie & Mobile QR Login Modal
     const stopQrTimers = () => {
@@ -5774,7 +5924,7 @@
     $("historyExportBtn").onclick = () => {
       const lid = $("historyRoomSelect").value;
       const days = $("historyDaysSelect").value || "7";
-      if (lid) window.open(`/api/history/rooms/${encodeURIComponent(lid)}/export.csv?days=${days}`, "_blank");
+      if (lid) triggerDownloadUrl(`/api/history/rooms/${encodeURIComponent(lid)}/export.csv?days=${days}`);
     };
     $("historyDeleteCurrentBtn").onclick = () => {
       const lid = $("historyRoomSelect").value;
@@ -5841,7 +5991,7 @@
       $("pkDetailExportBtn").onclick = () => {
         const pkId = Number(state.pkDetailData?.battle?.id || 0);
         if (!pkId) { showToast("本场 PK 尚未入库完成，请稍后导出", "error"); return; }
-        window.open(`/api/pk_battles/${encodeURIComponent(pkId)}/export.csv`, "_blank");
+        triggerDownloadUrl(`/api/pk_battles/${encodeURIComponent(pkId)}/export.csv`);
       };
     }
     // Multi-Dimensional PK Data Query Center controls
@@ -5874,7 +6024,7 @@
       $("pkQueryExportBtn").onclick = () => {
         const p = buildPkQueryParams();
         p.set("mode", state.pkqTab === "contributors" ? "contributors" : "battles");
-        window.open(`/api/pk/export.csv?${p.toString()}`, "_blank");
+        triggerDownloadUrl(`/api/pk/export.csv?${p.toString()}`);
       };
     }
     // Recordings fast download cancel & Direct Link Modal copy buttons
@@ -5948,7 +6098,7 @@
     });
     $("exportAnalyticsBtn").onclick = () => {
       if (!state.activeRoomId) { showToast("请先选择一个直播间", "error"); return; }
-      window.open(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_analytics.csv`, "_blank");
+      triggerDownloadUrl(`/api/rooms/${encodeURIComponent(state.activeRoomId)}/export_analytics.csv`);
     };
 
     // Short-Video Analytics View controls
@@ -6060,7 +6210,7 @@
         const b = state.pbTab || "hot_24h";
         const cat = b === "search" ? state.pbSearchCat : state.pbCat;
         const url = `/api/product_boards/export.csv?board=${encodeURIComponent(b)}&category=${encodeURIComponent(cat)}&price_band=${encodeURIComponent(state.pbPriceBand)}&sort=${encodeURIComponent(state.pbSalesSort)}&keyword=${encodeURIComponent(state.pbSearchSeed)}`;
-        window.open(url, "_blank");
+        triggerDownloadUrl(url);
       };
     }
     if ($("pbOpenCookieBtn")) $("pbOpenCookieBtn").onclick = () => openCookieModal("douyin");
@@ -6096,6 +6246,10 @@
         });
         if (!resp.ok) {
           const errJ = await resp.json().catch(() => ({}));
+          if (resp.status === 401 && errJ.auth_required) {
+            enterAuthScreen();
+            throw new Error("登录态已失效，请重新登录");
+          }
           if (errJ.missing_tool === "ffmpeg") {
             openToolsModal("未检测到 FFmpeg，无法执行无损切片。点击下方按钮即可一键自动部署。");
             return;
@@ -6203,6 +6357,15 @@
       if (state.activeView === "history") drawHistoryChart();
     });
   }
+
+  window.addEventListener("pywebviewready", () => {
+    applyDesktopModeUI();
+    renderUserProfile();
+    if ($("cookieModal") && !$("cookieModal").classList.contains("hidden")) {
+      const hasDesktopLogin = Boolean(isDesktopBridge() && window.pywebview.api.auto_fetch_cookie_login);
+      if ($("desktopLoginCard")) $("desktopLoginCard").classList.toggle("hidden", !hasDesktopLogin);
+    }
+  });
 
   wireEvents();
   applyMonitorTabUI();

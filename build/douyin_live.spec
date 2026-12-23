@@ -6,10 +6,13 @@ Run from repository root:
 """
 
 import os
+import sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 VENDOR_DIR = os.path.join(ROOT, "vendor", "douyin_spider")
+if VENDOR_DIR not in sys.path:
+    sys.path.insert(0, VENDOR_DIR)
 
 datas = [
     (os.path.join(ROOT, "frontend"), "frontend"),
@@ -20,6 +23,7 @@ binaries = []
 hiddenimports = [
     "app",
     "app.main",
+    "app.cloud_auth",
     "app.config",
     "app.tenant_config",
     "app.database",
@@ -63,32 +67,25 @@ hiddenimports = [
 ]
 
 # Collect native/data runtime packages required by WebView2 (pywebview), Chrome TLS (curl_cffi),
-# timezone DB (tzdata), HEIC decoding (pillow_heif), and TikTokLive
-for pkg in (
-    "webview",
-    "pythonnet",
-    "clr_loader",
-    "curl_cffi",
-    "certifi",
-    "cffi",
-    "tzdata",
-    "pillow_heif",
-    "TikTokLive",
-):
+# CA certs (certifi), timezone DB (tzdata), HEIC decoding (pillow_heif), and TikTokLive
+for pkg in ("webview", "curl_cffi", "certifi", "tzdata", "TikTokLive"):
+    d, b, h = collect_all(pkg)
+    datas += d
+    binaries += b
+    hiddenimports += h
+
+for opt_pkg in ("pythonnet", "clr_loader", "cffi", "pillow_heif"):
     try:
-        d, b, h = collect_all(pkg)
+        d, b, h = collect_all(opt_pkg)
         datas += d
         binaries += b
         hiddenimports += h
     except Exception:
         pass
 
-# Ensure vendored DouYin_Spider submodules are discoverable
+# Ensure vendored DouYin_Spider submodules are discoverable (VENDOR_DIR is already on sys.path)
 for sub in ("builder", "dy_apis", "dy_live", "utils"):
-    try:
-        hiddenimports += collect_submodules(sub)
-    except Exception:
-        pass
+    hiddenimports += collect_submodules(sub)
 
 # Strip unrelated heavy packages that may exist in the global Python environment
 excludes = [
