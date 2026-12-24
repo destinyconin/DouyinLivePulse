@@ -1523,18 +1523,53 @@ class RoomMonitorSession:
             with self._lock:
                 self._running = False
 
+    def _refresh_anchor_followers_reflow(self) -> None:
+        """Fetch real-time authoritative anchor follower_count via public webcast/room/reflow/info API.
+        Unlike RoomIntroMessage (which Douyin caches stale by tens of thousands to millions!),
+        reflow/info returns the exact live counter matching SocialMessage.follow_count.
+        """
+        rid = str(self._room_meta.get("room_id") or "").strip()
+        my_aid = str(self._room_meta.get("anchor_id") or "").strip()
+        if not rid or not rid.isdigit():
+            return
+        try:
+            import curl_cffi.requests as creq
+            use_proxy = bool(self.config.get_options().get("use_system_proxy", False))
+            proxies = None if use_proxy else dict(DIRECT_PROXIES)
+            r = creq.get(
+                f"https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id={rid}&app_id=1128",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                proxies=proxies,
+                timeout=6,
+            )
+            if r.status_code != 200:
+                return
+            owner = ((r.json().get("data") or {}).get("room") or {}).get("owner") or {}
+            oid = str(owner.get("id_str") or owner.get("id") or "").strip()
+            if my_aid and oid and oid != my_aid:
+                return
+            fi = owner.get("follow_info") or {}
+            fc = int(fi.get("follower_count") or 0)
+            disp_id = str(owner.get("display_id") or "")
+            if fc > 0:
+                self.analytics.ingest_anchor_intro(fc, display_id=disp_id, authoritative=True)
+        except Exception as exc:
+            logger.debug(f"[{self.live_id}] reflow 粉丝校准跳过: {exc}")
+
     def _start_auxiliary_workers(self, auth: DouyinAuth, ws_conn) -> None:
         """Start ranklist poller (15s), REST ground-truth calibrator (30s), and 18s WS silence watchdog."""
         self._aux_stop.clear()
         self._last_ws_data_ts = time.time()
 
         def _aux_loop():
-            # Initial ranklist & shopping cart pull immediately
+            # Initial authoritative follower count, ranklist & shopping cart pull immediately
+            self._refresh_anchor_followers_reflow()
             self.refresh_ranklist()
             if self.ecom.has_cart:
                 self.refresh_ecom_cart(fetch_list=True)
             last_rank = time.time()
             last_rest = time.time()
+            last_fc_sync = time.time()
             last_ecom_pop = time.time()
             last_ecom_list = time.time()
 
@@ -1585,6 +1620,11 @@ class RoomMonitorSession:
                             self._apply_ssr_room_state(st_data)
                     except Exception as exc:
                         logger.debug(f"[{self.live_id}] REST 校准跳过: {exc}")
+
+                # 3b. Periodic authoritative live follower count calibration (every 60s)
+                if now - last_fc_sync >= 60.0:
+                    last_fc_sync = now
+                    self._refresh_anchor_followers_reflow()
 
                 # 4. Periodic 7-day history persistence (every 60s, independent of open browser tabs!)
                 if now - self._last_history_flush_ts >= 60.0:
@@ -2098,7 +2138,7 @@ class RoomMonitorSession:
                 # Ignore foreign-room follow_count during cross-room PK/linkmic
                 follow_count = 0
                 share_total = 0
-            self.analytics.ingest_social(action, follow_count, msg_id=soc_mid, user_id=u["id"], share_total=share_total)
+            fc_ok = self.analytics.ingest_social(action, follow_count, msg_id=soc_mid, user_id=u["id"], share_total=share_total)
             text = _safe_render_text(m.common.display_text)
             if not text:
                 text = "关注了主播" if action == 1 else "分享了直播间"
@@ -2108,9 +2148,9 @@ class RoomMonitorSession:
                 text = re.sub(r"^\(\d+(?:\s+\d+)*\)\s*", "", text).strip()
                 text = re.sub(r"^\(\d+\)\s*", "", text).strip()
                 text = text or ("关注了主播" if action == 1 else "分享了直播间")
-            if action == 1 and follow_count > 0:
+            if action == 1 and follow_count > 0 and fc_ok:
                 text = f"{text}（主播粉丝 {format_cn_number(follow_count)}）"
-            self._emit_event("social", text, user=u, meta={"action": action, "follow_count": follow_count})
+            self._emit_event("social", text, user=u, meta={"action": action, "follow_count": follow_count if fc_ok else 0})
 
         elif method == "RoomUserSeqMessage":
             current = int(getattr(m, "total", 0) or 0)
@@ -2252,7 +2292,8 @@ class RoomMonitorSession:
                 fi = getattr(u, "follow_info", None)
                 fc = int(getattr(fi, "follower_count", 0) or 0) if fi is not None else 0
                 disp_id = str(getattr(u, "display_id", "") or "")
-                self.analytics.ingest_anchor_intro(fc, display_id=disp_id)
+                # RoomIntroMessage follower_count is CDN-cached/stale; only use as temporary display fallback!
+                self.analytics.ingest_anchor_intro(fc, display_id=disp_id, authoritative=False)
 
         elif method == "HotChatMessage":
             title = str(getattr(m, "title", "") or "大家说")

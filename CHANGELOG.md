@@ -1,5 +1,17 @@
 # Changelog
 
+## [v5.0.1] - 2026-12-24
+
+### 修复
+- **彻底修复监控直播间时「主播粉丝涨粉异常暴涨（如短时间显示 +一千多万 / +数万）」的统计错误（[app/analytics_engine.py](app/analytics_engine.py)、[app/live_engine.py](app/live_engine.py)）**：
+  - **根因定位**：
+    1. 抖音 `RoomIntroMessage.user.follow_info.follower_count` 是平台长期缓存的旧值（实测大房间可落后实时数万甚至上千万，例如 `张歆艺` 差 3.69 万、`陈伯(全能王)` 落差超千万）；此前代码将它直接设为 `initial_followers` 基线，随后实时 `SocialMessage.follow_count` 到达时直接做差导致瞬间凭空暴涨；
+    2. `ingest_social` 与 `ingest_anchor_intro` 在连续 3 次收到跳变值切换 `current_followers` 时未同步重锚 `initial_followers`，将跨源/旧缓存差值全部误记为本场涨粉。
+  - **修复措施**：
+    1. 拆分粉丝数据源等级（`intro` 临时展示缓存 vs `live_counter` 实时权威计数）：`RoomIntroMessage` 仅作无实时计数时的临时展示兜底，**绝不锁定 `initial_followers` 基线**；
+    2. 房间连接及每 60 秒后台自动通过 `webcast/room/reflow/info` 校验主播本人实时权威粉丝数（与 `SocialMessage.follow_count` 完全同源精确到个位）；
+    3. 为实时粉丝计数加入**物理增速上限校验 + 跳变重锚保护**：异常单帧直接拦截（且不污染弹幕流文本），确认发生口径切换时保留真实已有涨粉并重锚基线，彻底杜绝虚假百万/千万级涨粉。
+
 ## [v5.0.0] - 2026-12-23
 
 ### 架构升级：桌面端「云端账号验证 + 全量业务数据本地存储」

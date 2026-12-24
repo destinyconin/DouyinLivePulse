@@ -235,6 +235,8 @@ class LiveAnalyticsEngine:
             self.anchor_display_id: str = ""
             self.initial_followers: int = 0
             self.current_followers: int = 0
+            self._follower_source: str = ""  # "" | "intro" (stale cache) | "live_counter" (reflow / SocialMessage)
+            self._last_live_fc_ts: float = 0.0
             self._pending_follower_outlier: tuple[int, int] | None = None
             self.social_follow_events: int = 0
             self.social_share_events: int = 0
@@ -396,28 +398,73 @@ class LiveAnalyticsEngine:
 
     # ---------- P0.2 Followers & Little's Law Stay Integral ----------
 
-    def ingest_anchor_intro(self, follower_count: int, display_id: str = "") -> None:
-        """Ingest authoritative anchor total follower count (from verified anchor RoomIntro or TikTok API)."""
+    def _apply_live_follower_locked(self, fc: int, *, initial_minus_one: bool = False) -> bool:
+        """
+        Update authoritative live follower counter (from live SocialMessage or reflow/info API).
+        Enforces physical velocity limits and re-anchors `initial_followers` on regime switches
+        so stale caches or cross-platform counter shifts NEVER fabricate million-scale fake gains!
+        Returns True if `fc` was accepted as valid, False if rejected as a single-frame outlier.
+        """
+        if fc <= 0:
+            return False
+        now = time.time()
+        # First authoritative live reading (upgrades cleanly from empty or stale RoomIntro cache!)
+        if self._follower_source != "live_counter" or self.initial_followers <= 0:
+            self.initial_followers = max(0, fc - 1) if initial_minus_one else fc
+            self.current_followers = fc
+            self._follower_source = "live_counter"
+            self._last_live_fc_ts = now
+            self._pending_follower_outlier = None
+            return True
+
+        dt = max(1.0, now - self._last_live_fc_ts) if self._last_live_fc_ts > 0 else 1.0
+        # Physical upper bound for plausible real follower change over `dt` seconds
+        # (comfortably allows >100 follows/sec bursts in 1M+ mega rooms while rejecting million-scale jumps)
+        max_step = min(50_000, max(500, int(dt * 120)))
+        diff = abs(fc - self.current_followers)
+        if diff <= max_step:
+            self.current_followers = fc
+            self._last_live_fc_ts = now
+            self._pending_follower_outlier = None
+            return True
+
+        # Huge non-physical jump (e.g. foreign PK/guest packet or Douyin shard/mplatform switch):
+        # Require 3 consistent readings within +-500, and when confirmed RE-ANCHOR initial_followers
+        # preserving genuine prior gain so the sudden step is NEVER counted as fake session gain!
+        prev = self._pending_follower_outlier
+        if prev and abs(fc - prev[0]) <= 500:
+            cnt = prev[1] + 1
+            if cnt >= 3:
+                prev_gain = max(0, self.current_followers - self.initial_followers)
+                self.current_followers = fc
+                self.initial_followers = max(0, fc - prev_gain)
+                self._last_live_fc_ts = now
+                self._pending_follower_outlier = None
+                return True
+            self._pending_follower_outlier = (fc, cnt)
+        else:
+            self._pending_follower_outlier = (fc, 1)
+        return False
+
+    def ingest_anchor_intro(self, follower_count: int, display_id: str = "", *, authoritative: bool = False) -> None:
+        """
+        Ingest anchor total follower count.
+        - `authoritative=False` (RoomIntroMessage): Douyin caches RoomIntro follower_count (often stale by
+          tens of thousands to millions!). ONLY used for temporary total display when no live counter exists yet;
+          NEVER sets `initial_followers` and NEVER overwrites a live counter!
+        - `authoritative=True` (reflow/info owner follow_info or TikTok live API): live counter baseline.
+        """
         fc = max(0, int(follower_count or 0))
         with self._lock:
             if display_id:
                 self.anchor_display_id = str(display_id).strip()
-            if fc > 0:
-                if self.initial_followers <= 0:
-                    self.initial_followers = fc
-                    self.current_followers = fc
-                    self._pending_follower_outlier = None
-                else:
-                    # If the initial baseline was seeded within the first 90s and differs wildly from
-                    # the verified anchor intro (e.g. a foreign PK anchor packet arrived first), re-anchor.
-                    threshold = max(50_000, int(max(fc, self.initial_followers) * 0.2))
-                    if (time.time() - self._start_ts) < 90.0 and abs(fc - self.initial_followers) > threshold:
-                        self.initial_followers = fc
-                        self.current_followers = fc
-                        self._pending_follower_outlier = None
-                    else:
-                        self.current_followers = fc
-                        self._pending_follower_outlier = None
+            if fc <= 0:
+                return
+            if authoritative:
+                self._apply_live_follower_locked(fc, initial_minus_one=False)
+            elif self._follower_source == "":
+                self.current_followers = fc
+                self._follower_source = "intro"
 
     def ingest_social(
         self,
@@ -427,16 +474,19 @@ class LiveAnalyticsEngine:
         msg_id: str = "",
         user_id: str = "",
         share_total: int = 0,
-    ) -> None:
-        """Ingest SocialMessage (action=1 follow, action=3 share) with msg_id/uid dedup and outlier guard."""
+    ) -> bool:
+        """Ingest SocialMessage (action=1 follow, action=3 share) with msg_id/uid dedup and outlier guard.
+        Returns True if `follow_count` was accepted as a valid live anchor follower count.
+        """
         mid = str(msg_id or "").strip()
         uid = str(user_id or "").strip()
         fc = max(0, int(follow_count or 0))
         st = max(0, int(share_total or 0))
+        fc_accepted = False
         with self._lock:
             if mid:
                 if mid in self._seen_social_msg_ids:
-                    return
+                    return False
                 self._seen_social_msg_ids.add(mid)
                 self._seen_social_msg_order.append(mid)
                 while len(self._seen_social_msg_order) > self.MAX_SEEN_SOCIAL_MSGS:
@@ -447,28 +497,7 @@ class LiveAnalyticsEngine:
                     if uid and len(self._seen_follow_uids) < self.MAX_SEEN_FOLLOW_UIDS:
                         self._seen_follow_uids.add(uid)
                 if fc > 0:
-                    if self.initial_followers <= 0:
-                        self.initial_followers = max(0, fc - 1)
-                        self.current_followers = fc
-                        self._pending_follower_outlier = None
-                    else:
-                        threshold = max(50_000, int(self.current_followers * 0.2))
-                        if abs(fc - self.current_followers) > threshold:
-                            # Guard against single-frame foreign PK anchor or corrupt follower_count spikes
-                            prev = self._pending_follower_outlier
-                            if prev and abs(fc - prev[0]) <= 200:
-                                cnt = prev[1] + 1
-                                if cnt >= 3:
-                                    self.current_followers = fc
-                                    self._pending_follower_outlier = None
-                                else:
-                                    self._pending_follower_outlier = (fc, cnt)
-                            else:
-                                self._pending_follower_outlier = (fc, 1)
-                        else:
-                            # Track exact latest authoritative total (do NOT max-ratchet; unfollows are real!)
-                            self.current_followers = fc
-                            self._pending_follower_outlier = None
+                    fc_accepted = self._apply_live_follower_locked(fc, initial_minus_one=True)
             elif action == 3:
                 self.social_share_events += 1
                 if st > 0:
@@ -476,11 +505,11 @@ class LiveAnalyticsEngine:
                         self._initial_share_total = max(0, st - 1)
                     if st > self._current_share_total:
                         self._current_share_total = st
+        return fc_accepted
 
     def _compute_net_followers_locked(self) -> int:
-        # Prefer authoritative total follower delta without max(..., social_follow_events),
-        # so unfollows / follow-unfollow churn never cause net gain to ratchet up infinitely.
-        if self.initial_followers > 0:
+        # Only compute total delta when anchored on a verified live counter (NEVER against stale RoomIntro cache!)
+        if self._follower_source == "live_counter" and self.initial_followers > 0:
             return max(0, self.current_followers - self.initial_followers)
         return self.social_follow_events
 
@@ -869,7 +898,7 @@ class LiveAnalyticsEngine:
         net_followers = self._compute_net_followers_locked()
         signed_follower_delta = (
             self.current_followers - self.initial_followers
-            if self.initial_followers > 0
+            if (self._follower_source == "live_counter" and self.initial_followers > 0)
             else self.social_follow_events
         )
         share_delta = (
@@ -911,7 +940,7 @@ class LiveAnalyticsEngine:
             "net_follower_gain": net_followers,
             "follower_delta_signed": signed_follower_delta,
             "gross_follow_events": self.social_follow_events,
-            "follower_source": "authoritative" if self.initial_followers > 0 else "events",
+            "follower_source": "authoritative" if self._follower_source == "live_counter" else ("intro_fallback" if self._follower_source == "intro" else "events"),
             "follow_rate": follow_rate,
             "share_count": share_delta,
             "avg_stay_sec": avg_stay_sec,

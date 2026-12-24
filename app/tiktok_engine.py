@@ -935,7 +935,7 @@ class TikTokRoomSession:
                 if info.get("stream_urls", {}).get("default"):
                     self._stream_urls = info["stream_urls"]
                 if info.get("follower_count", 0) > 0:
-                    self.analytics.ingest_anchor_intro(int(info["follower_count"]), display_id=self.unique_id)
+                    self.analytics.ingest_anchor_intro(int(info["follower_count"]), display_id=self.unique_id, authoritative=True)
                 if info.get("current_viewers", 0) > 0 or info.get("total_viewers", 0) > 0:
                     self.stats.record_viewer_stats(
                         current=info.get("current_viewers") or None,
@@ -1095,7 +1095,7 @@ class TikTokRoomSession:
                                 if ri.get("stream_urls", {}).get("default"):
                                     self._stream_urls = ri["stream_urls"]
                                 if ri.get("follower_count", 0) > 0:
-                                    self.analytics.ingest_anchor_intro(int(ri["follower_count"]), display_id=self.unique_id)
+                                    self.analytics.ingest_anchor_intro(int(ri["follower_count"]), display_id=self.unique_id, authoritative=True)
                                 if ri.get("current_viewers", 0) > 0 or ri.get("total_viewers", 0) > 0:
                                     self.stats.record_viewer_stats(
                                         current=ri.get("current_viewers") or None,
