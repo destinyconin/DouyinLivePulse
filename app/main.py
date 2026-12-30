@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import re
 import sys
+import urllib.parse
 import webbrowser
 from pathlib import Path
 
@@ -83,6 +85,12 @@ class DesktopApi:
     """Bridge exposed to window.pywebview.api inside WebView2."""
 
     LOGIN_COOKIE_KEYS = {"sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss"}
+    YT_SAPISID_KEYS = {"SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"}
+    PLATFORM_DOMAIN_SUFFIX = {
+        "douyin": "douyin.com",
+        "tiktok": "tiktok.com",
+        "youtube": "youtube.com",
+    }
 
     def __init__(self, server: LocalAppServer) -> None:
         self._server = server
@@ -92,9 +100,10 @@ class DesktopApi:
         self._login_platform = "douyin"
         self._login_bound_uid: int | None = None
         self._login_captured = False
+        self._last_login_uid: int | None = None
 
     def close_login_window(self) -> None:
-        """Forcibly close any active built-in login window (called on logout / account switch / revocation)."""
+        """Forcibly close any active built-in login window and clear cached browser cookies on logout/switch."""
         if self._login_stop is not None:
             try:
                 self._login_stop.set()
@@ -105,6 +114,11 @@ class DesktopApi:
         self._login_bound_uid = None
         self._login_captured = False
         if win is not None:
+            try:
+                if hasattr(win, "clear_cookies"):
+                    win.clear_cookies()
+            except Exception:
+                pass
             try:
                 win.destroy()
             except Exception:
@@ -144,25 +158,91 @@ class DesktopApi:
 
     def open_live_page(self, live_id: str) -> dict:
         clean = str(live_id or "").strip()
+        low = clean.lower()
+        if low.startswith("tw:"):
+            login = clean[3:].strip().lower()
+            if re.fullmatch(r"[a-z0-9_]{2,25}", login):
+                webbrowser.open(f"https://www.twitch.tv/{urllib.parse.quote(login, safe='')}")
+                return {"ok": True}
+        if low.startswith("yt:"):
+            rest = clean[3:].strip()
+            if rest.lower().startswith("v:") and re.fullmatch(r"[A-Za-z0-9_\-]{11}", rest[2:]):
+                webbrowser.open(f"https://www.youtube.com/watch?v={urllib.parse.quote(rest[2:], safe='')}")
+                return {"ok": True}
+            if rest.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_.\-]{2,60}", rest):
+                webbrowser.open(f"https://www.youtube.com/{urllib.parse.quote(rest, safe='@._-')}/live")
+                return {"ok": True}
+            if re.fullmatch(r"UC[A-Za-z0-9_\-]{22}", rest):
+                webbrowser.open(f"https://www.youtube.com/channel/{urllib.parse.quote(rest, safe='')}/live")
+                return {"ok": True}
+        if low.startswith("tt:"):
+            uid = clean[3:].strip().lstrip("@")
+            if re.fullmatch(r"[A-Za-z0-9_.]{2,32}", uid):
+                webbrowser.open(f"https://www.tiktok.com/@{urllib.parse.quote(uid, safe='._')}/live")
+                return {"ok": True}
         if clean and clean.isdigit():
             webbrowser.open(f"https://live.douyin.com/{clean}")
             return {"ok": True}
         webbrowser.open("https://live.douyin.com/")
         return {"ok": True}
 
-    @staticmethod
-    def _extract_cookies_from_window(win) -> tuple[dict[str, str], str]:
+    @classmethod
+    def _domain_matches_platform(cls, domain_or_host: str, platform: str) -> bool:
+        suffix = cls.PLATFORM_DOMAIN_SUFFIX.get(platform, "douyin.com")
+        d = str(domain_or_host or "").strip().lower().lstrip(".")
+        return d == suffix or d.endswith("." + suffix)
+
+    @classmethod
+    def _is_window_on_platform(cls, win, platform: str) -> bool:
+        try:
+            cur_url = str(win.get_current_url() or "").strip()
+        except Exception:
+            cur_url = ""
+        if not cur_url:
+            return False
+        host = (urllib.parse.urlparse(cur_url).hostname or "").strip().lower()
+        return cls._domain_matches_platform(host, platform)
+
+    @classmethod
+    def _extract_cookies_from_window(cls, win, platform: str = "douyin") -> tuple[dict[str, str], str]:
+        """Strictly harvest cookies belonging ONLY to the target platform domain (never accounts.google.com or 127.0.0.1)."""
         raw_list = win.get_cookies() or []
-        merged: dict[str, str] = {}
+        suffix = cls.PLATFORM_DOMAIN_SUFFIX.get(platform, "douyin.com")
+        scored: list[tuple[int, str, str]] = []
         for item in raw_list:
             for name, morsel in item.items():
-                val = str(getattr(morsel, "value", "") or "")
-                if not name:
+                val = re.sub(r"[\r\n\x00]+", "", str(getattr(morsel, "value", "") or ""))
+                if not name or not val:
                     continue
-                if name not in merged or len(val) > len(merged[name]):
-                    merged[name] = val
+                dom = ""
+                try:
+                    dom = str(morsel["domain"] or "").strip().lower()
+                except Exception:
+                    dom = ""
+                # Strictly require matching domain attribute when present (or verify current page host matches)
+                if dom:
+                    if not cls._domain_matches_platform(dom, platform):
+                        continue
+                    d_clean = dom.lstrip(".")
+                    prio = 2 if d_clean == suffix else (1 if d_clean == f"www.{suffix}" else 0)
+                else:
+                    if not cls._is_window_on_platform(win, platform):
+                        continue
+                    prio = 0
+                scored.append((prio, str(name), val))
+        scored.sort(key=lambda x: x[0])
+        merged: dict[str, str] = {}
+        for _, k, v in scored:
+            merged[k] = v
         cookie_str = "; ".join(f"{k}={v}" for k, v in merged.items() if v != "")
         return merged, cookie_str
+
+    @classmethod
+    def _has_platform_login(cls, merged: dict[str, str], platform: str) -> bool:
+        if platform == "youtube":
+            # Require BOTH YouTube's LOGIN_INFO and SAPISID on .youtube.com (never trigger mid-redirect on accounts.google.com!)
+            return bool(merged.get("LOGIN_INFO")) and any(merged.get(k) for k in cls.YT_SAPISID_KEYS)
+        return any(merged.get(k) for k in cls.LOGIN_COOKIE_KEYS)
 
     def _tenant(self):
         t = self._server.get_desktop_tenant()
@@ -178,11 +258,16 @@ class DesktopApi:
         platform: str = "douyin",
     ) -> dict:
         tenant = self._tenant()
-        plat = "tiktok" if str(platform or "").lower() == "tiktok" else "douyin"
+        raw_p = str(platform or "").lower()
+        plat = raw_p if raw_p in ("tiktok", "youtube") else "douyin"
         if plat == "tiktok":
             cfg = tenant.config.update({"tiktok_cookie": cookie_str})
             if hasattr(tenant.manager, "reload_tiktok_cookie"):
                 tenant.manager.reload_tiktok_cookie(cookie_str)
+        elif plat == "youtube":
+            cfg = tenant.config.update({"youtube_cookie": cookie_str})
+            if hasattr(tenant.manager, "reload_youtube_cookie"):
+                tenant.manager.reload_youtube_cookie(cookie_str)
         else:
             cfg = tenant.config.update({"cookie": cookie_str})
             tenant.manager.reload_cookie(cookie_str)
@@ -199,7 +284,7 @@ class DesktopApi:
         return payload
 
     def auto_fetch_cookie_login(self, live_id: str = "", platform: str = "douyin") -> dict:
-        """Open a built-in isolated WebView2 Douyin/TikTok login window and auto-capture full Cookies."""
+        """Open a built-in isolated WebView2 Douyin/TikTok/YouTube login window and auto-capture full Cookies."""
         import threading
         import webview
 
@@ -209,7 +294,8 @@ class DesktopApi:
             return {"ok": False, "error": str(exc)}
         bound_uid = int(tenant.user_id)
 
-        plat = "tiktok" if str(platform or "").lower() == "tiktok" else "douyin"
+        raw_p = str(platform or "").lower()
+        plat = raw_p if raw_p in ("tiktok", "youtube") else "douyin"
         if self._login_win is not None:
             if self._login_platform == plat and self._login_bound_uid == bound_uid:
                 try:
@@ -223,6 +309,9 @@ class DesktopApi:
         if plat == "tiktok":
             target_url = "https://www.tiktok.com/login"
             win_title = "登录 TikTok · 自动获取 Cookie（登录成功后自动捕获）"
+        elif plat == "youtube":
+            target_url = "https://www.youtube.com/"
+            win_title = "登录 YouTube · 自动获取 Cookie（登录成功后自动捕获）"
         else:
             target_url = f"https://live.douyin.com/{clean_id}" if (clean_id and clean_id.isdigit()) else "https://live.douyin.com/"
             win_title = "登录抖音 · 自动获取 Cookie（登录成功后自动捕获）"
@@ -232,6 +321,9 @@ class DesktopApi:
         self._login_platform = plat
         self._login_bound_uid = bound_uid
         self._login_captured = False
+
+        switched_account = (self._last_login_uid is not None and self._last_login_uid != bound_uid)
+        self._last_login_uid = bound_uid
 
         login_win = webview.create_window(
             title=win_title,
@@ -256,6 +348,14 @@ class DesktopApi:
             self._server.notify_cookie_event({"status": "waiting", "platform": plat})
             if stop_evt.wait(1.8):
                 return
+            if switched_account:
+                try:
+                    if hasattr(login_win, "clear_cookies"):
+                        login_win.clear_cookies()
+                        login_win.load_url(target_url)
+                        stop_evt.wait(1.5)
+                except Exception:
+                    pass
             while not stop_evt.is_set():
                 try:
                     cur_t = self._server.get_desktop_tenant()
@@ -263,14 +363,19 @@ class DesktopApi:
                         # Account logged out or switched -> abort immediately without leaking Cookie!
                         self.close_login_window()
                         return
-                    merged, cookie_str = self._extract_cookies_from_window(login_win)
-                    has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
+                    # Strictly wait until the window has redirected back to the target platform domain
+                    if not self._is_window_on_platform(login_win, plat):
+                        stop_evt.wait(1.0)
+                        continue
+                    merged, cookie_str = self._extract_cookies_from_window(login_win, plat)
+                    has_login = self._has_platform_login(merged, plat)
                     if has_login and cookie_str:
-                        stop_evt.wait(1.2)
+                        stop_evt.wait(1.5)
                         try:
-                            merged2, cookie_str2 = self._extract_cookies_from_window(login_win)
-                            if len(cookie_str2) >= len(cookie_str):
-                                merged, cookie_str = merged2, cookie_str2
+                            if self._is_window_on_platform(login_win, plat):
+                                merged2, cookie_str2 = self._extract_cookies_from_window(login_win, plat)
+                                if len(cookie_str2) >= len(cookie_str):
+                                    merged, cookie_str = merged2, cookie_str2
                         except Exception:
                             pass
                         cur_t2 = self._server.get_desktop_tenant()
@@ -292,7 +397,7 @@ class DesktopApi:
         threading.Thread(target=_poll_cookies, name="AutoCookiePoller", daemon=True).start()
         return {"ok": True, "status": "opened", "platform": plat}
 
-    def capture_login_window_now(self) -> dict:
+    def capture_login_window_now(self, expected_platform: str = "") -> dict:
         win = self._login_win
         if win is None:
             return {"ok": False, "error": "当前未打开内置登录窗口"}
@@ -302,10 +407,15 @@ class DesktopApi:
                 self.close_login_window()
                 return {"ok": False, "error": "账号已切换，请重新打开内置登录窗口"}
             plat = self._login_platform
-            merged, cookie_str = self._extract_cookies_from_window(win)
+            exp = str(expected_platform or "").strip().lower()
+            if exp and exp != plat:
+                return {"ok": False, "error": f"当前打开的是【{plat}】登录窗口，请先切换回对应标签或重新打开【{exp}】登录窗口"}
+            if not self._is_window_on_platform(win, plat):
+                return {"ok": False, "error": f"请等待登录跳转回到 {self.PLATFORM_DOMAIN_SUFFIX.get(plat, plat)} 主站后再抓取"}
+            merged, cookie_str = self._extract_cookies_from_window(win, plat)
             if not cookie_str:
-                return {"ok": False, "error": "暂未读取到 Cookie，请等待页面加载完成"}
-            has_login = any(merged.get(k) for k in self.LOGIN_COOKIE_KEYS)
+                return {"ok": False, "error": "暂未读取到目标平台 Cookie，请等待页面加载完成"}
+            has_login = self._has_platform_login(merged, plat)
             if self._login_stop:
                 self._login_stop.set()
             payload = self._save_captured_cookie(merged, cookie_str, is_logged_in=has_login, platform=plat)
@@ -459,7 +569,8 @@ class DesktopApi:
         if not sess:
             return {"ok": False, "error": "当前未选中直播间"}
 
-        default_name = f"douyin_ranklist_{rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        safe_rid = re.sub(r"[^A-Za-z0-9_.\-]", "_", rid).strip("._") or "room"
+        default_name = f"douyin_ranklist_{safe_rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         try:
             dialog_type = getattr(webview, "FileDialog", None)
             save_mode = dialog_type.SAVE if dialog_type else webview.SAVE_DIALOG
@@ -502,7 +613,8 @@ class DesktopApi:
         if not sess:
             return {"ok": False, "error": "当前未选中直播间"}
 
-        default_name = f"douyin_live_{rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+        safe_rid = re.sub(r"[^A-Za-z0-9_.\-]", "_", rid).strip("._") or "room"
+        default_name = f"douyin_live_{safe_rid}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         try:
             dialog_type = getattr(webview, "FileDialog", None)
             save_mode = dialog_type.SAVE if dialog_type else webview.SAVE_DIALOG

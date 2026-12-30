@@ -7,12 +7,15 @@ graceful 'q' stdin shutdown, and real-time duration / file size telemetry.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -35,8 +38,8 @@ USER_AGENT = (
 
 
 def _sanitize_filename(text: str) -> str:
-    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|\r\n\t]+', "_", str(text or "")).strip(" ._")
-    return cleaned[:40] or "douyin_live"
+    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|$`\r\n\t]+', "_", str(text or ""))
+    return cleaned[:40].strip(" ._") or "douyin_live"
 
 
 def _format_bytes(size: int) -> str:
@@ -48,36 +51,103 @@ def _format_bytes(size: int) -> str:
     return "0 B"
 
 
-def select_stream_url(stream_urls: dict[str, Any], quality: str = "FULL_HD1") -> tuple[str, str]:
+def _is_public_ip(ip_obj: Any) -> bool:
+    return not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _is_safe_stream_url(url: str, allow_loopback: bool = False) -> bool:
+    u = str(url or "").strip()
+    if not u or any(ch in u for ch in ("\r", "\n", "\x00")):
+        return False
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "localhost.localdomain"):
+        return bool(allow_loopback)
+    try:
+        ip = ipaddress.ip_address(host)
+        if allow_loopback and ip.is_loopback:
+            return True
+        return _is_public_ip(ip)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            try:
+                ip = ipaddress.ip_address(addr)
+                if allow_loopback and ip.is_loopback:
+                    continue
+                if not _is_public_ip(ip):
+                    return False
+            except ValueError:
+                return False
+    except Exception:
+        if host.endswith((".local", ".internal", ".localhost")):
+            return False
+    return True
+
+
+def _clean_header_value(val: str) -> str:
+    return re.sub(r"[\r\n\x00]+", "", str(val or "")).strip()
+
+
+def select_stream_pair(stream_urls: dict[str, Any], quality: str = "FULL_HD1") -> tuple[str, str, str]:
     """
-    Pick the best playable stream URL (FLV preferred over HLS for fast start)
-    from extracted Douyin room stream_url metadata.
-    Returns: (url, resolved_quality_label)
+    Pick the best playable stream URL (plus optional paired audio HLS URL for split
+    video+audio manifests such as YouTube Live HLS).
+    Returns: (video_or_muxed_url, audio_url_or_empty, resolved_quality_label)
     """
     if not isinstance(stream_urls, dict):
-        return "", ""
+        return "", "", ""
     flv_map = stream_urls.get("flv") or {}
     hls_map = stream_urls.get("hls") or {}
+    hls_audio_map = stream_urls.get("hls_audio") or {}
+    default_audio = str(stream_urls.get("default_audio") or "").strip()
     order = QUALITY_PRIORITY.get(str(quality or "FULL_HD1").upper(), QUALITY_PRIORITY["FULL_HD1"])
 
     for q in order:
         if isinstance(flv_map, dict) and flv_map.get(q):
-            return str(flv_map[q]), f"{q} (FLV)"
+            return str(flv_map[q]), "", f"{q} (FLV)"
     if isinstance(flv_map, dict):
         for k, v in flv_map.items():
             if v:
-                return str(v), f"{k} (FLV)"
+                return str(v), "", f"{k} (FLV)"
 
+    # Strictly pair per-tier audio only (never attach split default_audio onto a muxed lower tier!)
     for q in order:
         if isinstance(hls_map, dict) and hls_map.get(q):
-            return str(hls_map[q]), f"{q} (HLS)"
+            aud = str(hls_audio_map.get(q) or "") if isinstance(hls_audio_map, dict) else ""
+            return str(hls_map[q]), aud, f"{q} (HLS)"
     if isinstance(hls_map, dict):
         for k, v in hls_map.items():
             if v:
-                return str(v), f"{k} (HLS)"
+                aud = str(hls_audio_map.get(k) or "") if isinstance(hls_audio_map, dict) else ""
+                return str(v), aud, f"{k} (HLS)"
 
     fallback = str(stream_urls.get("default") or "")
-    return fallback, "DEFAULT" if fallback else ""
+    return fallback, (default_audio if fallback else ""), ("DEFAULT" if fallback else "")
+
+
+def select_stream_url(stream_urls: dict[str, Any], quality: str = "FULL_HD1") -> tuple[str, str]:
+    """
+    Pick the best playable stream URL (FLV preferred over HLS for fast start)
+    from extracted live room stream_url metadata.
+    Returns: (url, resolved_quality_label)
+    """
+    url, _aud, label = select_stream_pair(stream_urls, quality)
+    return url, label
 
 
 def check_ffmpeg_status(preferred_path: str = "") -> dict[str, Any]:
@@ -153,6 +223,10 @@ class FFmpegRecorder:
         quality_label: str = "",
         use_system_proxy: bool = False,
         referer: str = "https://live.douyin.com/",
+        audio_stream_url: str = "",
+        extra_headers: dict[str, str] | None = None,
+        user_agent: str = "",
+        allow_loopback_test: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self.is_recording():
@@ -167,9 +241,13 @@ class FFmpegRecorder:
                 return {"ok": False, "missing_tool": "ffmpeg", "error": self._last_error}
 
             url = str(stream_url or "").strip()
-            if not url:
-                self._last_error = "未获取到直播拉流地址（请确认主播正在开播）"
+            if not _is_safe_stream_url(url, allow_loopback=allow_loopback_test):
+                self._last_error = "未获取到有效的公开直播拉流地址（请确认主播正在开播）"
                 return {"ok": False, "error": self._last_error}
+
+            audio_url = str(audio_stream_url or "").strip()
+            if audio_url and not _is_safe_stream_url(audio_url, allow_loopback=allow_loopback_test):
+                audio_url = ""
 
             out_dir = Path(save_dir.strip()) if (save_dir and save_dir.strip()) else get_default_recordings_dir()
             try:
@@ -185,33 +263,60 @@ class FFmpegRecorder:
             ext = fmt.lower() if fmt and fmt.lower() in ("mp4", "ts", "flv") else "mp4"
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             safe_anchor = _sanitize_filename(anchor_name or f"room_{self.live_id}")
-            out_file = out_dir / f"{stamp}_{safe_anchor}_{self.live_id}.{ext}"
+            safe_lid = _sanitize_filename(self.live_id)
+            out_file = out_dir / f"{stamp}_{safe_anchor}_{safe_lid}.{ext}"
 
             # For MP4 targets: record internally to crash-safe MPEG-TS first, then losslessly remux to avc3/hev1 faststart MP4.
-            # Why: Live FLV streams change H.264 SPS/PPS mid-broadcast (PK layout switch / CDN edge switch ~50-60m),
+            # Why: Live FLV/HLS streams change H.264 SPS/PPS mid-broadcast (PK layout switch / ad discontinuity / CDN switch),
             # which corrupts static-header avc1 MP4 into macroblock artifacts ("花屏"). MPEG-TS preserves in-band SPS/PPS!
             use_ts_staging = (ext == "mp4")
             rec_target = out_file.with_suffix(".recording.ts") if use_ts_staging else out_file
 
-            ref = (referer or "https://live.douyin.com/").strip()
-            headers = f"User-Agent: {USER_AGENT}\r\nReferer: {ref}\r\n"
+            ua_val = _clean_header_value(user_agent) or USER_AGENT
+            ref = _clean_header_value(referer)
+            hdr_lines = [f"User-Agent: {ua_val}"]
+            if ref:
+                hdr_lines.append(f"Referer: {ref}")
+            if isinstance(extra_headers, dict):
+                for hk, hv in extra_headers.items():
+                    ck = _clean_header_value(hk)
+                    cv = _clean_header_value(hv)
+                    if ck and cv and ck.lower() not in ("user-agent", "referer"):
+                        hdr_lines.append(f"{ck}: {cv}")
+            headers = "\r\n".join(hdr_lines) + "\r\n"
+
+            is_hls = (".m3u8" in url.lower()) or ("hls" in str(quality_label or "").lower()) or bool(audio_url)
+
+            # Per-input network & resilience options MUST precede EACH -i argument in FFmpeg
+            input_net_opts = [
+                "-fflags", "+discardcorrupt",
+                "-thread_queue_size", "1024",
+                "-headers", headers,
+                "-rw_timeout", "15000000",
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_on_network_error", "1",
+                "-reconnect_on_http_error", "5xx",
+                "-reconnect_delay_max", "5",
+                "-http_persistent", "0",
+            ]
             cmd = [
                 binary,
                 "-y",
                 "-hide_banner",
                 "-loglevel", "warning",
-                "-fflags", "+discardcorrupt",
-                "-headers", headers,
-                "-rw_timeout", "15000000",
-                "-reconnect", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
+                *input_net_opts,
                 "-i", url,
-                "-c", "copy",
             ]
+            if audio_url:
+                cmd += [*input_net_opts, "-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"]
+            cmd += ["-max_muxing_queue_size", "1024", "-c", "copy"]
             if use_ts_staging or ext == "ts":
                 cmd += ["-f", "mpegts"]
             elif ext == "flv":
+                # Live HLS carries ADTS AAC which requires aac_adtstoasc bitstream filter when muxing into FLV
+                if is_hls:
+                    cmd += ["-bsf:a", "aac_adtstoasc"]
                 cmd += ["-f", "flv"]
             cmd.append(str(rec_target))
 

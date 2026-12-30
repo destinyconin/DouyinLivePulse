@@ -85,12 +85,17 @@ class UserConfigManager:
         snap = self.snapshot()
         ck = (snap.get("cookie") or "").strip()
         tt_ck = (snap.get("tiktok_cookie") or "").strip()
+        yt_ck = (snap.get("youtube_cookie") or "").strip()
         snap["has_cookie"] = bool(ck)
         snap["cookie_length"] = len(ck)
         snap["has_douyin_login"] = any(k in ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "uid_tt="))
         snap["has_tiktok_cookie"] = bool(tt_ck)
         snap["tiktok_cookie_length"] = len(tt_ck)
         snap["has_tiktok_login"] = any(k in tt_ck for k in ("sessionid=", "sessionid_ss=", "sid_tt=", "sid_guard=", "uid_tt=", "uid_tt_ss="))
+        yt_keys = {seg.split("=", 1)[0].strip() for seg in yt_ck.split(";") if "=" in seg}
+        snap["has_youtube_cookie"] = bool(yt_ck)
+        snap["youtube_cookie_length"] = len(yt_ck)
+        snap["has_youtube_login"] = bool(yt_keys.intersection({"SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "__Secure-3PSID", "LOGIN_INFO"}))
         ff_pref = snap["recorder"].get("ffmpeg_path", "") if self.desktop_mode else ""
         detected_ff = detect_ffmpeg_binary(ff_pref)
         snap["recorder"]["resolved_ffmpeg"] = detected_ff
@@ -166,6 +171,10 @@ class UserConfigManager:
     def get_tiktok_cookie(self) -> str:
         with self._lock:
             return str(self._data.get("tiktok_cookie") or "")
+
+    def get_youtube_cookie(self) -> str:
+        with self._lock:
+            return str(self._data.get("youtube_cookie") or "")
 
     def get_saved_rooms(self) -> list[dict[str, Any]]:
         with self._lock:

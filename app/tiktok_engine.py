@@ -103,8 +103,11 @@ def parse_cookie_map(raw_cookie: str) -> dict[str, str]:
 
 
 def detect_cookie_platform(raw_input: str) -> str:
-    """Detect whether a pasted cURL / Cookie clearly belongs to 'douyin', 'tiktok', or 'unknown'."""
+    """Detect whether a pasted cURL / Cookie clearly belongs to 'douyin', 'tiktok', 'youtube', or 'unknown'."""
     low = str(raw_input or "").lower()
+    if any(d in low for d in ("youtube.com", "sapisid=", "__secure-3papisid=", "visitor_info1_live=", "login_info=")):
+        if "douyin.com" not in low and "tiktok.com" not in low:
+            return "youtube"
     if any(d in low for d in ("tiktok.com", "tiktokv.com", "tt-target-idc=", "tt_chain_token=", "tiktok_webapp_theme=")):
         if "douyin.com" not in low:
             return "tiktok"
@@ -115,18 +118,19 @@ def detect_cookie_platform(raw_input: str) -> str:
 
 
 def validate_tiktok_cookie(raw_input: str, test_network: bool = True) -> dict[str, Any]:
-    """Normalize, guard against Douyin mix-up, and validate a TikTok login Cookie."""
+    """Normalize, guard against Douyin/YouTube mix-up, and validate a TikTok login Cookie."""
     from app.live_engine import normalize_cookie_input
 
     detected = detect_cookie_platform(raw_input)
-    if detected == "douyin":
+    if detected in ("douyin", "youtube"):
+        lbl = "抖音 (国内版)" if detected == "douyin" else "YouTube"
         return {
             "ok": False,
-            "wrong_platform": "douyin",
+            "wrong_platform": detected,
             "has_login": False,
             "token_count": 0,
             "normalized_cookie": "",
-            "message": "⚠️ 检测到您粘贴的是【抖音 (国内版)】Cookie！请切换到「抖音」标签页保存，避免与 TikTok Cookie 混淆。",
+            "message": f"⚠️ 检测到您粘贴的是【{lbl}】Cookie！请切换到对应标签页保存，避免与 TikTok Cookie 混淆。",
         }
 
     norm = normalize_cookie_input(raw_input)

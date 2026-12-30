@@ -129,6 +129,9 @@
     lastSavedClipPath: "",
   };
 
+  let openCookieModalFn = null;
+  let setCookieModalPlatformFn = null;
+
   // ---------- Helpers ----------
 
   function escapeHtml(s) {
@@ -136,7 +139,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function safeImgUrl(url) {
@@ -363,8 +367,8 @@
     }
     if ($("cookieModalSub")) {
       $("cookieModalSub").textContent = desk
-        ? "抖音 (国内版) 与 TikTok (国际版) 完全独立存储在本机，支持内置浏览器窗口一键登录抓 Cookie，互不混淆覆盖。"
-        : "抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。";
+        ? "抖音、TikTok 与 YouTube 完全独立存储在本机，支持内置浏览器窗口一键登录抓 Cookie（Twitch 无需 Cookie 即可录制）。"
+        : "抖音、TikTok 与 YouTube 完全独立存储与热重载，互不混淆覆盖（Twitch 无需 Cookie 即可监控与录制）。";
     }
     if ($("delRoomRecHint")) {
       $("delRoomRecHint").textContent = desk
@@ -805,8 +809,34 @@
     state._sigs = { rooms: "", rank: "", ecom: "", pk: "", insights: "", trend: "" };
   }
 
+  function getRoomPlatform(r) {
+    const p = String(r?.platform || r?.room?.platform || "").toLowerCase();
+    if (p === "tiktok" || p === "youtube" || p === "twitch" || p === "douyin") return p;
+    const lid = String(r?.live_id || r || "").toLowerCase();
+    if (lid.startsWith("tt:")) return "tiktok";
+    if (lid.startsWith("yt:")) return "youtube";
+    if (lid.startsWith("tw:")) return "twitch";
+    return "douyin";
+  }
+
   function isTikTokRoom(r) {
-    return (r?.platform || r?.room?.platform || "").toLowerCase() === "tiktok" || String(r?.live_id || "").startsWith("tt:");
+    return getRoomPlatform(r) === "tiktok";
+  }
+
+  function platformBadgeHtml(r, compact = false) {
+    const p = getRoomPlatform(r);
+    if (p === "tiktok") return `<span class="plat-tag plat-tt">${compact ? "TT" : "TikTok"}</span>`;
+    if (p === "youtube") return `<span class="plat-tag plat-yt">${compact ? "YT" : "YouTube"}</span>`;
+    if (p === "twitch") return `<span class="plat-tag plat-tw">${compact ? "TW" : "Twitch"}</span>`;
+    return `<span class="plat-tag plat-dy">抖音</span>`;
+  }
+
+  function platformPrefixText(r) {
+    const p = getRoomPlatform(r);
+    if (p === "tiktok") return "[TikTok] ";
+    if (p === "youtube") return "[YouTube] ";
+    if (p === "twitch") return "[Twitch] ";
+    return "";
   }
 
   function selectRoom(roomId) {
@@ -869,11 +899,17 @@
     const dyLogin = Boolean(state.config?.has_douyin_login);
     const ttHas = Boolean(state.config?.has_tiktok_cookie);
     const ttLogin = Boolean(state.config?.has_tiktok_login);
+    const ytHas = Boolean(state.config?.has_youtube_cookie);
+    const ytLogin = Boolean(state.config?.has_youtube_login);
     $("cookieLed").classList.toggle("ok", dyLogin);
     $("cookieLed").classList.toggle("warn", dyHas && !dyLogin);
     if ($("ttCookieLed")) {
       $("ttCookieLed").classList.toggle("ok", ttLogin);
       $("ttCookieLed").classList.toggle("warn", ttHas && !ttLogin);
+    }
+    if ($("ytCookieLed")) {
+      $("ytCookieLed").classList.toggle("ok", ytLogin);
+      $("ytCookieLed").classList.toggle("warn", ytHas && !ytLogin);
     }
     if ($("ckTabStatusDouyin")) {
       const el = $("ckTabStatusDouyin");
@@ -884,6 +920,11 @@
       const el = $("ckTabStatusTikTok");
       el.textContent = ttLogin ? "已登录" : (ttHas ? "仅游客" : "未配置");
       el.className = `ck-plat-state ${ttLogin ? "logged" : (ttHas ? "guest" : "")}`;
+    }
+    if ($("ckTabStatusYouTube")) {
+      const el = $("ckTabStatusYouTube");
+      el.textContent = ytLogin ? "已登录" : (ytHas ? "仅游客" : "未配置");
+      el.className = `ck-plat-state ${ytLogin ? "logged" : (ytHas ? "guest" : "")}`;
     }
     $("ffmpegLed").classList.toggle("ok", Boolean(state.config?.recorder?.ffmpeg_available));
     renderRecentDropdown();
@@ -979,9 +1020,8 @@
     const pf = state.roomPlatformFilter || "all";
     const kw = (state.roomFilterKeyword || "").trim().toLowerCase();
     const filtered = rooms.filter((r) => {
-      const isTt = isTikTokRoom(r);
-      if (pf === "tiktok" && !isTt) return false;
-      if (pf === "douyin" && isTt) return false;
+      const rp = getRoomPlatform(r);
+      if (pf !== "all" && rp !== pf) return false;
       if (kw) {
         const hay = `${r.task?.alias || ""} ${r.room?.anchor_name || ""} ${r.live_id || ""}`.toLowerCase();
         if (!hay.includes(kw)) return false;
@@ -997,7 +1037,7 @@
     state._sigs.rooms = sig;
 
     if (!filtered.length) {
-      list.innerHTML = `<div class="room-tabs-empty">${rooms.length ? "没有匹配的监控房间" : "暂未添加直播间 · 在上方输入抖音房间号或 TikTok @用户名点击「添加监控」"}</div>`;
+      list.innerHTML = `<div class="room-tabs-empty">${rooms.length ? "没有匹配的监控房间" : "暂未添加直播间 · 在上方输入抖音 / TikTok / YouTube / Twitch 直播链接点击「添加监控」"}</div>`;
       return;
     }
 
@@ -1005,8 +1045,7 @@
       .map((r) => {
         const active = r.live_id === state.activeRoomId ? "active" : "";
         const name = r.task?.alias || r.room?.anchor_name || r.live_id;
-        const isTt = isTikTokRoom(r);
-        const platTag = isTt ? `<span class="plat-tag plat-tt">TT</span>` : `<span class="plat-tag plat-dy">抖音</span>`;
+        const platTag = platformBadgeHtml(r, true);
         const recDot = r.recording?.recording ? `<span class="rt-rec">●REC</span>` : "";
         const pkDot = r.pk?.active ? `<span class="rt-pk">⚔PK</span>` : "";
         const ecomDot = r.ecom?.has_cart ? `<span class="rt-ecom">${r.ecom.is_local_life ? "🎟" : "🛒"}${r.ecom.session_sales > 0 ? "+" + formatCompact(r.ecom.session_sales) : (r.ecom.cart_total || "")}</span>` : "";
@@ -1211,13 +1250,21 @@
     recBtn.className = isRec ? "btn btn-danger-active btn-sm" : "btn btn-outline-danger btn-sm";
 
     $("roomEditTaskBtn").disabled = false;
-    const isTt = isTikTokRoom(a);
+    const plat = getRoomPlatform(a);
+    const isNonDy = plat !== "douyin";
     if ($("roomSvJumpBtn")) {
-      $("roomSvJumpBtn").disabled = isTt;
-      $("roomSvJumpBtn").title = isTt ? "TikTok 直播暂不支持抖音短视频画像" : "一键分析该主播的短视频与受众画像";
+      $("roomSvJumpBtn").disabled = isNonDy;
+      $("roomSvJumpBtn").title = isNonDy ? "非抖音直播间暂不支持抖音短视频画像" : "一键分析该主播的短视频与受众画像";
     }
     if ($("roomDeleteBtn")) $("roomDeleteBtn").disabled = false;
-    $("roomAnchor").textContent = `${isTt ? "[TikTok] " : ""}${a.room?.anchor_name || a.task?.alias || `直播间 ${a.live_id}`}`;
+    $("roomAnchor").textContent = `${platformPrefixText(a)}${a.room?.anchor_name || a.task?.alias || `直播间 ${a.live_id}`}`;
+    // If YouTube live is connected without stream URL due to datacenter LOGIN_REQUIRED, allow clicking Record to show clear guidance!
+    if (plat === "youtube" && !isRec && !isFin && !a.has_stream && a.status === "connected" && a.stream_hint) {
+      recBtn.disabled = false;
+      recBtn.title = a.stream_hint;
+    } else {
+      recBtn.title = "";
+    }
 
     // P0.1 Official Live Rankings & P0.2 Exact Anchor Followers on Room Banner
     const an = a.analytics || {};
@@ -2142,13 +2189,20 @@
     const gifterCount = Number(st.gifter_count || 0);
     const sessionGifterCount = Number(st.session_gifter_count || 0);
     const rankPaidCount = Number(st.ranklist_paid_count || 0);
+    const activePlat = getRoomPlatform(state.active);
+    const unitLabel = activePlat === "twitch" ? "Bits" : (activePlat === "youtube" ? "SC" : (activePlat === "tiktok" ? "币" : "音浪"));
     $("kpiDiamonds").textContent = st.inferred_total_soundwave_str || formatCompact(inferredWave);
-    $("kpiDiamonds").title =
-      `综合精准总音浪：${inferredWave.toLocaleString("zh-CN")}（${st.ranklist_source_label || "实时统计"}）\n` +
-      `官方房间音浪：${Number(st.room_fan_ticket || 0).toLocaleString("zh-CN")} | 贡献榜累加：${Number(st.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} | 本场实时新增：${Number(st.total_diamonds || 0).toLocaleString("zh-CN")}\n` +
-      `精准送礼人数（去重）：${gifterCount} 人（榜单付费 ${rankPaidCount} 人 · 本场实时 ${sessionGifterCount} 人 · 礼物 ${Number(st.gift_units || 0)} 件）`;
-    $("kpiSoundwaveSubLabel").textContent = `送礼 ${gifterCount.toLocaleString("zh-CN")} 人`;
-    $("kpiGiftUnits").textContent = st.inferred_rmb_str || `¥${(inferredWave / 10).toFixed(1)}`;
+    $("kpiDiamonds").title = activePlat === "douyin"
+      ? (
+        `综合精准总音浪：${inferredWave.toLocaleString("zh-CN")}（${st.ranklist_source_label || "实时统计"}）\n` +
+        `官方房间音浪：${Number(st.room_fan_ticket || 0).toLocaleString("zh-CN")} | 贡献榜累加：${Number(st.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} | 本场实时新增：${Number(st.total_diamonds || 0).toLocaleString("zh-CN")}\n` +
+        `精准送礼人数（去重）：${gifterCount} 人（榜单付费 ${rankPaidCount} 人 · 本场实时 ${sessionGifterCount} 人 · 礼物 ${Number(st.gift_units || 0)} 件）`
+      )
+      : `本场打赏统计：${inferredWave.toLocaleString("zh-CN")} ${unitLabel} · 打赏人数 ${gifterCount} 人`;
+    $("kpiSoundwaveSubLabel").textContent = `打赏 ${gifterCount.toLocaleString("zh-CN")} 人`;
+    $("kpiGiftUnits").textContent = activePlat === "douyin"
+      ? (st.inferred_rmb_str || `¥${(inferredWave / 10).toFixed(1)}`)
+      : (activePlat === "twitch" ? `${formatCompact(inferredWave)} Bits` : (activePlat === "youtube" ? `${Number(st.gift_units || 0)} 条 SC` : `${formatCompact(inferredWave)} 币`));
 
     const fcTotal = Number(st.fansclub_total_members || 0);
     const fcJoin = Number(st.fansclub_join_count || 0);
@@ -2156,11 +2210,13 @@
     const fcLight = Number(st.fansclub_light_count || 0);
     const fcEvents = Number(st.fansclub_count || 0);
     const fcActive = Number(st.fansclub_active_seen || 0);
-    $("kpiFansLabel").textContent = st.fansclub_name ? `粉丝团·${st.fansclub_name}` : "粉丝团全景";
+    $("kpiFansLabel").textContent = activePlat === "twitch"
+      ? "频道订阅 (Sub)"
+      : (activePlat === "youtube" ? "频道会员" : (st.fansclub_name ? `粉丝团·${st.fansclub_name}` : "粉丝团全景"));
     $("kpiFansMain").textContent = fcTotal > 0 ? (st.fansclub_total_members_str || formatCompact(fcTotal)) : formatCompact(fcEvents);
     $("kpiFansMain").title = fcTotal > 0
       ? `粉丝团总人数：${fcTotal.toLocaleString("zh-CN")} 人（本场去重入团 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}）`
-      : `本场去重粉丝团互动：${fcEvents.toLocaleString("zh-CN")}（入团 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}，暂未收到总团员数广播）`;
+      : `本场去重粉丝团/订阅互动：${fcEvents.toLocaleString("zh-CN")}（新增 ${fcJoin} · 升级 ${fcUpg} · 点亮 ${fcLight}）`;
     $("kpiFansBreakdown").textContent = `入${fcJoin}·升${fcUpg}·亮${fcLight}`;
     $("kpiFansActive").textContent = `活${formatCompact(fcActive)}`;
 
@@ -2182,20 +2238,19 @@
     const focusTotal = Number(st.gift_count || 0) + fcEvents;
     if ($("tabGiftFocusCnt")) $("tabGiftFocusCnt").textContent = formatCompact(focusTotal);
     if ($("giftFocusMeta")) {
-      $("giftFocusMeta").textContent = `礼物 ${formatCompact(st.gift_units || 0)} 件 · 新增 ${formatCompact(st.total_diamonds || 0)} 音浪 · 粉丝团 ${formatCompact(fcEvents)} 条`;
+      $("giftFocusMeta").textContent = `打赏 ${formatCompact(st.gift_units || 0)} 次 · 新增 ${formatCompact(st.total_diamonds || 0)} ${unitLabel} · 粉丝/会员 ${formatCompact(fcEvents)} 条`;
     }
 
     const gifters = (st.top_gifters || []).filter((g) => Number(g.score ?? g.diamonds ?? 0) > 0);
     const rkCount = gifters.length;
     $("rankCountBadge").textContent = `当场 ${gifterCount}人`;
-    $("rankCountBadge").title = `当场直播去重送礼人数：${gifterCount} 人（仅统计当场直播有实际音浪贡献的观众）`;
+    $("rankCountBadge").title = `当场直播去重打赏人数：${gifterCount} 人`;
     if ($("mwbRankCnt")) $("mwbRankCnt").textContent = formatCompact(gifterCount);
     if ($("mwbFeedCnt")) $("mwbFeedCnt").textContent = formatCompact(Number(st.chat_count || 0) + Number(st.gift_count || 0));
-    const isTT = isTikTokRoom(state.active);
     const tipEl = $("rankHiddenTip");
     tipEl.classList.toggle("hidden", !st.ranklist_score_hidden);
     if (st.ranklist_score_hidden) {
-      tipEl.textContent = isTT
+      tipEl.textContent = activePlat === "tiktok"
         ? "TikTok 在线贡献榜需登录态 · 点此扫码配置 TikTok Cookie"
         : "当前隐藏贡献分 · 点此扫码或配置抖音登录 Cookie 解锁";
     }
@@ -2213,9 +2268,9 @@
           .map((g, idx) => {
             const rankNo = g.display_rank || g.rank || idx + 1;
             const sc = Number(g.score ?? g.diamonds ?? 0);
-            const unitTxt = isTikTokRoom(state.active) ? "币" : "音浪";
+            const unitTxt = activePlat === "tiktok" ? "币" : (activePlat === "twitch" ? "Bits" : (activePlat === "youtube" ? "SC" : "音浪"));
             const scLabel = `${formatCompact(sc)} ${unitTxt}`;
-            const rmbHint = !isTikTokRoom(state.active) && sc > 0 ? `<span class="gifter-rmb">¥${(sc / 10).toFixed(1)}</span>` : "";
+            const rmbHint = activePlat === "douyin" && sc > 0 ? `<span class="gifter-rmb">¥${(sc / 10).toFixed(1)}</span>` : "";
             const lvBadge = Number(g.pay_level || 0) > 0 ? `<span class="u-badge u-pay">Lv.${g.pay_level}</span>` : "";
             return `
             <div class="gifter-item">
@@ -2255,14 +2310,18 @@
         const st = r.stats || {};
         const name = r.task?.alias || r.room?.anchor_name || r.live_id;
         const isRec = Boolean(r.recording?.recording);
+        const isFin = Boolean(r.recording?.finalizing);
+        const plat = getRoomPlatform(r);
+        const ytNeedCk = Boolean(plat === "youtube" && !isRec && !isFin && !r.has_stream && r.status === "connected" && r.stream_hint);
+        const recDisabled = isFin || (!isRec && !r.has_stream && !ytNeedCk);
+        const recBtnText = isFin ? "封装中" : (isRec ? "停录" : "录制");
         const recTag = isRec ? `<span class="rec-live-pill">● REC ${formatDuration(r.recording.duration_sec)}</span>` : "";
         const pkTag = r.pk?.active
           ? `<span class="rt-pk">⚔ PK ${formatCompact(r.pk.self_score)}:${formatCompact(r.pk.opponent_score)}</span>`
           : r.pk?.total_matches > 0
             ? `<span class="pill-muted">PK ${r.pk.total_matches}场 (${r.pk.wins || 0}胜${r.pk.losses || 0}负)</span>`
             : "";
-        const isTt = isTikTokRoom(r);
-        const platTag = isTt ? `<span class="plat-tag plat-tt">TikTok</span>` : `<span class="plat-tag plat-dy">抖音</span>`;
+        const platTag = platformBadgeHtml(r, false);
         const ecomTag = r.ecom?.has_cart
           ? `<span class="rt-ecom">${r.ecom.is_local_life ? "🎟" : "🛒"} ${r.ecom.session_gmv > 0 ? formatYuan(r.ecom.session_gmv) : `${r.ecom.cart_total || 0}品`}</span>`
           : "";
@@ -2289,7 +2348,7 @@
             <span class="sub-text mono-text">房间: ${escapeHtml(r.live_id)} · ${formatDuration(st.uptime_sec || 0)}</span>
             <div class="ov-actions">
               <button class="btn ${r.running ? "btn-secondary" : "btn-primary"} btn-xxs" data-ov-toggle="${escapeHtml(r.live_id)}" data-running="${r.running ? "1" : "0"}">${r.running ? "停止" : "启动"}</button>
-              <button class="btn ${isRec ? "btn-danger-active" : "btn-outline-danger"} btn-xxs" data-ov-rec="${escapeHtml(r.live_id)}" data-rec="${isRec ? "1" : "0"}" ${!isRec && !r.has_stream ? "disabled" : ""}>${isRec ? "停录" : "录制"}</button>
+              <button class="btn ${isRec ? "btn-danger-active" : "btn-outline-danger"} btn-xxs" data-ov-rec="${escapeHtml(r.live_id)}" data-rec="${isRec ? "1" : "0"}" ${recDisabled ? "disabled" : ""} ${ytNeedCk ? `title="${escapeHtml(r.stream_hint)}"` : ""}>${recBtnText}</button>
               <button class="btn btn-outline-danger btn-xxs" data-ov-del="${escapeHtml(r.live_id)}" data-ov-name="${escapeHtml(name)}" title="删除房间及全部数据">删除</button>
             </div>
           </div>
@@ -2640,7 +2699,7 @@
         return `
         <tr class="${isSel ? "history-row-active" : ""}">
           <td>
-            <strong>${escapeHtml(r.anchor_name || r.live_id)}</strong>
+            <div class="head-inline">${platformBadgeHtml(r, true)} <strong>${escapeHtml(r.anchor_name || r.live_id)}</strong></div>
             <div class="sub-text mono-text">${escapeHtml(r.live_id)}</div>
           </td>
           <td>${stBadge}</td>
@@ -2923,7 +2982,7 @@
           : "";
         return `
         <tr>
-          <td><strong>${escapeHtml(r.anchor_name)}</strong><div class="sub-text mono-text">${escapeHtml(r.live_id)}</div></td>
+          <td><div class="head-inline">${platformBadgeHtml(r.live_id, true)} <strong>${escapeHtml(r.anchor_name)}</strong></div><div class="sub-text mono-text">${escapeHtml(r.live_id)}</div></td>
           <td style="max-width:240px">
             <div class="mono-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(r.file_path || r.filename)}">${escapeHtml(r.filename)}</div>
             ${customDirHint}
@@ -3205,9 +3264,9 @@
   function renderSvQuickAnchors() {
     const box = $("svQuickAnchors");
     if (!box) return;
-    const rooms = state.rooms || [];
+    const rooms = (state.rooms || []).filter((r) => getRoomPlatform(r) === "douyin");
     if (!rooms.length) {
-      box.innerHTML = `<span class="sub-text">暂无正在监控的主播，可直接在上方输入达人名或视频链接</span>`;
+      box.innerHTML = `<span class="sub-text">暂无正在监控的抖音主播，可直接在上方输入达人名或视频链接</span>`;
       return;
     }
     box.innerHTML = rooms.map((r) => {
@@ -4434,10 +4493,17 @@
 
   function renderRankModalTable() {
     const rk = state.ranklistData || {};
+    const plat = getRoomPlatform(state.active);
+    const isDy = plat === "douyin";
+    const unitTxt = plat === "twitch" ? "Bits" : (plat === "youtube" ? "SC" : (plat === "tiktok" ? "币" : "音浪"));
     $("rmRankSum").textContent = `${Number(rk.ranklist_soundwave_sum || 0).toLocaleString("zh-CN")} / +${Number(rk.session_diamonds || 0).toLocaleString("zh-CN")}`;
-    $("rmInferredTotal").textContent = `${Number(rk.inferred_total_soundwave || 0).toLocaleString("zh-CN")} (${rk.inferred_rmb_str || "¥0.0"})`;
-    $("rmMeta").textContent = `送礼 ${rk.gifter_count || 0} 人 (实时 ${rk.session_gifter_count || 0}) · ${rk.updated_at || "--:--:--"}`;
-    $("rankModalSource").textContent = `数据来源：${rk.source_label || "直播间在线贡献榜"}（已排除 0 音浪观众；1 贡献值 = 1 音浪，10 音浪 = ¥1）`;
+    $("rmInferredTotal").textContent = isDy
+      ? `${Number(rk.inferred_total_soundwave || 0).toLocaleString("zh-CN")} (${rk.inferred_rmb_str || "¥0.0"})`
+      : `${Number(rk.inferred_total_soundwave || 0).toLocaleString("zh-CN")} ${unitTxt}`;
+    $("rmMeta").textContent = `打赏 ${rk.gifter_count || 0} 人 (实时 ${rk.session_gifter_count || 0}) · ${rk.updated_at || "--:--:--"}`;
+    $("rankModalSource").textContent = isDy
+      ? `数据来源：${rk.source_label || "直播间在线贡献榜"}（已排除 0 音浪观众；1 贡献值 = 1 音浪，10 音浪 = ¥1）`
+      : `数据来源：${rk.source_label || "本场实时打赏统计"}（单位：${unitTxt}，已排除 0 贡献观众）`;
     $("rankUnlockCookieBtn").classList.toggle("hidden", !rk.score_hidden);
 
     const kw = (state.rankSearch || "").trim().toLowerCase();
@@ -4446,21 +4512,22 @@
     );
     const tbody = $("rankTableBody");
     if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">当场直播暂无有音浪贡献的用户</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-mini">当场直播暂无打赏贡献记录</td></tr>`;
       return;
     }
     tbody.innerHTML = items
       .map((it) => {
         const sc = Number(it.score || 0);
         const pct = Number(it.share_pct || 0);
+        const idLbl = isDy ? "抖音号: " : "ID: ";
         return `
         <tr>
           <td><span class="gifter-rank r${it.display_rank <= 3 ? it.display_rank : ""}">${it.display_rank}</span></td>
-          <td><strong>${escapeHtml(it.nickname)}</strong>${it.display_id ? `<div class="sub-text mono-text">抖音号: ${escapeHtml(it.display_id)}</div>` : ""}</td>
+          <td><strong>${escapeHtml(it.nickname)}</strong>${it.display_id ? `<div class="sub-text mono-text">${idLbl}${escapeHtml(it.display_id)}</div>` : ""}</td>
           <td>${it.pay_level > 0 ? `<span class="u-badge u-pay">Lv.${it.pay_level}</span>` : "-"}</td>
           <td class="mono-text text-accent" style="text-align:right">${sc > 0 ? sc.toLocaleString("zh-CN") : rk.score_hidden ? "隐藏" : "0"}</td>
           <td class="mono-text">${sc > 0 ? pct.toFixed(1) + "%" : "-"}</td>
-          <td class="mono-text" style="text-align:right">${sc > 0 ? "¥" + (sc / 10).toFixed(1) : "-"}</td>
+          <td class="mono-text" style="text-align:right">${isDy && sc > 0 ? "¥" + (sc / 10).toFixed(1) : "-"}</td>
         </tr>`;
       })
       .join("");
@@ -4582,26 +4649,28 @@
   function handleDesktopCookieEvent(ev) {
     if (!ev) return;
     const stEl = $("desktopLoginStatus");
-    const plat = ev.platform === "tiktok" ? "tiktok" : "douyin";
-    const label = plat === "tiktok" ? "TikTok" : "抖音";
+    const rawP = String(ev.platform || "").toLowerCase();
+    const plat = rawP === "tiktok" ? "tiktok" : (rawP === "youtube" ? "youtube" : "douyin");
+    const label = plat === "tiktok" ? "TikTok" : (plat === "youtube" ? "YouTube" : "抖音");
+    const sameTab = state.cookieModalPlatform === plat;
     if (ev.status === "waiting") {
-      if (stEl) stEl.textContent = `已打开 ${label} 内置登录窗口，请在窗口中完成登录，登录成功后会自动抓取并保存...`;
+      if (stEl && sameTab) stEl.textContent = `已打开 ${label} 内置登录窗口，请在窗口中完成登录，登录成功后会自动抓取并保存...`;
     } else if (ev.status === "captured") {
       if (ev.config) {
         state.config = ev.config;
         applyConfigUI();
       }
-      if (state.cookieModalPlatform === plat && $("cookieTextarea")) {
+      if (sameTab && $("cookieTextarea")) {
         $("cookieTextarea").value = ev.cookie || "";
       }
-      if (stEl) {
+      if (stEl && sameTab) {
         stEl.textContent = ev.is_logged_in
           ? `✅ 已自动捕获【${label}】登录态 Cookie（共 ${ev.token_count || 0} 个字段）并保存生效！`
           : `已抓取【${label}】Cookie（共 ${ev.token_count || 0} 个字段，未检测到登录态）。`;
       }
       showToast(`已自动捕获并保存【${label}】Cookie！`, "success");
     } else if (ev.status === "closed") {
-      if (stEl) stEl.textContent = `${label} 内置登录窗口已关闭。如未捕获到，可重新打开窗口或在下方粘贴 cURL。`;
+      if (stEl && sameTab) stEl.textContent = `${label} 内置登录窗口已关闭。如未捕获到，可重新打开窗口或在下方粘贴 cURL。`;
     }
   }
 
@@ -4845,6 +4914,9 @@
     } catch (err) {
       if (err.data?.missing_tool === "ffmpeg" || String(err.message || "").includes("未检测到 FFmpeg")) {
         openToolsModal("未检测到 FFmpeg，无法开始录制。点击下方按钮即可一键自动部署，部署完成后立即可用。");
+      } else if (err.data?.need_youtube_cookie || String(err.message || "").includes("Cookie → YouTube")) {
+        showToast(err.message, "error");
+        if (typeof openCookieModalFn === "function") openCookieModalFn("youtube");
       } else {
         showToast(err.message, "error");
       }
@@ -5047,7 +5119,7 @@
 
     const quickAdd = async () => {
       const raw = $("roomInput").value.trim();
-      if (!raw) { showToast("请先输入抖音直播间号/链接 或 TikTok @用户名", "error"); return; }
+      if (!raw) { showToast("请输入抖音 / TikTok / YouTube / Twitch 直播链接或频道", "error"); return; }
       const btn = $("quickAddBtn");
       btn.disabled = true;
       btn.textContent = "添加中...";
@@ -5411,43 +5483,53 @@
     };
 
     const setCookieModalPlatform = (plat) => {
-      const target = plat === "tiktok" ? "tiktok" : "douyin";
-      if (state.qrSessionId && state.qrPlatform !== target) {
-        cancelActiveQrSession(true);
-      } else if (state.qrSessionId) {
+      const target = plat === "tiktok" ? "tiktok" : (plat === "youtube" ? "youtube" : "douyin");
+      if (state.qrSessionId) {
         cancelActiveQrSession(true);
       }
       state.cookieModalPlatform = target;
       const isTT = target === "tiktok";
+      const isYT = target === "youtube";
+      const lbl = isTT ? "TikTok" : (isYT ? "YouTube" : "抖音");
 
       document.querySelectorAll("#cookiePlatformTabs .ck-plat-tab").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.ckplat === target);
       });
 
       const banner = $("ckPlatformBanner");
-      banner.className = `ck-platform-banner ${isTT ? "ck-banner-tiktok" : "ck-banner-douyin"}`;
-      $("ckBannerTitle").textContent = isTT
-        ? "当前正在配置：【TikTok (国际版)】Cookie（与抖音完全隔离）"
-        : "当前正在配置：【抖音 (国内版)】Cookie（与 TikTok 完全隔离）";
-      $("ckBannerDesc").textContent = isTT
-        ? "独立存储于 tiktok_cookie 槽位，绝不影响抖音。公开弹幕/礼物/录制可免 Cookie，登录后可解锁在线贡献榜与更高并发稳定性。"
-        : "独立存储于 cookie 槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众画像分析。";
+      banner.className = `ck-platform-banner ${isTT ? "ck-banner-tiktok" : (isYT ? "ck-banner-youtube" : "ck-banner-douyin")}`;
+      $("ckBannerTitle").textContent = isYT
+        ? "当前正在配置：【YouTube】Cookie（独立隔离 · 用于解锁云服务器/受限流录制）"
+        : (isTT
+          ? "当前正在配置：【TikTok (国际版)】Cookie（与抖音完全隔离）"
+          : "当前正在配置：【抖音 (国内版)】Cookie（与 TikTok 完全隔离）");
+      $("ckBannerDesc").textContent = isYT
+        ? "本地家用网络一般免 Cookie 即可录制 YouTube 直播；如在云服务器或遇到 YouTube 要求登录验证，配置此 Cookie 即可直接无损录制（支持 cURL / Netscape cookies.txt）。"
+        : (isTT
+          ? "独立存储于 tiktok_cookie 槽位，绝不影响抖音。公开弹幕/礼物/录制可免 Cookie，登录后可解锁在线贡献榜与更高并发稳定性。"
+          : "独立存储于 cookie 槽位，绝不影响 TikTok。登录态可解锁直播间隐藏贡献分、小黄车完整商品与短视频受众画像分析。");
 
-      $("ckManualHint").innerHTML = isTT
-        ? `<strong>推荐：在您本人电脑浏览器完成登录后 5 秒导入 TikTok Cookie：</strong><br/>`
-          + `• <strong>方式 A（完整 Cookie · 推荐，含区域 IDC）</strong>：在 <a href="https://www.tiktok.com/login" target="_blank" rel="noopener">www.tiktok.com</a> 登录（含短信/密码验证）后刷新，按 <code>F12</code> → <strong>网络 (Network)</strong> → 右键任意 <code>www.tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存；<br/>`
-          + `• <strong>方式 B（仅复制 1 个值 / JSON）</strong>：按 <code>F12</code> → <strong>应用 (Application)</strong> → <strong>Cookie</strong> → <code>https://www.tiktok.com</code> → 复制 <code>sessionid</code> 的值直接粘贴（同时支持 Cookie-Editor JSON；误贴抖音会自动拦截）。`
-        : `<strong>备选手动方式（复制抖音 cURL）：</strong><br/>1. 浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener">live.douyin.com</a> 登录抖音；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>live.douyin.com</code> 请求 → <strong>复制为 cURL (bash)</strong>（勿用 <code>document.cookie</code>，读不到 HttpOnly <code>sessionid</code>）；<br/>3. 整段粘贴到下方保存（若误贴 TikTok Cookie 会自动拦截，防止混淆）。`;
+      $("ckManualHint").innerHTML = isYT
+        ? `<strong>快速导入 YouTube Cookie（5 秒完成）：</strong><br/>`
+          + `• <strong>方式 A（浏览器 F12 复制 cURL · 推荐）</strong>：打开 <a href="https://www.youtube.com/" target="_blank" rel="noopener">www.youtube.com</a> 登录谷歌账号后刷新，按 <code>F12</code> → <strong>网络 (Network)</strong> → 右键任意 <code>www.youtube.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存；<br/>`
+          + `• <strong>方式 B（cookies.txt 导出）</strong>：使用浏览器插件 <em>Get cookies.txt LOCALLY</em> 导出 YouTube <code>cookies.txt</code> 全文粘贴保存（需含 <code>SAPISID</code> / <code>__Secure-3PAPISID</code>）。`
+        : (isTT
+          ? `<strong>推荐：在您本人电脑浏览器完成登录后 5 秒导入 TikTok Cookie：</strong><br/>`
+            + `• <strong>方式 A（完整 Cookie · 推荐，含区域 IDC）</strong>：在 <a href="https://www.tiktok.com/login" target="_blank" rel="noopener">www.tiktok.com</a> 登录（含短信/密码验证）后刷新，按 <code>F12</code> → <strong>网络 (Network)</strong> → 右键任意 <code>www.tiktok.com</code> 请求 → <strong>复制为 cURL (bash)</strong> → 整段粘贴保存；<br/>`
+            + `• <strong>方式 B（仅复制 1 个值 / JSON）</strong>：按 <code>F12</code> → <strong>应用 (Application)</strong> → <strong>Cookie</strong> → <code>https://www.tiktok.com</code> → 复制 <code>sessionid</code> 的值直接粘贴（同时支持 Cookie-Editor JSON；误贴抖音会自动拦截）。`
+          : `<strong>备选手动方式（复制抖音 cURL）：</strong><br/>1. 浏览器打开 <a href="https://live.douyin.com/" target="_blank" rel="noopener">live.douyin.com</a> 登录抖音；<br/>2. 按 <code>F12</code> → <strong>网络 (Network)</strong> → 刷新 → 右键任意 <code>live.douyin.com</code> 请求 → <strong>复制为 cURL (bash)</strong>（勿用 <code>document.cookie</code>，读不到 HttpOnly <code>sessionid</code>）；<br/>3. 整段粘贴到下方保存（若误贴其他平台 Cookie 会自动拦截，防止混淆）。`);
 
-      $("openDouyinWebBtn").textContent = isTT ? "打开 TikTok 网页版" : "打开抖音网页版";
-      $("autoGuestCookieBtn").classList.toggle("hidden", isTT);
-      $("ckTextareaLabel").textContent = isTT
-        ? "手动粘贴【TikTok】cURL 命令 / Cookie-Editor JSON / Cookie 请求头"
-        : "手动粘贴【抖音】cURL 命令 / Cookie-Editor JSON / Cookie 请求头";
-      $("cookieTextarea").value = isTT ? (state.config?.tiktok_cookie || "") : (state.config?.cookie || "");
-      $("saveCookieBtn").textContent = isTT ? "保存【TikTok】Cookie" : "保存【抖音】Cookie";
-      $("testCookieBtn").textContent = isTT ? "检测【TikTok】登录态" : "检测【抖音】登录态";
-      $("clearPlatformCookieBtn").textContent = isTT ? "清空 TikTok Cookie" : "清空抖音 Cookie";
+      $("openDouyinWebBtn").textContent = isYT ? "打开 YouTube 网页版" : (isTT ? "打开 TikTok 网页版" : "打开抖音网页版");
+      $("autoGuestCookieBtn").classList.toggle("hidden", isTT || isYT);
+      $("ckTextareaLabel").textContent = isYT
+        ? "手动粘贴【YouTube】cURL 命令 / Netscape cookies.txt / Cookie 请求头"
+        : `手动粘贴【${lbl}】cURL 命令 / Cookie-Editor JSON / Cookie 请求头`;
+      $("cookieTextarea").value = isYT
+        ? (state.config?.youtube_cookie || "")
+        : (isTT ? (state.config?.tiktok_cookie || "") : (state.config?.cookie || ""));
+      $("saveCookieBtn").textContent = `保存【${lbl}】Cookie`;
+      $("testCookieBtn").textContent = `检测【${lbl}】登录态`;
+      $("clearPlatformCookieBtn").textContent = `清空 ${lbl} Cookie`;
       $("cookieDiag").classList.add("hidden");
       $("autoCookieStatus").classList.add("hidden");
 
@@ -5455,29 +5537,34 @@
       if ($("desktopLoginCard")) {
         $("desktopLoginCard").classList.toggle("hidden", !hasDesktopLogin);
         if (hasDesktopLogin) {
-          const lbl = isTT ? "TikTok" : "抖音";
           $("desktopLoginTitle").textContent = `🖥️ 桌面端内置窗口登录【${lbl}】（推荐 · 自动捕获 Cookie）`;
           $("desktopOpenLoginBtn").textContent = `打开 ${lbl} 内置登录窗口`;
-          $("desktopLoginStatus").textContent = `点击打开 ${lbl} 官方网页窗口完成登录，系统将自动捕获完整 HttpOnly sessionid 并保存，无需安装 Playwright。`;
+          $("desktopLoginStatus").textContent = isYT
+            ? "点击打开 YouTube 官方网页窗口完成谷歌登录，系统将自动捕获完整登录态 Cookie 并保存。"
+            : `点击打开 ${lbl} 官方网页窗口完成登录，系统将自动捕获完整 HttpOnly sessionid 并保存，无需安装 Playwright。`;
         }
       }
-      // Hide cloud Playwright QR card in local desktop .exe (desktop bundle uses built-in WebView2 login)
+      // Hide cloud Playwright QR card in desktop mode or on YouTube tab (YouTube uses Google login / cURL)
       if ($("qrLoginCard")) {
-        $("qrLoginCard").classList.toggle("hidden", isDesktopMode());
+        $("qrLoginCard").classList.toggle("hidden", isDesktopMode() || isYT);
       }
 
-      resetQrBox(target);
+      if (!isYT) resetQrBox(target);
       applyConfigUI();
     };
 
     const openCookieModal = (plat) => {
-      const target = plat === "tiktok" || plat === "douyin"
-        ? plat
-        : (isTikTokRoom(state.active) ? "tiktok" : "douyin");
+      let target = plat;
+      if (target !== "tiktok" && target !== "douyin" && target !== "youtube") {
+        const curP = getRoomPlatform(state.active);
+        target = (curP === "tiktok" || curP === "youtube") ? curP : "douyin";
+      }
       $("cookieModal").classList.remove("hidden");
       setCookieModalPlatform(target);
       closeMobileSidebar();
     };
+    openCookieModalFn = openCookieModal;
+    setCookieModalPlatformFn = setCookieModalPlatform;
 
     const closeCookieModal = () => {
       cancelActiveQrSession(true);
@@ -5648,7 +5735,7 @@
           return;
         }
         const plat = state.cookieModalPlatform;
-        const lbl = plat === "tiktok" ? "TikTok" : "抖音";
+        const lbl = plat === "tiktok" ? "TikTok" : (plat === "youtube" ? "YouTube" : "抖音");
         $("desktopLoginStatus").textContent = `正在打开 ${lbl} 内置登录窗口...`;
         try {
           const res = await window.pywebview.api.auto_fetch_cookie_login(state.activeRoomId || "", plat);
@@ -5664,7 +5751,7 @@
       $("desktopCaptureNowBtn").onclick = async () => {
         if (!isDesktopBridge() || !window.pywebview.api.capture_login_window_now) return;
         try {
-          const res = await window.pywebview.api.capture_login_window_now();
+          const res = await window.pywebview.api.capture_login_window_now(state.cookieModalPlatform);
           if (!res?.ok) throw new Error(res?.error || "捕获失败");
           handleDesktopCookieEvent(res);
         } catch (err) {
@@ -5673,7 +5760,10 @@
       };
     }
     $("openDouyinWebBtn").onclick = () => {
-      window.open(state.cookieModalPlatform === "tiktok" ? "https://www.tiktok.com/login" : "https://live.douyin.com/", "_blank");
+      const url = state.cookieModalPlatform === "tiktok"
+        ? "https://www.tiktok.com/login"
+        : (state.cookieModalPlatform === "youtube" ? "https://www.youtube.com/" : "https://live.douyin.com/");
+      window.open(url, "_blank");
     };
     $("autoGuestCookieBtn").onclick = async () => {
       if (state.cookieModalPlatform !== "douyin") return;
@@ -5682,16 +5772,16 @@
       try {
         const res = await apiPost("/api/auto_guest_cookie");
         if (res.config) { state.config = res.config; applyConfigUI(); $("cookieTextarea").value = res.config.cookie || ""; }
-        $("autoCookieStatus").textContent = `已成功获取并保存抖音游客 Cookie（${res.result?.token_count || 0} 个字段，不影响 TikTok）`;
+        $("autoCookieStatus").textContent = `已成功获取并保存抖音游客 Cookie（${res.result?.token_count || 0} 个字段，不影响其他平台）`;
         showToast("已刷新抖音游客 Cookie", "success");
       } catch (err) { $("autoCookieStatus").textContent = err.message; }
     };
     $("clearPlatformCookieBtn").onclick = async () => {
       const plat = state.cookieModalPlatform;
-      const label = plat === "tiktok" ? "TikTok" : "抖音";
-      if (!confirm(`确定清空已保存的【${label}】Cookie 吗？（另一平台的 Cookie 不会受任何影响）`)) return;
+      const label = plat === "tiktok" ? "TikTok" : (plat === "youtube" ? "YouTube" : "抖音");
+      if (!confirm(`确定清空已保存的【${label}】Cookie 吗？（其他平台的 Cookie 不会受任何影响）`)) return;
       try {
-        const payload = plat === "tiktok" ? { tiktok_cookie: "" } : { cookie: "" };
+        const payload = plat === "tiktok" ? { tiktok_cookie: "" } : (plat === "youtube" ? { youtube_cookie: "" } : { cookie: "" });
         const res = await apiPost("/api/config", payload);
         state.config = res.config;
         applyConfigUI();
@@ -5703,7 +5793,7 @@
     };
     $("testCookieBtn").onclick = async () => {
       const plat = state.cookieModalPlatform;
-      const label = plat === "tiktok" ? "TikTok" : "抖音";
+      const label = plat === "tiktok" ? "TikTok" : (plat === "youtube" ? "YouTube" : "抖音");
       $("cookieDiag").textContent = `正在解析并检测【${label}】登录态与平台归属...`;
       $("cookieDiag").classList.remove("hidden");
       try {
@@ -5720,15 +5810,16 @@
     $("saveCookieBtn").onclick = async () => {
       const plat = state.cookieModalPlatform;
       const isTT = plat === "tiktok";
-      const label = isTT ? "TikTok" : "抖音";
+      const isYT = plat === "youtube";
+      const label = isTT ? "TikTok" : (isYT ? "YouTube" : "抖音");
       const val = $("cookieTextarea").value.trim();
       try {
-        const payload = isTT ? { tiktok_cookie: val } : { cookie: val };
+        const payload = isTT ? { tiktok_cookie: val } : (isYT ? { youtube_cookie: val } : { cookie: val });
         const res = await apiPost("/api/config", payload);
         state.config = res.config;
         applyConfigUI();
-        const diag = (isTT ? res.tiktok_cookie_diag : res.cookie_diag) || {};
-        const savedVal = isTT ? (res.config?.tiktok_cookie || "") : (res.config?.cookie || "");
+        const diag = (isTT ? res.tiktok_cookie_diag : (isYT ? res.youtube_cookie_diag : res.cookie_diag)) || {};
+        const savedVal = isTT ? (res.config?.tiktok_cookie || "") : (isYT ? (res.config?.youtube_cookie || "") : (res.config?.cookie || ""));
         $("cookieTextarea").value = savedVal;
         if (!val) {
           showToast(`已清空【${label}】Cookie`, "info");
@@ -5744,13 +5835,13 @@
         if (diag.has_login) {
           closeCookieModal();
           showToast(`✅ 已保存【${label}】登录态 Cookie，正在热重载对应平台房间...`, "success");
-          if (state.activeRoomId && isTikTokRoom(state.active) === isTT) {
+          if (state.activeRoomId && !isYT && getRoomPlatform(state.active) === plat) {
             setTimeout(() => loadFullRanklist(true), 800);
           }
         } else {
-          $("cookieDiag").textContent = diag.message || `已保存【${label}】Cookie，但未检测到 sessionid 登录态（建议用上方手机扫码或 F12 复制 cURL）`;
+          $("cookieDiag").textContent = diag.message || `已保存【${label}】Cookie，但未检测到完整登录态`;
           $("cookieDiag").classList.remove("hidden");
-          showToast(`已保存【${label}】Cookie，但未含登录态 sessionid`, "error");
+          showToast(`已保存【${label}】Cookie，但未检测到完整登录态`, "error");
         }
       } catch (err) {
         $("cookieDiag").textContent = err.message;
@@ -6361,9 +6452,8 @@
   window.addEventListener("pywebviewready", () => {
     applyDesktopModeUI();
     renderUserProfile();
-    if ($("cookieModal") && !$("cookieModal").classList.contains("hidden")) {
-      const hasDesktopLogin = Boolean(isDesktopBridge() && window.pywebview.api.auto_fetch_cookie_login);
-      if ($("desktopLoginCard")) $("desktopLoginCard").classList.toggle("hidden", !hasDesktopLogin);
+    if ($("cookieModal") && !$("cookieModal").classList.contains("hidden") && typeof setCookieModalPlatformFn === "function") {
+      setCookieModalPlatformFn(state.cookieModalPlatform || "douyin");
     }
   });
 

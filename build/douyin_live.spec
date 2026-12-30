@@ -30,6 +30,8 @@ hiddenimports = [
     "app.paths",
     "app.live_engine",
     "app.tiktok_engine",
+    "app.twitch_engine",
+    "app.youtube_engine",
     "app.pk_tracker",
     "app.ecom_tracker",
     "app.analytics_engine",

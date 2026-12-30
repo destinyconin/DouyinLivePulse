@@ -69,6 +69,7 @@ from app.recorder import check_ffmpeg_status
 from app.tenant_config import UserConfigManager
 from app.tiktok_engine import validate_tiktok_cookie
 from app.tools_manager import ToolsManager
+from app.youtube_engine import normalize_youtube_cookie_input, validate_youtube_cookie
 
 SESSION_COOKIE_NAME = "pulse_session"
 
@@ -1714,6 +1715,9 @@ class LocalAppServer:
             "tiktokcdn.com",
             "tiktokcdn-us.com",
             "tiktokcdn-eu.com",
+            "yt3.ggpht.com",
+            "i.ytimg.com",
+            "static-cdn.jtvnw.net",
         )
         if not any(host == sfx or host.endswith("." + sfx) for sfx in allowed_suffixes):
             raise web.HTTPForbidden(text="disallowed image host")
@@ -1734,12 +1738,13 @@ class LocalAppServer:
 
         def _fetch_and_convert(u: str) -> tuple[bytes, str] | None:
             try:
-                s = creq.Session(impersonate="chrome124")
-                r = s.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-                if r.status_code != 200 or not r.content or len(r.content) > 4 * 1024 * 1024:
-                    return None
-                data = r.content
-                ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                with creq.Session(impersonate="chrome124") as s:
+                    # Strictly disable redirects so allowlisted CDN hosts cannot redirect to private/arbitrary URLs
+                    r = s.get(u, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=False, timeout=8)
+                    if r.status_code != 200 or not r.content or len(r.content) > 4 * 1024 * 1024:
+                        return None
+                    data = r.content
+                    ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
                 is_heic = (
                     "heic" in ct
                     or "heif" in ct
@@ -1852,6 +1857,7 @@ class LocalAppServer:
             body = {}
         cookie_diag = None
         tiktok_cookie_diag = None
+        youtube_cookie_diag = None
 
         if "cookie" in body:
             raw_dy = str(body.get("cookie") or "")
@@ -1859,7 +1865,7 @@ class LocalAppServer:
                 cookie_diag = validate_cookie_string(raw_dy, test_network=False)
                 if cookie_diag.get("wrong_platform"):
                     return web.json_response(
-                        {"ok": False, "error": cookie_diag.get("message") or "平台不匹配：请切换到 TikTok 标签页保存", "cookie_diag": cookie_diag},
+                        {"ok": False, "error": cookie_diag.get("message") or "平台不匹配：请切换到对应标签页保存", "cookie_diag": cookie_diag},
                         status=400,
                     )
                 norm_dy = cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_dy)
@@ -1879,7 +1885,7 @@ class LocalAppServer:
                 tiktok_cookie_diag = validate_tiktok_cookie(raw_tt, test_network=False)
                 if tiktok_cookie_diag.get("wrong_platform"):
                     return web.json_response(
-                        {"ok": False, "error": tiktok_cookie_diag.get("message") or "平台不匹配：请切换到抖音标签页保存", "tiktok_cookie_diag": tiktok_cookie_diag},
+                        {"ok": False, "error": tiktok_cookie_diag.get("message") or "平台不匹配：请切换到对应标签页保存", "tiktok_cookie_diag": tiktok_cookie_diag},
                         status=400,
                     )
                 norm_tt = tiktok_cookie_diag.get("normalized_cookie") or normalize_cookie_input(raw_tt)
@@ -1893,6 +1899,26 @@ class LocalAppServer:
                 body["tiktok_cookie"] = ""
                 tiktok_cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空 TikTok Cookie"}
 
+        if "youtube_cookie" in body:
+            raw_yt = str(body.get("youtube_cookie") or "")
+            if raw_yt.strip():
+                youtube_cookie_diag = validate_youtube_cookie(raw_yt, test_network=False)
+                if youtube_cookie_diag.get("wrong_platform"):
+                    return web.json_response(
+                        {"ok": False, "error": youtube_cookie_diag.get("message") or "平台不匹配：请切换到对应标签页保存", "youtube_cookie_diag": youtube_cookie_diag},
+                        status=400,
+                    )
+                norm_yt = youtube_cookie_diag.get("normalized_cookie") or normalize_youtube_cookie_input(raw_yt)
+                if not norm_yt:
+                    return web.json_response(
+                        {"ok": False, "error": youtube_cookie_diag.get("message") or "未能从粘贴内容中提取到有效的 YouTube Cookie", "youtube_cookie_diag": youtube_cookie_diag},
+                        status=400,
+                    )
+                body["youtube_cookie"] = norm_yt
+            else:
+                body["youtube_cookie"] = ""
+                youtube_cookie_diag = {"ok": True, "has_login": False, "token_count": 0, "message": "已清空 YouTube Cookie"}
+
         try:
             cfg = tenant.config.update(body)
         except ValueError as exc:
@@ -1901,12 +1927,15 @@ class LocalAppServer:
             tenant.manager.reload_cookie(cfg.get("cookie") or "")
         if "tiktok_cookie" in body:
             tenant.manager.reload_tiktok_cookie(cfg.get("tiktok_cookie") or "")
+        if "youtube_cookie" in body:
+            tenant.manager.reload_youtube_cookie(cfg.get("youtube_cookie") or "")
         await tenant.broadcast_json({"kind": "config", "data": cfg})
         return web.json_response({
             "ok": True,
             "config": cfg,
             "cookie_diag": cookie_diag,
             "tiktok_cookie_diag": tiktok_cookie_diag,
+            "youtube_cookie_diag": youtube_cookie_diag,
         })
 
     async def _handle_validate_cookie(self, request: web.Request) -> web.Response:
@@ -1917,13 +1946,17 @@ class LocalAppServer:
             body = {}
         platform = str(body.get("platform") or "douyin").strip().lower()
         test_network = bool(body.get("test_network", True))
+        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
         if platform == "tiktok":
             cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_tiktok_cookie())
             result = await asyncio.to_thread(validate_tiktok_cookie, cookie_str, test_network)
             return web.json_response({"ok": True, "platform": "tiktok", "result": result})
+        if platform == "youtube":
+            cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_youtube_cookie())
+            result = await asyncio.to_thread(validate_youtube_cookie, cookie_str, test_network, use_proxy)
+            return web.json_response({"ok": True, "platform": "youtube", "result": result})
 
         cookie_str = str(body.get("cookie") if body.get("cookie") is not None else tenant.config.get_cookie())
-        use_proxy = bool(tenant.config.get_options().get("use_system_proxy", False))
         result = await asyncio.to_thread(validate_cookie_string, cookie_str, test_network, use_proxy)
         return web.json_response({"ok": True, "platform": "douyin", "result": result})
 
@@ -2289,14 +2322,15 @@ class LocalAppServer:
         host = request.headers.get("X-Forwarded-Host") or request.host
         url = f"{proto}://{host}/api/recordings/{int(row['id'])}/download?dl={tok}"
         from urllib.parse import quote as _q
+        shell_safe_name = re.sub(r'[\\/:*?"<>|$`\r\n\t]+', "_", str(row["filename"] or "recording.mp4"))
         return web.json_response({
             "ok": True,
             "url": url,
             "expires_at": exp,
             "filename": row["filename"],
             "size_bytes": target.stat().st_size,
-            "aria2c": f"aria2c -x 16 -s 16 -k 4M --file-allocation=none -o \"{row['filename']}\" \"{url}\"",
-            "curl": f"curl -L -C - -o \"{row['filename']}\" \"{url}\"",
+            "aria2c": f"aria2c -x 16 -s 16 -k 4M --file-allocation=none -o \"{shell_safe_name}\" \"{url}\"",
+            "curl": f"curl -L -C - -o \"{shell_safe_name}\" \"{url}\"",
             "filename_q": _q(row["filename"]),
         })
 

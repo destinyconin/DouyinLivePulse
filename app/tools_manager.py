@@ -12,6 +12,7 @@ local Windows desktop (.exe) and self-hosted deployments:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import shutil
@@ -33,12 +34,30 @@ from app.paths import (
     detect_aria2_binary,
     detect_ffmpeg_binary,
     detect_ffprobe_binary,
+    detect_ytdlp_binary,
     get_tools_dir,
     get_writable_data_root,
     is_frozen,
 )
 
-USER_AGENT = "DouyinLivePulse-ToolsInstaller/4.8 (Windows NT 10.0; Win64; x64)"
+USER_AGENT = "DouyinLivePulse-ToolsInstaller/5.1 (Windows NT 10.0; Win64; x64)"
+
+YTDLP_WIN64_MIRRORS: tuple[str, ...] = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+    "https://gh-proxy.com/https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+)
+
+YTDLP_LINUX_X64_MIRRORS: tuple[str, ...] = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+    "https://gh-proxy.com/https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+)
+
+YTDLP_LINUX_ARM64_MIRRORS: tuple[str, ...] = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64",
+    "https://gh-proxy.com/https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64",
+)
+
+YTDLP_SHA256_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
 
 FFMPEG_WIN64_MIRRORS: tuple[str, ...] = (
     "https://gh-proxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
@@ -208,10 +227,14 @@ class ToolsManager:
         aria_path = detect_aria2_binary()
         aria_ok, aria_ver = _run_version(aria_path, "--version")
 
+        ytdlp_path = detect_ytdlp_binary()
+        ytdlp_ok, ytdlp_ver = _run_version(ytdlp_path, "--version")
+
         wv2_ok, wv2_ver = _detect_windows_webview2()
 
         can_deploy_ffmpeg = sys.platform == "win32" or (sys.platform.startswith("linux") and platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64"))
         can_deploy_aria2 = sys.platform == "win32"
+        can_deploy_ytdlp = can_deploy_ffmpeg
 
         tools: list[dict[str, Any]] = [
             {
@@ -227,6 +250,19 @@ class ToolsManager:
                 "desc": "用于 24h 直播流无损录制、TS→MP4 抗花屏封装、以及录屏高光片段无损切片导出。",
                 "impact": "缺少后无法启动直播录制与视频切片功能",
                 "est_size": "约 85 MB",
+            },
+            {
+                "id": "ytdlp",
+                "name": "yt-dlp 直播流增强解析器 (YouTube)",
+                "category": "推荐增强",
+                "required": False,
+                "available": ytdlp_ok,
+                "deployable": can_deploy_ytdlp,
+                "version": f"yt-dlp {ytdlp_ver[:40]}" if ytdlp_ok else "未安装（默认使用内置直连解析）",
+                "path": ytdlp_path,
+                "desc": "当 YouTube 更新网页播放器接口导致内置直连受限时，自动作为高可靠备用引擎提取高清直播 HLS 流供 FFmpeg 录制（含官方 SHA-256 完整性校验）。",
+                "impact": "纯可选增强，不安装不影响 Twitch 及大部分 YouTube 直播间监控与录制",
+                "est_size": "约 18 MB",
             },
             {
                 "id": "aria2",
@@ -304,7 +340,7 @@ class ToolsManager:
                     started.append(item_id)
             return {"ok": True, "started": started, "message": f"已启动一键部署：{', '.join(started)}"}
 
-        if tid not in ("ffmpeg", "aria2", "webview2", "playwright"):
+        if tid not in ("ffmpeg", "aria2", "ytdlp", "webview2", "playwright"):
             return {"ok": False, "error": f"不支持自动部署的工具：{tid}"}
 
         with self._lock:
@@ -588,12 +624,97 @@ class ToolsManager:
             raise RuntimeError(f"Playwright Chromium 安装失败：{err}")
         return "Playwright Chromium 已部署完成，扫码登录现已可用！"
 
+    def _fetch_official_sha256(self, sums_url: str, asset_name: str) -> str:
+        """Fetch official SHA-256 checksum directly from GitHub (never via untrusted third-party mirror)."""
+        ctx = self._build_ssl_context()
+        openers = [
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)),
+        ]
+        if urllib.request.getproxies():
+            openers.append(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
+        for opener in openers:
+            try:
+                req = urllib.request.Request(sums_url, headers={"User-Agent": USER_AGENT})
+                with opener.open(req, timeout=15) as resp:
+                    body = resp.read(262144).decode("utf-8", errors="replace")
+                for ln in body.splitlines():
+                    parts = ln.strip().split()
+                    if len(parts) >= 2 and parts[1].lstrip("*") == asset_name and len(parts[0]) == 64:
+                        return parts[0].lower()
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                blk = f.read(262144)
+                if not blk:
+                    break
+                h.update(blk)
+        return h.hexdigest().lower()
+
+    def _deploy_ytdlp(self) -> str:
+        tools_dir = get_tools_dir()
+        target_dir = tools_dir / "yt-dlp"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            mirrors = YTDLP_WIN64_MIRRORS
+            asset_name = "yt-dlp.exe"
+            out_p = target_dir / "yt-dlp.exe"
+            tmp_p = target_dir / "yt-dlp.tmp.exe"
+            magic = b"MZ"
+            label = "yt-dlp Windows x64"
+        elif sys.platform.startswith("linux"):
+            arch = platform.machine().lower()
+            is_arm = arch in ("aarch64", "arm64")
+            mirrors = YTDLP_LINUX_ARM64_MIRRORS if is_arm else YTDLP_LINUX_X64_MIRRORS
+            asset_name = "yt-dlp_linux_aarch64" if is_arm else "yt-dlp_linux"
+            out_p = target_dir / "yt-dlp"
+            tmp_p = target_dir / "yt-dlp.tmp"
+            magic = b"\x7fELF"
+            label = "yt-dlp Linux"
+        else:
+            raise RuntimeError(f"当前系统 ({sys.platform}) 请通过包管理器安装 yt-dlp")
+
+        try:
+            self._download_with_mirrors("ytdlp", mirrors, tmp_p, label, magic_bytes=magic)
+            self._emit_job("ytdlp", stage="verifying", percent=92.0, message="正在从 GitHub 官方校验 SHA-256 哈希完整性...")
+            expected_sha = self._fetch_official_sha256(YTDLP_SHA256_URL, asset_name)
+            if not expected_sha:
+                raise RuntimeError("无法获取 GitHub 官方 SHA2-256SUMS 校验文件，出于安全考虑已拒绝执行未校验的二进制文件")
+            actual_sha = self._sha256_file(tmp_p)
+            if actual_sha != expected_sha:
+                raise RuntimeError(f"yt-dlp SHA-256 校验不匹配（期望 {expected_sha[:12]}…，实际 {actual_sha[:12]}…），已中止安装")
+            if sys.platform != "win32":
+                os.chmod(tmp_p, 0o755)
+            try:
+                os.replace(str(tmp_p), str(out_p))
+            except PermissionError as exc:
+                raise RuntimeError("当前 yt-dlp 正在运行中无法替换文件，请稍候片刻重试") from exc
+        except Exception:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+        self._emit_job("ytdlp", stage="verifying", percent=96.0, message="正在校验 yt-dlp 可执行状态...")
+        ok, ver = _run_version(str(out_p), "--version")
+        if not ok:
+            raise RuntimeError("下载后的 yt-dlp 校验运行失败")
+        return f"yt-dlp 已部署并通过 SHA-256 校验：{ver[:40]}"
+
     def _run_deploy_worker(self, tool_id: str) -> None:
         try:
             if tool_id == "ffmpeg":
                 msg = self._deploy_ffmpeg()
             elif tool_id == "aria2":
                 msg = self._deploy_aria2()
+            elif tool_id == "ytdlp":
+                msg = self._deploy_ytdlp()
             elif tool_id == "webview2":
                 msg = self._deploy_webview2()
             elif tool_id == "playwright":

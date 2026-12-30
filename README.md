@@ -1,6 +1,12 @@
-# 抖韵直播看板 · Douyin Live Pulse (v5.0.0)
+# 抖韵直播看板 · Douyin Live Pulse (v5.1.0)
 
-多租户云端版 + Windows 桌面版 **抖音 + TikTok 双平台** 直播全维度运营洞察、**抖音多维商品榜单中心（24h热卖榜 / 商品销量榜 / 商品搜索榜 / 实时带货直播间榜 / 官方种草榜）**、**手机扫码一键登录获取双平台隔离 Cookie**、**直播小黄车 & 本地生活团购卖货看板（含 HEIC 自动转码与单价校准）**、**商品链接分析**、**实时 PK 战况与多人团战精准计分**、**短视频与受众画像分析**、**抖音三大实时热度排行榜**、7 天历史数据分析与 24h 后台抗花屏 FFmpeg 无损录制平台（Claude AI 暖纸极简视觉 + 抖音美好体 + 移动端 PWA 优化）。
+多租户云端版 + Windows 桌面版 **抖音 + TikTok + YouTube + Twitch 四平台** 直播全维度运营洞察与 24h 后台抗花屏 FFmpeg 无损录制平台：覆盖直播实时监控、开播自动录制、定时启停、分离音视频 HLS 双流合录、**抖音多维商品榜单中心**、**多平台隔离 Cookie（含扫码 / 桌面内置登录）**、**直播小黄车 & 本地生活团购卖货看板**、**商品链接分析**、**实时 PK 战况与上分查询**、**短视频与受众画像分析**、**抖音实时热度排行榜** 与 7 天历史数据分析。
+
+## v5.1.0 全新支持 YouTube Live & Twitch Live 直播监控与无损录制
+
+- **Twitch Live（免 Cookie 开箱即录）**：粘贴 `https://www.twitch.tv/频道`、`player.twitch.tv/?channel=频道` 或 `tw:频道`，自动解析 1080p60 / 720p / 480p / 360p HLS 流并无损录制（MP4/TS/FLV），同步独立采集匿名 IRC 弹幕、Cheer Bits 与频道订阅；
+- **YouTube Live（全格式链接 + 双流无损合录）**：支持 `youtube.com/@频道/live`、`channel/UC...`、`watch?v=`、`live/...`、`youtu.be/...`，自动解析分离音视频 HLS 主清单（双输入 `-map 0:v:0 -map 1:a:0 -c copy` 精准保画质与音轨），实时同步在线观看人数、聊天室/SuperChat/频道会员，支持独立 **YouTube Cookie** 配置与可选 `yt-dlp`（带 GitHub 官方 SHA-256 校验）一键部署；
+- **全量 AI 代码审计与加固**：修复桌面端 WebView2 域隔离防 Google 账号 Cookie 泄漏、HLS→FLV 自动补齐 `aac_adtstoasc`、Windows NTFS 非法文件名冒号清洗、停录/删除防僵尸 FFmpeg 竞态及 SSRF/重定向防护。
 
 ## v5.0.0 桌面端「云端账号验证 + 本地全量数据」混合架构与全项目安全加固
 

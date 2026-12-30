@@ -230,3 +230,34 @@ def detect_aria2_binary() -> str:
             if c.is_file():
                 return str(c)
     return ""
+
+
+def detect_ytdlp_binary() -> str:
+    """Locate yt-dlp standalone binary from auto-deployed tools dir, bundle, or system PATH."""
+    fname = _exe("yt-dlp")
+    tools = get_tools_dir()
+    candidates = [
+        tools / "yt-dlp" / fname,
+        tools / "yt-dlp" / "bin" / fname,
+        get_resource_path("tools", "yt-dlp", fname),
+    ]
+    if is_frozen():
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([
+            exe_dir / fname,
+            exe_dir / "tools" / "yt-dlp" / fname,
+        ])
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    in_path = shutil.which("yt-dlp")
+    if in_path:
+        return in_path
+    if sys.platform == "win32":
+        for c in (
+            Path(r"C:\ProgramData\chocolatey\bin\yt-dlp.exe"),
+            Path.home() / "scoop" / "shims" / "yt-dlp.exe",
+        ):
+            if c.is_file():
+                return str(c)
+    return ""

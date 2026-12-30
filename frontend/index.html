@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
-  <link rel="stylesheet" href="/static/styles.css?v=5.0.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.1.0" />
 </head>
 <body>
   <!-- Auth Gate Overlay (Claude AI Warm Minimalist Design) -->
@@ -83,7 +83,7 @@
           <img src="/assets/logo.svg" alt="logo" class="cl-brand-icon" />
           <div class="cl-brand-text">
             <span class="cl-brand-title">抖韵看板</span>
-            <span class="cl-brand-ver" id="appVersion">v5.0.1</span>
+            <span class="cl-brand-ver" id="appVersion">v5.1.0</span>
           </div>
         </div>
         <button class="icon-btn mobile-close-btn" id="closeSidebarBtn" aria-label="关闭导航">✕</button>
@@ -135,12 +135,13 @@
         </button>
 
         <div class="nav-group-label" style="margin-top:16px">配置与工具</div>
-        <button class="cl-nav-item" id="cookieBtn" title="配置抖音 / TikTok 独立登录态 Cookie（支持手机扫码）">
+        <button class="cl-nav-item" id="cookieBtn" title="配置抖音 / TikTok / YouTube 独立登录态 Cookie">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="9" r="1"/><circle cx="14" cy="15" r="1"/><circle cx="9" cy="15" r="1"/></svg>
           <span>Cookie</span>
-          <span class="cookie-led-pair" title="左：抖音登录态 · 右：TikTok 登录态">
+          <span class="cookie-led-pair" title="左：抖音 · 中：TikTok · 右：YouTube">
             <span class="status-dot-sm" id="cookieLed" title="抖音 Cookie"></span>
             <span class="status-dot-sm" id="ttCookieLed" title="TikTok Cookie"></span>
+            <span class="status-dot-sm" id="ytCookieLed" title="YouTube Cookie"></span>
           </span>
         </button>
         <button class="cl-nav-item" id="recorderCfgBtn">
@@ -221,7 +222,7 @@
 
         <div class="topbar-add-bar">
           <div class="input-with-drop">
-            <input id="roomInput" type="text" placeholder="输入抖音直播间号/链接 或 TikTok @用户名/链接..." autocomplete="off" />
+            <input id="roomInput" type="text" placeholder="输入抖音 / TikTok / YouTube / Twitch 直播链接或频道..." autocomplete="off" />
             <button class="icon-mini" id="recentToggleBtn" title="最近监控过的直播间">▾</button>
             <div class="recent-dropdown hidden" id="recentDropdown"></div>
           </div>
@@ -262,13 +263,15 @@
                 <button class="sub-pill active" data-rplat="all">全部</button>
                 <button class="sub-pill" data-rplat="douyin">抖音</button>
                 <button class="sub-pill" data-rplat="tiktok">TikTok</button>
+                <button class="sub-pill" data-rplat="youtube">YouTube</button>
+                <button class="sub-pill" data-rplat="twitch">Twitch</button>
               </div>
               <input id="roomFilterInput" class="input-sm room-filter-input" type="text" placeholder="筛选房间..." />
               <button class="btn btn-ghost btn-xxs hidden" id="roomDeckToggleBtn">收起 ▴</button>
             </div>
           </div>
           <div class="room-cards-grid" id="roomTabsList">
-            <div class="room-tabs-empty">暂未添加直播间 · 在上方输入抖音房间号或 TikTok @用户名点击「添加监控」</div>
+            <div class="room-tabs-empty">暂未添加直播间 · 在上方输入抖音 / TikTok / YouTube / Twitch 直播链接点击「添加监控」</div>
           </div>
         </div>
 
@@ -1901,7 +1904,7 @@
       </div>
       <div class="modal-body form-stack">
         <div class="form-row-2">
-          <label class="field"><span>直播间号 / 链接</span><input id="taskRoomInput" type="text" placeholder="抖音房间号/链接 或 TikTok @用户名/链接" /></label>
+          <label class="field"><span>直播间号 / 链接</span><input id="taskRoomInput" type="text" placeholder="抖音 / TikTok / YouTube / Twitch 链接或频道" /></label>
           <label class="field"><span>备注别名（可选）</span><input id="taskAliasInput" type="text" placeholder="如：主号直播间" /></label>
         </div>
         <div class="form-subcard">
@@ -1990,26 +1993,30 @@
     </div>
   </div>
 
-  <!-- Dual-Platform Isolated Cookie & QR Login Modal -->
+  <!-- Multi-Platform Isolated Cookie & QR Login Modal -->
   <div class="modal-backdrop hidden" id="cookieModal">
     <div class="modal-box cookie-modal-box">
       <div class="modal-head">
         <div>
-          <h3>双平台账号登录 &amp; Cookie 配置</h3>
-          <p class="sub-text" id="cookieModalSub">抖音 (国内版) 与 TikTok (国际版) 完全独立存储与热重载，支持手机扫码一键获取，互不混淆覆盖。</p>
+          <h3>多平台账号登录 &amp; Cookie 配置</h3>
+          <p class="sub-text" id="cookieModalSub">抖音、TikTok 与 YouTube 完全独立存储与热重载，互不混淆覆盖（Twitch 无需 Cookie 即可监控与录制）。</p>
         </div>
         <button class="icon-btn" id="closeCookieModalBtn">✕</button>
       </div>
       <div class="modal-body form-stack">
         <!-- Platform Isolation Switcher -->
-        <div class="ck-platform-tabs" id="cookiePlatformTabs">
+        <div class="ck-platform-tabs ck-platform-tabs-3" id="cookiePlatformTabs">
           <button type="button" class="ck-plat-tab active" data-ckplat="douyin">
-            <span class="ck-plat-title">🎵 抖音 (国内版)</span>
+            <span class="ck-plat-title">🎵 抖音</span>
             <span class="ck-plat-state" id="ckTabStatusDouyin">未配置</span>
           </button>
           <button type="button" class="ck-plat-tab" data-ckplat="tiktok">
-            <span class="ck-plat-title">🌍 TikTok (国际版)</span>
+            <span class="ck-plat-title">🌍 TikTok</span>
             <span class="ck-plat-state" id="ckTabStatusTikTok">未配置</span>
+          </button>
+          <button type="button" class="ck-plat-tab" data-ckplat="youtube">
+            <span class="ck-plat-title">▶ YouTube</span>
+            <span class="ck-plat-state" id="ckTabStatusYouTube">未配置</span>
           </button>
         </div>
 
@@ -2370,6 +2377,6 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="/static/app.js?v=5.0.1"></script>
+  <script src="/static/app.js?v=5.1.0"></script>
 </body>
 </html>

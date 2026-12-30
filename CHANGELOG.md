@@ -1,5 +1,26 @@
 # Changelog
 
+## [v5.1.0] - 2026-12-30
+
+### 新增：YouTube Live & Twitch Live 直播监控与无损录制（四平台统一工作台）
+- **全新 Twitch Live 监控与录制引擎（[app/twitch_engine.py](app/twitch_engine.py)）**：
+  - 自动识别 `https://www.twitch.tv/<频道>`、`player.twitch.tv/?channel=<频道>`、`tw:<频道>`、`twitch:<频道>`（规范房间号 `tw:<login>`）；
+  - **免登录 / 零 Cookie** 通过公开 GraphQL 与 Usher HLS 获取 `FULL_HD1`（原画 1080p60）/ `HD1`（720p）/ `SD1`（480p）/ `SD2`（360p）多画质直播流，支持开播自动录制、手动录制前自动刷新最新签名 Token、30 分钟下播自动停录、定时启停与 7 天 SQLite 历史存档；
+  - 独立匿名 IRC WebSocket (`wss://irc-ws.chat.twitch.tv:443`) 实时采集弹幕、Cheer Bits 打赏与频道订阅（Sub）事件，与 FFmpeg 录制完全解耦，并内置 120s/180s 静默心跳重连机制。
+- **全新 YouTube Live 监控与录制引擎（[app/youtube_engine.py](app/youtube_engine.py)）**：
+  - 自动识别 `youtube.com/@频道(/live)`、`youtube.com/channel/UC...`、`youtube.com/watch?v=...`、`youtube.com/live/...`、`youtu.be/...`、`yt:@频道`、`yt:UC...`、`yt:v:...`（精确保留 Channel ID / Video ID 大小写，支持中文/Unicode Handle，且优先于 TikTok 路由防误判）；
+  - 多策略直播状态与 HLS 拉流解析：优先直读网页 `ytInitialData` / `ytInitialPlayerResponse`（免 Cookie 实时获取开播状态、标题、在线观看人数、实时聊天室/SuperChat/频道会员），并依次支持认证 `WEB/TVHTML5 (SAPISIDHASH)`、公开 InnerTube 客户端及可选 `yt-dlp` 增强兜底；
+  - 针对多流频道（如 24/7 多路同播）在开播期间自动锁定当前 `video_id` 防止录制抖动切流；自动识别普通点播 VOD 与预告待播状态避免无效轮询；
+  - 新增独立隔离的 **YouTube Cookie** 配置标签页（支持 F12 cURL / Cookie-Editor JSON / Netscape `cookies.txt` 以及桌面端内置 WebView2 登录窗口），便于云服务器 IP 或受限流一键解锁录制；
+  - 工具环境中心新增可选 **yt-dlp** 一键自动部署（直连 GitHub 官方 `SHA2-256SUMS` 校验完整性后再替换执行）。
+- **FFmpeg HLS 录制器全面升级（[app/recorder.py](app/recorder.py)）**：
+  - 彻底修复 Windows NTFS 非法文件名冒号（`:`）问题，对 `live_id`（`tt:`/`tw:`/`yt:`）和主播名同步安全过滤；
+  - 原生支持 **YouTube 分离音视频双流 HLS（`#EXT-X-MEDIA:TYPE=AUDIO`）** 双输入无损合流录制（`-i video -i audio -map 0:v:0 -map 1:a:0 -c copy`），确保 1080p/720p/480p/360p 精准画质且音画同步不丢音轨；
+  - 为每路 FFmpeg 输入前置断流重连与队列抗抖动参数（`-thread_queue_size 1024`、`-reconnect_on_network_error 1`、`-reconnect_on_http_error 5xx`、`-max_muxing_queue_size 1024`），并自动为 HLS → FLV 封装补齐 `-bsf:a aac_adtstoasc`。
+- **多平台统一前端界面与打包更新（[frontend/index.html](frontend/index.html)、[frontend/app.js](frontend/app.js)、[frontend/styles.css](frontend/styles.css)、[build/douyin_live.spec](build/douyin_live.spec)）**：
+  - 顶部筛选栏新增 **YouTube** / **Twitch** 筛选标签与彩色平台徽章（多房卡片、横幅、多房总览、近一周历史、我的录制全覆盖）；
+  - 独立 AI 审核智能体（Critical Code Auditor）全量逐行审计并修复全部 P0/P1/P2 问题（含 WebView2 严格域隔离防 Google 账号 Cookie 泄漏、SSRF 私网/重定向防护、桌面 CSV 导出 Windows 文件名清洗、停录/删除防僵尸 FFmpeg 竞态、自动录制配额防刷屏、下播/自动停录历史落库补全及多平台单位展示校准）。
+
 ## [v5.0.1] - 2026-12-24
 
 ### 修复

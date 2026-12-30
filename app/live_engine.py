@@ -40,6 +40,8 @@ from app.recorder import FFmpegRecorder, select_stream_url
 from app.short_video import fetch_user_profile_web
 from app.stats_aggregator import StatsAggregator, format_cn_number, parse_cn_score
 from app.tiktok_engine import TikTokRoomSession, is_tiktok_room_id, parse_tiktok_input
+from app.twitch_engine import TwitchRoomSession, is_twitch_room_id, parse_twitch_input
+from app.youtube_engine import YouTubeRoomSession, is_youtube_room_id, parse_youtube_input
 
 ensure_vendor_on_path()
 
@@ -369,7 +371,10 @@ def normalize_cookie_input(raw_input: str) -> str:
                 pairs = []
                 for item in arr:
                     if isinstance(item, dict) and item.get("name"):
-                        pairs.append(f"{str(item['name']).strip()}={str(item.get('value', '')).strip()}")
+                        k = re.sub(r"[\r\n\x00]+", "", str(item["name"])).strip()
+                        v = re.sub(r"[\r\n\x00]+", "", str(item.get("value", ""))).strip()
+                        if k:
+                            pairs.append(f"{k}={v}")
                 if pairs:
                     return "; ".join(pairs)
         except Exception:
@@ -428,7 +433,7 @@ def normalize_cookie_input(raw_input: str) -> str:
 
         extracted = _extract_curl_cookies(cleaned)
         if extracted:
-            return "; ".join(v for _, v in extracted)
+            return re.sub(r"[\r\n\x00]+", "", "; ".join(v for _, v in extracted)).strip()
         # Never fall through and save a raw `curl 'https://...'` command that contains no Cookie header
         return ""
 
@@ -439,7 +444,10 @@ def normalize_cookie_input(raw_input: str) -> str:
         for ln in lines:
             cols = ln.split("\t")
             if len(cols) >= 7 and cols[5].strip():
-                pairs.append(f"{cols[5].strip()}={cols[6].strip()}")
+                k = re.sub(r"[\r\n\x00]+", "", cols[5]).strip()
+                v = re.sub(r"[\r\n\x00]+", "", cols[6]).strip()
+                if k:
+                    pairs.append(f"{k}={v}")
         if pairs:
             return "; ".join(pairs)
 
@@ -448,8 +456,8 @@ def normalize_cookie_input(raw_input: str) -> str:
     if m_hdr:
         text = m_hdr.group(1).strip()
 
-    # Flatten accidental newlines
-    return " ".join(text.splitlines()).strip()
+    # Flatten accidental newlines & strip control chars
+    return re.sub(r"[\r\n\x00]+", " ", text).strip()
 
 
 def validate_cookie_string(
@@ -460,19 +468,20 @@ def validate_cookie_string(
     from app.tiktok_engine import detect_cookie_platform
 
     detected = detect_cookie_platform(cookie_str)
-    if detected == "tiktok":
+    if detected in ("tiktok", "youtube"):
+        lbl = "TikTok (国际版)" if detected == "tiktok" else "YouTube"
         return {
             "ok": False,
-            "wrong_platform": "tiktok",
+            "wrong_platform": detected,
             "token_count": 0,
             "has_ttwid": False,
             "has_login": False,
             "has_web_id": False,
             "normalized_cookie": "",
-            "details": ["检测到您粘贴的是 TikTok Cookie"],
+            "details": [f"检测到您粘贴的是 {lbl} Cookie"],
             "network_ok": False,
             "network_msg": "",
-            "message": "⚠️ 检测到您粘贴的是【TikTok (国际版)】Cookie！请切换到「TikTok」标签页保存，避免与抖音 Cookie 混淆。",
+            "message": f"⚠️ 检测到您粘贴的是【{lbl}】Cookie！请切换到对应标签页保存，避免与抖音 Cookie 混淆。",
         }
 
     raw = normalize_cookie_input(cookie_str)
@@ -3034,7 +3043,14 @@ class MultiRoomManager:
                     logger.debug(f"[{sess.live_id}] scheduler tick err: {exc}")
 
     def _create_session(self, live_id: str, task_cfg: dict[str, Any]) -> Any:
-        cls = TikTokRoomSession if is_tiktok_room_id(live_id) else RoomMonitorSession
+        if is_tiktok_room_id(live_id):
+            cls = TikTokRoomSession
+        elif is_twitch_room_id(live_id):
+            cls = TwitchRoomSession
+        elif is_youtube_room_id(live_id):
+            cls = YouTubeRoomSession
+        else:
+            cls = RoomMonitorSession
         return cls(
             live_id=live_id,
             config=self.config,
@@ -3049,18 +3065,25 @@ class MultiRoomManager:
     def resolve_live_id(self, raw_input: str) -> str:
         text = str(raw_input or "").strip()
         if not text:
-            raise ValueError("请输入抖音直播间号/链接 或 TikTok @用户名/直播链接")
-        # 1. Fast local TikTok detection (@username / tiktok.com / tt:...)
+            raise ValueError("请输入抖音 / TikTok / YouTube / Twitch 直播间链接或频道号")
+        # 1. Fast local Twitch & YouTube detection FIRST (before TikTok's bare @handle matcher!)
+        tw_id = parse_twitch_input(text)
+        if tw_id:
+            return tw_id
+        yt_id = parse_youtube_input(text)
+        if yt_id:
+            return yt_id
+        # 2. Fast local TikTok detection (@username / tiktok.com / tt:...)
         tt_id = parse_tiktok_input(text)
         if tt_id:
             return tt_id
-        # 2. Fast zero-network path for plain numeric Douyin ID or live.douyin.com/<id>
+        # 3. Fast zero-network path for plain numeric Douyin ID or live.douyin.com/<id>
         if text.isascii() and text.isdigit():
             return text
         m_direct = re.search(r"live\.douyin\.com/(\d{4,20})", text, re.IGNORECASE)
         if m_direct:
             return m_direct.group(1)
-        # 3. Only construct DouyinAuth for short links (v.douyin.com) requiring HTTP redirect!
+        # 4. Only construct DouyinAuth for short links (v.douyin.com) requiring HTTP redirect!
         auth = DouyinAuth()
         if not self.config.get_options().get("use_system_proxy", False):
             auth._proxies = dict(DIRECT_PROXIES)
@@ -3160,6 +3183,13 @@ class MultiRoomManager:
         for sess in sessions:
             if getattr(sess, "platform", "douyin") == "tiktok" and hasattr(sess, "reload_tiktok_cookie"):
                 sess.reload_tiktok_cookie(cookie_str)
+
+    def reload_youtube_cookie(self, cookie_str: str) -> None:
+        with self._lock:
+            sessions = list(self._rooms.values())
+        for sess in sessions:
+            if getattr(sess, "platform", "douyin") == "youtube" and hasattr(sess, "reload_youtube_cookie"):
+                sess.reload_youtube_cookie(cookie_str)
 
     def sample_trends(self) -> None:
         with self._lock:
